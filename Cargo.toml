@@ -1,0 +1,31 @@
+[package]
+name = "rust-c-net"
+version = "0.1.0"
+edition = "2021"
+description = "Node.js net implementation for React Native"
+
+[lib]
+name = "rust_c_net"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+tokio = { version = "1.35", features = ["full"] }
+libc = "0.2"
+once_cell = "1.18"
+log = "0.4"
+bytes = "1.5"
+crossbeam-channel = "0.5" # Useful for thread-safe callbacks
+lazy_static = "1.4"
+env_logger = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
+dashmap = "5.5"  # 无锁并发 HashMap
+
+[build-dependencies]
+cbindgen = "0.26"
+
+[profile.release]
+opt-level = "z"     # 优化代码尺寸
+lto = true          # 启用链接时优化
+codegen-units = 1   # 降低代码生成单元数以提高优化效果
+panic = "abort"     # panic 时直接终止，不进行栈展开
+strip = true        # 自动剥离符号表 (这就是类似 strip 命令的功能)
