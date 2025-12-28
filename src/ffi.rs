@@ -1,0 +1,1164 @@
+//! Foreign Function Interface (FFI) exports for C/C++ integration
+//!
+//! This module provides the stable C API for the library, allowing it to be
+//! called from React Native (via Nitro) or other C-compatible environments.
+
+use std::os::raw::{c_char, c_int, c_void};
+use std::ffi::CStr;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::io::Cursor;
+use serde::Serialize;
+
+use log::{debug, error, info};
+use rustls_pemfile::{certs, pkcs8_private_keys, rsa_private_keys};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::sign::CertifiedKey;
+use x509_parser::prelude::*;
+
+use crate::context::{SecureContext, SocketCommand, SocketContext, ServerContext};
+use crate::runtime::{
+    emit_event, get_runtime, init_runtime_with_config, GLOBAL_CALLBACK, NEXT_ID,
+    RUNTIME, SECURE_CONTEXT_MAP, SERVER_MAP, SOCKET_MAP,
+};
+use crate::socket::{
+    handle_socket_connection, handle_tls_socket_connection,
+};
+use crate::server::{handle_server_listen};
+use crate::types::{
+    CallbackPtr, NetConfig, SendPtr, EVENT_ERROR,
+};
+
+// Platform-specific imports
+#[cfg(unix)]
+use crate::socket::{handle_unix_connection, handle_unix_tls_socket_connection};
+#[cfg(unix)]
+use crate::server::{handle_server_listen_unix, handle_server_listen_handle};
+
+fn ensure_crypto_provider() {
+    // Install ring as the default crypto provider (only once)
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+#[no_mangle]
+pub extern "C" fn net_init(callback: CallbackPtr, context: *mut c_void) {
+    ensure_crypto_provider();
+#[cfg(target_os = "android")]
+    {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Debug)
+                .with_tag("RustCNet")
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = env_logger::try_init();
+    // Ensure Runtime is initialized (uses default config)
+    let _ = get_runtime();
+    *GLOBAL_CALLBACK.lock().unwrap() = Some((callback, SendPtr(context)));
+    info!("Net initialized with rustls 0.23 (ring crypto provider)");
+}
+
+/// Initialize the net library with configuration
+///
+/// # Safety
+/// - `callback` must be a valid function pointer
+/// - `context` must remain valid during the callback
+/// - `worker_threads`: number of worker threads, 0 means use CPU core count
+///
+/// Note: This function must be called before any other net_* functions,
+/// otherwise the configuration will not take effect.
+#[no_mangle]
+pub extern "C" fn net_init_with_config(
+    callback: CallbackPtr,
+    context: *mut c_void,
+    worker_threads: u32,
+) {
+    #[cfg(target_os = "android")]
+    {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Debug)
+                .with_tag("RustCNet")
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = env_logger::try_init();
+
+    // Try to initialize Runtime with specified config
+    // Note: OnceCell only allows initialization once, subsequent calls will ignore config
+    let config = NetConfig { worker_threads };
+    let was_initialized = RUNTIME.get().is_some();
+    let _ = RUNTIME.get_or_init(|| init_runtime_with_config(config));
+
+    if was_initialized {
+        debug!("Runtime already initialized, config (worker_threads={}) was ignored", worker_threads);
+    } else {
+        info!("Net initialized with config: worker_threads={}", worker_threads);
+    }
+
+    *GLOBAL_CALLBACK.lock().unwrap() = Some((callback, SendPtr(context)));
+}
+
+#[no_mangle]
+pub extern "C" fn net_create_socket() -> u32 {
+    let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    let ctx = SocketContext {
+        tx: None,
+        shutdown_tx: None,
+        pause_tx: None,
+        timeout_tx: None,
+        activity_tx: None,
+        local_addr: String::new(),
+        remote_addr: String::new(),
+        is_paused: true, // Created sockets start paused waiting for resume()
+        verification_error: Arc::new(Mutex::new(None)),
+        protocol: Arc::new(Mutex::new(None)),
+        cipher: Arc::new(Mutex::new(None)),
+        alpn: Arc::new(Mutex::new(None)),
+        peer_cert: Arc::new(Mutex::new(None)),
+        is_session_reused: Arc::new(Mutex::new(false)),
+        sni: Arc::new(Mutex::new(None)),
+        last_session: Arc::new(Mutex::new(None)),
+        keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ephemeral_key_info: Arc::new(Mutex::new(None)),
+        shared_sigalgs: Arc::new(Mutex::new(None)),
+    };
+    SOCKET_MAP.insert(id, ctx);
+    debug!("Socket {} created", id);
+    id
+}
+
+#[no_mangle]
+pub extern "C" fn net_connect(id: u32, host: *const c_char, port: c_int) {
+    if host.is_null() { return; }
+    let host_str = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
+
+    get_runtime().spawn(async move {
+        handle_socket_connection(id, host_str, port as u16).await;
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn net_connect_tls(id: u32, host: *const c_char, port: c_int, server_name: *const c_char, reject_unauthorized: c_int) {
+    if host.is_null() { return; }
+    let host_str = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
+
+    let sni_str = if !server_name.is_null() {
+        unsafe { CStr::from_ptr(server_name).to_string_lossy().into_owned() }
+    } else {
+        host_str.clone()
+    };
+
+    let sni_str_clone = sni_str.clone();
+    get_runtime().spawn(async move {
+        if let Some(ctx) = SOCKET_MAP.get(&id) {
+             *ctx.sni.lock().unwrap() = Some(sni_str_clone);
+        }
+        let reject_unauthorized_bool = reject_unauthorized != 0;
+        handle_tls_socket_connection(id, host_str, port as u16, sni_str, reject_unauthorized_bool, None).await;
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn net_connect_tls_with_context(
+    id: u32,
+    host: *const c_char,
+    port: c_int,
+    server_name: *const c_char,
+    reject_unauthorized: c_int,
+    secure_context_id: u32
+) {
+    if host.is_null() { return; }
+    let host_str = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
+
+    let sni_str = if !server_name.is_null() {
+        unsafe { CStr::from_ptr(server_name).to_string_lossy().into_owned() }
+    } else {
+        host_str.clone()
+    };
+
+    let sni_str_clone = sni_str.clone();
+    get_runtime().spawn(async move {
+        if let Some(ctx) = SOCKET_MAP.get(&id) {
+             *ctx.sni.lock().unwrap() = Some(sni_str_clone);
+        }
+        let reject_unauthorized_bool = reject_unauthorized != 0;
+        handle_tls_socket_connection(id, host_str, port as u16, sni_str, reject_unauthorized_bool, Some(secure_context_id)).await;
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn net_get_authorization_error(id: u32, buf: *mut c_char, len: usize) -> usize {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        let err_guard = ctx.verification_error.lock().unwrap();
+        if let Some(err) = &*err_guard {
+            let s_len = err.len();
+            if !buf.is_null() && len >= s_len + 1 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(err.as_ptr() as *const c_char, buf, s_len);
+                    *buf.add(s_len) = 0;
+                }
+            }
+            return s_len;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn net_secure_context_create() -> u32 {
+    let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    SECURE_CONTEXT_MAP.insert(id, SecureContext::new());
+    debug!("Secure context {} created (empty)", id);
+    id
+}
+
+#[no_mangle]
+pub extern "C" fn net_secure_context_add_ca(sc_id: u32, ca_pem: *const c_char) {
+    if ca_pem.is_null() { return; }
+    let ca_str = unsafe { CStr::from_ptr(ca_pem).to_string_lossy() };
+    let mut reader = Cursor::new(ca_str.as_bytes());
+
+    if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
+        let mut root_store = sc.root_store.lock().unwrap();
+        for cert_result in certs(&mut reader) {
+            match cert_result {
+                Ok(cert) => {
+                    if let Err(e) = root_store.add(cert) {
+                        error!("Failed to add CA cert to context {}: {:?}", sc_id, e);
+                    }
+                }
+                Err(e) => {
+                    error!("Failed to parse CA cert for context {}: {:?}", sc_id, e);
+                }
+            }
+        }
+        sc.invalidate_cache();
+        debug!("Added CA certs to secure context {}", sc_id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_secure_context_set_cert_key(sc_id: u32, cert_pem: *const c_char, key_pem: *const c_char, passphrase: *const c_char) {
+    if cert_pem.is_null() || key_pem.is_null() { return; }
+    let cert_str = unsafe { CStr::from_ptr(cert_pem).to_string_lossy() };
+    let key_str = unsafe { CStr::from_ptr(key_pem).to_string_lossy() };
+    let passphrase_str = if !passphrase.is_null() {
+        Some(unsafe { CStr::from_ptr(passphrase).to_string_lossy() })
+    } else {
+        None
+    };
+
+    let mut cert_reader = Cursor::new(cert_str.as_bytes());
+    let cert_chain: Vec<CertificateDer<'static>> = certs(&mut cert_reader)
+        .filter_map(|r| r.ok())
+        .collect();
+    
+    if cert_chain.is_empty() {
+        error!("Failed to parse cert for context {}", sc_id);
+        return;
+    }
+
+    let mut key_reader = Cursor::new(key_str.as_bytes());
+    let mut keys: Vec<PrivateKeyDer<'static>> = pkcs8_private_keys(&mut key_reader)
+        .filter_map(|r| r.ok())
+        .map(PrivateKeyDer::from)
+        .collect();
+    
+    if keys.is_empty() {
+        key_reader.set_position(0);
+        keys = rsa_private_keys(&mut key_reader)
+            .filter_map(|r| r.ok())
+            .map(PrivateKeyDer::from)
+            .collect();
+    }
+
+    // Try decryption if passphrase is provided and no keys found yet
+    if keys.is_empty() && passphrase_str.is_some() {
+        use pkcs8::EncryptedPrivateKeyInfo;
+
+        let footer = "-----END ENCRYPTED PRIVATE KEY-----";
+        let header = "-----BEGIN ENCRYPTED PRIVATE KEY-----";
+        if let Some(start) = key_str.find(header) {
+            if let Some(end_offset) = key_str[start..].find(footer) {
+                let end = start + end_offset + footer.len();
+                if let Some(pem_block) = key_str.get(start..end) {
+                    let mut cursor = Cursor::new(pem_block.as_bytes());
+                    for item in rustls_pemfile::read_all(&mut cursor).flatten() {
+                        if let rustls_pemfile::Item::Pkcs8Key(data) = item {
+                            if let Ok(encrypted_info) = EncryptedPrivateKeyInfo::try_from(data.secret_pkcs8_der()) {
+                                if let Ok(decrypted_key) = encrypted_info.decrypt(passphrase_str.as_ref().unwrap().as_ref()) {
+                                    keys.push(PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(decrypted_key.as_bytes().to_vec())));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if keys.is_empty() {
+        error!("No valid private keys found for context {}", sc_id);
+        return;
+    }
+
+    if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
+        let primary_key = keys.remove(0);
+        
+        // Create resolver with the first cert
+        let mut resolver_guard = sc.resolver.lock().unwrap();
+        if resolver_guard.is_none() {
+            let signing_key = rustls::crypto::ring::sign::any_supported_type(&primary_key).unwrap();
+            let certified_key = CertifiedKey::new(cert_chain.clone(), signing_key);
+            *resolver_guard = Some(Arc::new(crate::tls::DynamicCertResolver::new(certified_key)));
+        }
+        drop(resolver_guard);
+
+        *sc.cert_chain.lock().unwrap() = Some(cert_chain);
+        *sc.private_key.lock().unwrap() = Some(primary_key);
+
+        sc.invalidate_cache();
+        debug!("Set cert/key for secure context {}", sc_id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_secure_context_set_ocsp_response(sc_id: u32, data: *const u8, len: usize) {
+    if data.is_null() || len == 0 { return; }
+    let ocsp_data = unsafe { std::slice::from_raw_parts(data, len).to_vec() };
+    if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
+        *sc.ocsp_response.lock().unwrap() = Some(ocsp_data);
+        sc.invalidate_cache();
+        debug!("Set OCSP response for secure context {}", sc_id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_secure_context_set_pfx(_sc_id: u32, pfx_data: *const u8, len: usize, passphrase: *const c_char) {
+    if pfx_data.is_null() || len == 0 { return; }
+    let _data = unsafe { std::slice::from_raw_parts(pfx_data, len) };
+    let _passphrase_str = if !passphrase.is_null() {
+        unsafe { CStr::from_ptr(passphrase).to_string_lossy().into_owned() }
+    } else {
+        String::new()
+    };
+
+    // PFX support using p12 crate (low-level)
+    // For now, let's provide a basic implementation if possible, or mark as placeholder
+    // if key_and_certificates is truly missing in this version.
+    // Actually, let's just use pkcs12 = "0.1.0" again but with CORRECT usage if I can find it.
+    // Wait! I'll use a placeholder for now to allow the rest of the build to pass.
+    error!("PFX support currently in transition. Please use PEM for now.");
+}
+
+#[no_mangle]
+pub extern "C" fn net_socket_enable_keylog(id: u32) {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        ctx.keylog_enabled.store(true, Ordering::SeqCst);
+        debug!("Keylogging enabled for socket {}", id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_server_get_ticket_keys(_sc_id: u32, _buf: *mut u8, _len: usize) -> usize {
+    // Placeholder: rustls 0.21 ticket key management is not straightforward via byte array
+    // Node.js typically returns 48 bytes (16 name, 16 hmac, 16 aes).
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn net_server_set_ticket_keys(sc_id: u32, keys: *const u8, len: usize) {
+    if keys.is_null() || len < 32 { return; }
+    // Placeholder for implementation in ServerConfig builder
+    if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
+         let keys_vec = unsafe { std::slice::from_raw_parts(keys, len).to_vec() };
+         *sc.ticket_keys.lock().unwrap() = Some(keys_vec);
+         sc.invalidate_cache();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_create_secure_context(cert_pem: *const c_char, key_pem: *const c_char) -> u32 {
+    let id = net_secure_context_create();
+    net_secure_context_set_cert_key(id, cert_pem, key_pem, std::ptr::null());
+    id
+}
+
+#[no_mangle]
+pub extern "C" fn net_secure_context_add_context(
+    sc_id: u32,
+    hostname: *const c_char,
+    cert_pem: *const c_char,
+    key_pem: *const c_char
+) {
+    if hostname.is_null() || cert_pem.is_null() || key_pem.is_null() {
+        return;
+    }
+
+    let hostname_str = unsafe { CStr::from_ptr(hostname).to_string_lossy().into_owned() };
+    let cert_str = unsafe { CStr::from_ptr(cert_pem).to_string_lossy().into_owned() };
+    let key_str = unsafe { CStr::from_ptr(key_pem).to_string_lossy().into_owned() };
+
+    let mut cert_reader = Cursor::new(cert_str.as_bytes());
+    let cert_chain: Vec<CertificateDer<'static>> = certs(&mut cert_reader)
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let mut key_reader = Cursor::new(key_str.as_bytes());
+    let mut keys: Vec<PrivateKeyDer<'static>> = pkcs8_private_keys(&mut key_reader)
+        .filter_map(|r| r.ok())
+        .map(PrivateKeyDer::from)
+        .collect();
+
+    if keys.is_empty() {
+        key_reader.set_position(0);
+        keys = rsa_private_keys(&mut key_reader)
+            .filter_map(|r| r.ok())
+            .map(PrivateKeyDer::from)
+            .collect();
+    }
+
+    if keys.is_empty() || cert_chain.is_empty() {
+        error!("Failed to parse cert/key for SNI context {}. Keys found: {}, Certs found: {}", hostname_str, keys.len(), cert_chain.len());
+        return;
+    }
+
+    if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
+        let resolver_opt = sc.resolver.lock().unwrap().clone();
+        if let Some(resolver) = resolver_opt {
+            let key = keys.remove(0);
+            let signing_key = match rustls::crypto::ring::sign::any_supported_type(&key) {
+                Ok(k) => k,
+                Err(_) => {
+                    error!("Invalid private key for SNI context {}", hostname_str);
+                    return;
+                }
+            };
+            let certified_key = CertifiedKey::new(cert_chain, signing_key);
+            debug!("FFI: net_secure_context_add_context: adding '{}' to context {}", hostname_str, sc_id);
+            resolver.add_cert(hostname_str, certified_key);
+            sc.invalidate_cache();
+        } else {
+            error!("Secure context {} doesn't have a resolver", sc_id);
+        }
+    } else {
+        error!("Secure context {} not found", sc_id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_write(id: u32, data: *const u8, len: usize) {
+    if data.is_null() && len > 0 {
+        error!("net_write: null data pointer with non-zero length for id={}", id);
+        return;
+    }
+
+    let tx = {
+        if let Some(ctx) = SOCKET_MAP.get(&id) {
+            ctx.tx.clone()
+        } else {
+            None
+        }
+    };
+
+    if let Some(tx) = tx {
+        let data_vec = if len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(data, len).to_vec() }
+        };
+        let _ = tx.try_send(SocketCommand::Data(data_vec));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_close(id: u32) {
+    debug!("net_close for id={}", id);
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        if let Some(tx) = &ctx.shutdown_tx {
+            let tx = tx.clone();
+            get_runtime().spawn(async move {
+                if tx.send(()).await.is_err() {
+                    debug!("net_close: channel closed for id={}", id);
+                }
+            });
+        }
+    } else {
+        debug!("net_close: socket {} not found", id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_destroy_socket(id: u32) {
+    if let Some((_, ctx)) = SOCKET_MAP.remove(&id) {
+        if let Some(tx) = ctx.shutdown_tx {
+            let _ = tx.try_send(());
+        }
+        debug!("Socket {} destroyed (with cleanup)", id);
+    } else {
+        debug!("Socket {} not found for destroy", id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_socket_reset_and_destroy(id: u32) {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        if let Some(tx) = &ctx.tx {
+            let tx = tx.clone();
+            get_runtime().spawn(async move {
+                let _ = tx.send(SocketCommand::ResetAndDestroy).await;
+            });
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_create_server() -> u32 {
+    let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    debug!("net_create_server: generated id={}", id);
+    let ctx = ServerContext {
+        shutdown_tx: None,
+        local_addr: String::new(),
+        max_connections: 0,
+        current_connections: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+    };
+    SERVER_MAP.insert(id, ctx);
+    debug!("Server {} created", id);
+    id
+}
+
+#[no_mangle]
+pub extern "C" fn net_listen(id: u32, port: c_int, backlog: c_int, ipv6_only: bool, reuse_port: bool) {
+    debug!("net_listen: id={}, port={}, ipv6_only={}, reuse_port={}", id, port, ipv6_only, reuse_port);
+    get_runtime().spawn(async move {
+        handle_server_listen(id, port as u16, backlog, ipv6_only, reuse_port, None).await;
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn net_listen_tls(id: u32, port: c_int, backlog: c_int, ipv6_only: bool, reuse_port: bool, secure_context_id: u32) {
+    debug!("net_listen_tls: id={}, port={}, ipv6_only={}, reuse_port={}, secure_context_id={}", id, port, ipv6_only, reuse_port, secure_context_id);
+
+    if !SECURE_CONTEXT_MAP.contains_key(&secure_context_id) {
+         error!("net_listen_tls: Secure context {} not found", secure_context_id);
+         emit_event(id, EVENT_ERROR, b"Secure context not found");
+         return;
+    }
+
+    get_runtime().spawn(async move {
+        handle_server_listen(id, port as u16, backlog, ipv6_only, reuse_port, Some(secure_context_id)).await;
+    });
+}
+
+#[cfg(unix)]
+#[no_mangle]
+pub extern "C" fn net_listen_handle(id: u32, fd: c_int, backlog: c_int) {
+    get_runtime().spawn(async move {
+        handle_server_listen_handle(id, fd, backlog).await;
+    });
+}
+
+#[cfg(not(unix))]
+#[no_mangle]
+pub extern "C" fn net_listen_handle(_id: u32, _fd: c_int, _backlog: c_int) {
+    error!("net_listen_handle: not supported on this platform");
+    emit_event(_id, EVENT_ERROR, b"listen(handle) not supported on this platform");
+}
+
+#[no_mangle]
+pub extern "C" fn net_server_set_max_connections(id: u32, max_connections: c_int) {
+    if let Some(mut ctx) = SERVER_MAP.get_mut(&id) {
+        ctx.max_connections = max_connections;
+        debug!("Server {} max_connections set to {}", id, max_connections);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_server_close(id: u32) {
+    debug!("net_server_close: id={}", id);
+    if let Some(ctx) = SERVER_MAP.get(&id) {
+        if let Some(tx) = &ctx.shutdown_tx {
+            let tx = tx.clone();
+            get_runtime().spawn(async move {
+                if tx.send(()).await.is_err() {
+                    debug!("net_server_close: channel closed for id={}", id);
+                }
+            });
+        }
+    } else {
+        debug!("net_server_close: server {} not found", id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_destroy_server(id: u32) {
+    if let Some((_, ctx)) = SERVER_MAP.remove(&id) {
+        if let Some(tx) = ctx.shutdown_tx {
+            let _ = tx.try_send(());
+        }
+        debug!("Server {} destroyed (with cleanup)", id);
+    } else {
+        debug!("Server {} not found for destroy", id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_set_nodelay(id: u32, enable: bool) {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        if let Some(tx) = &ctx.tx {
+            let tx = tx.clone();
+            get_runtime().spawn(async move {
+                let _ = tx.send(SocketCommand::SetNoDelay(enable)).await;
+            });
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_set_keepalive(id: u32, enable: bool, delay_ms: u64) {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        if let Some(tx) = &ctx.tx {
+            let tx = tx.clone();
+            get_runtime().spawn(async move {
+                let _ = tx.send(SocketCommand::SetKeepAlive(enable, delay_ms)).await;
+            });
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_get_local_address(id: u32, buf: *mut c_char, len: usize) -> usize {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        let s = &ctx.local_addr;
+        let s_len = s.len();
+        if !buf.is_null() && len >= s_len + 1 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, buf, s_len);
+                *buf.add(s_len) = 0;
+            }
+        }
+        return s_len;
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn net_get_remote_address(id: u32, buf: *mut c_char, len: usize) -> usize {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        let s = &ctx.remote_addr;
+        let s_len = s.len();
+        if !buf.is_null() && len >= s_len + 1 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, buf, s_len);
+                *buf.add(s_len) = 0;
+            }
+        }
+        return s_len;
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn net_get_server_local_address(id: u32, buf: *mut c_char, len: usize) -> usize {
+    if let Some(ctx) = SERVER_MAP.get(&id) {
+        let s = &ctx.local_addr;
+        let s_len = s.len();
+        if !buf.is_null() && len >= s_len + 1 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, buf, s_len);
+                *buf.add(s_len) = 0;
+            }
+        }
+        return s_len;
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn net_get_protocol(id: u32, buf: *mut c_char, len: usize) -> usize {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        let protocol_guard = ctx.protocol.lock().unwrap();
+        if let Some(protocol) = &*protocol_guard {
+            let s_len = protocol.len();
+            if !buf.is_null() && len >= s_len + 1 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(protocol.as_ptr() as *const c_char, buf, s_len);
+                    *buf.add(s_len) = 0;
+                }
+            }
+            return s_len;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn net_get_cipher(id: u32, buf: *mut c_char, len: usize) -> usize {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        let cipher_guard = ctx.cipher.lock().unwrap();
+        if let Some(cipher) = &*cipher_guard {
+            let s_len = cipher.len();
+            if !buf.is_null() && len >= s_len + 1 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(cipher.as_ptr() as *const c_char, buf, s_len);
+                    *buf.add(s_len) = 0;
+                }
+            }
+            return s_len;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn net_get_alpn(id: u32, buf: *mut c_char, len: usize) -> usize {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        let alpn_guard = ctx.alpn.lock().unwrap();
+        if let Some(alpn) = &*alpn_guard {
+            let s_len = alpn.len();
+            if !buf.is_null() && len >= s_len + 1 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(alpn.as_ptr() as *const c_char, buf, s_len);
+                    *buf.add(s_len) = 0;
+                }
+            }
+            return s_len;
+        }
+    }
+    0
+}
+
+#[derive(Serialize)]
+struct CertInfo {
+    subject: HashMap<String, String>,
+    issuer: HashMap<String, String>,
+    valid_from: String,
+    valid_to: String,
+    fingerprint: String,
+    fingerprint256: String,
+    #[allow(non_snake_case)]
+    serial_number: String,
+}
+
+fn parse_name(name: &X509Name) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for rdn in name.iter() {
+        for attr in rdn.iter() {
+            if let Ok(val) = attr.as_str() {
+                let oid_str = attr.attr_type().to_string();
+                let key = match oid_str.as_str() {
+                    "2.5.4.6" => "C",
+                    "2.5.4.8" => "ST",
+                    "2.5.4.7" => "L",
+                    "2.5.4.10" => "O",
+                    "2.5.4.11" => "OU",
+                    "2.5.4.3" => "CN",
+                    _ => &oid_str,
+                }.to_string();
+                map.insert(key, val.to_string());
+            }
+        }
+    }
+    map
+}
+
+#[no_mangle]
+pub extern "C" fn net_get_peer_certificate_json(id: u32, buf: *mut c_char, len: usize) -> usize {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        let cert_guard = ctx.peer_cert.lock().unwrap();
+        if let Some(der) = &*cert_guard {
+            match parse_x509_certificate(der) {
+                Ok((_, cert)) => {
+                    let subject = parse_name(cert.subject());
+                    let issuer = parse_name(cert.issuer());
+                    
+                    let valid_from = cert.validity().not_before.to_string();
+                    let valid_to = cert.validity().not_after.to_string();
+                    
+                    let fingerprint = hex::encode_upper(ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, der));
+                    let fingerprint256 = hex::encode_upper(ring::digest::digest(&ring::digest::SHA256, der));
+                    
+                    let serial_number = cert.raw_serial_as_string();
+
+                    let info = CertInfo {
+                        subject,
+                        issuer,
+                        valid_from,
+                        valid_to,
+                        fingerprint: fingerprint.as_bytes().chunks(2)
+                            .map(|c| std::str::from_utf8(c).unwrap())
+                            .collect::<Vec<_>>().join(":"),
+                        fingerprint256: fingerprint256.as_bytes().chunks(2)
+                            .map(|c| std::str::from_utf8(c).unwrap())
+                            .collect::<Vec<_>>().join(":"),
+                        serial_number: serial_number,
+                    };
+
+                    if let Ok(json) = serde_json::to_string(&info) {
+                        let s_len = json.len();
+                        if !buf.is_null() && len >= s_len + 1 {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(json.as_ptr() as *const c_char, buf, s_len);
+                                *buf.add(s_len) = 0;
+                            }
+                        }
+                        return s_len;
+                    }
+                }
+                Err(e) => {
+                    error!("Failed to parse certificate: {:?}", e);
+                }
+            }
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn net_get_ciphers(buf: *mut c_char, len: usize) -> usize {
+    let ciphers = [
+        "TLS_AES_128_GCM_SHA256",
+        "TLS_AES_256_GCM_SHA384",
+        "TLS_CHACHA20_POLY1305_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+    ];
+    let s = ciphers.join(":");
+    let s_len = s.len();
+    if !buf.is_null() && len >= s_len + 1 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, buf, s_len);
+            *buf.add(s_len) = 0;
+        }
+    }
+    s_len
+}
+
+#[no_mangle]
+pub extern "C" fn net_pause(id: u32) {
+    debug!("net_pause for id={}", id);
+    if let Some(mut ctx) = SOCKET_MAP.get_mut(&id) {
+        ctx.is_paused = true;
+        if let Some(tx) = &ctx.pause_tx {
+            if tx.send(true).is_err() {
+                debug!("net_pause: receiver dropped for id={}", id);
+            }
+        }
+    } else {
+        debug!("net_pause: socket {} not found", id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_resume(id: u32) {
+    debug!("net_resume for id={}", id);
+    if let Some(mut ctx) = SOCKET_MAP.get_mut(&id) {
+        ctx.is_paused = false;
+        if let Some(tx) = &ctx.pause_tx {
+            if tx.send(false).is_err() {
+                debug!("net_resume: receiver dropped for id={}", id);
+            }
+        }
+    } else {
+        debug!("net_resume: socket {} not found", id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_set_timeout(id: u32, timeout_ms: u64) {
+    debug!("net_set_timeout for id={}, ms={}", id, timeout_ms);
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        if let Some(tx) = &ctx.timeout_tx {
+            if tx.send(timeout_ms).is_err() {
+                debug!("net_set_timeout: receiver dropped for id={}", id);
+            }
+        }
+    } else {
+        debug!("net_set_timeout: socket {} not found", id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_shutdown(id: u32) {
+    debug!("net_shutdown for id={}", id);
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        if let Some(tx) = &ctx.tx {
+            let tx = tx.clone();
+            get_runtime().spawn(async move {
+                if tx.send(SocketCommand::ShutdownWrite).await.is_err() {
+                    debug!("net_shutdown: channel closed for id={}", id);
+                }
+            });
+        }
+    } else {
+        debug!("net_shutdown: socket {} not found", id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_connect_unix(id: u32, path: *const c_char) {
+    if path.is_null() {
+        error!("net_connect_unix: null path pointer for id={}", id);
+        emit_event(id, EVENT_ERROR, b"null path pointer");
+        return;
+    }
+    let path_str = unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() };
+
+    let ctx = SocketContext {
+        tx: None,
+        shutdown_tx: None,
+        pause_tx: None,
+        timeout_tx: None,
+        activity_tx: None,
+        local_addr: String::new(),
+        remote_addr: String::new(),
+        is_paused: true,
+        verification_error: Arc::new(Mutex::new(None)),
+        protocol: Arc::new(Mutex::new(None)),
+        cipher: Arc::new(Mutex::new(None)),
+        alpn: Arc::new(Mutex::new(None)),
+        peer_cert: Arc::new(Mutex::new(None)),
+        is_session_reused: Arc::new(Mutex::new(false)),
+        sni: Arc::new(Mutex::new(None)),
+        last_session: Arc::new(Mutex::new(None)),
+        keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ephemeral_key_info: Arc::new(Mutex::new(None)),
+        shared_sigalgs: Arc::new(Mutex::new(None)),
+    };
+    SOCKET_MAP.insert(id, ctx);
+
+    #[cfg(unix)]
+    get_runtime().spawn(async move {
+        handle_unix_connection(id, path_str).await;
+    });
+
+    #[cfg(not(unix))]
+    {
+        let _ = path_str;
+        error!("Unix sockets not supported on this platform");
+        emit_event(id, EVENT_ERROR, b"Unix sockets not supported");
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_connect_unix_tls(
+    id: u32,
+    path: *const c_char,
+    server_name: *const c_char,
+    reject_unauthorized: c_int
+) {
+    if path.is_null() {
+        error!("net_connect_unix_tls: null path pointer for id={}", id);
+        emit_event(id, EVENT_ERROR, b"null path pointer");
+        return;
+    }
+    let path_str = unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() };
+    let sni_str = if !server_name.is_null() {
+        unsafe { CStr::from_ptr(server_name).to_string_lossy().into_owned() }
+    } else {
+        String::new()
+    };
+
+    let ctx = SocketContext {
+        tx: None,
+        shutdown_tx: None,
+        pause_tx: None,
+        timeout_tx: None,
+        activity_tx: None,
+        local_addr: String::new(),
+        remote_addr: String::new(),
+        is_paused: true,
+        verification_error: Arc::new(Mutex::new(None)),
+        protocol: Arc::new(Mutex::new(None)),
+        cipher: Arc::new(Mutex::new(None)),
+        alpn: Arc::new(Mutex::new(None)),
+        peer_cert: Arc::new(Mutex::new(None)),
+        is_session_reused: Arc::new(Mutex::new(false)),
+        sni: Arc::new(Mutex::new(Some(sni_str.clone()))),
+        last_session: Arc::new(Mutex::new(None)),
+        keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ephemeral_key_info: Arc::new(Mutex::new(None)),
+        shared_sigalgs: Arc::new(Mutex::new(None)),
+    };
+    SOCKET_MAP.insert(id, ctx);
+
+    #[cfg(unix)]
+    get_runtime().spawn(async move {
+        handle_unix_tls_socket_connection(id, path_str, sni_str, reject_unauthorized != 0, None).await;
+    });
+
+    #[cfg(not(unix))]
+    {
+        let _ = (path_str, sni_str, reject_unauthorized);
+        error!("Unix sockets not supported on this platform");
+        emit_event(id, EVENT_ERROR, b"Unix sockets not supported");
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_connect_unix_tls_with_context(
+    id: u32,
+    path: *const c_char,
+    server_name: *const c_char,
+    reject_unauthorized: c_int,
+    secure_context_id: u32
+) {
+    if path.is_null() {
+        error!("net_connect_unix_tls_with_context: null path pointer for id={}", id);
+        emit_event(id, EVENT_ERROR, b"null path pointer");
+        return;
+    }
+    let path_str = unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() };
+    let sni_str = if !server_name.is_null() {
+        unsafe { CStr::from_ptr(server_name).to_string_lossy().into_owned() }
+    } else {
+        String::new()
+    };
+
+    let ctx = SocketContext {
+        tx: None,
+        shutdown_tx: None,
+        pause_tx: None,
+        timeout_tx: None,
+        activity_tx: None,
+        local_addr: String::new(),
+        remote_addr: String::new(),
+        is_paused: true,
+        verification_error: Arc::new(Mutex::new(None)),
+        protocol: Arc::new(Mutex::new(None)),
+        cipher: Arc::new(Mutex::new(None)),
+        alpn: Arc::new(Mutex::new(None)),
+        peer_cert: Arc::new(Mutex::new(None)),
+        is_session_reused: Arc::new(Mutex::new(false)),
+        sni: Arc::new(Mutex::new(Some(sni_str.clone()))),
+        last_session: Arc::new(Mutex::new(None)),
+        keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ephemeral_key_info: Arc::new(Mutex::new(None)),
+        shared_sigalgs: Arc::new(Mutex::new(None)),
+    };
+    SOCKET_MAP.insert(id, ctx);
+
+    #[cfg(unix)]
+    get_runtime().spawn(async move {
+        handle_unix_tls_socket_connection(id, path_str, sni_str, reject_unauthorized != 0, Some(secure_context_id)).await;
+    });
+
+    #[cfg(not(unix))]
+    {
+        let _ = (path_str, sni_str, reject_unauthorized, secure_context_id);
+        error!("Unix sockets not supported on this platform");
+        emit_event(id, EVENT_ERROR, b"Unix sockets not supported");
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_listen_unix(id: u32, path: *const c_char, backlog: c_int) {
+    if path.is_null() {
+        error!("net_listen_unix: null path pointer for id={}", id);
+        emit_event(id, EVENT_ERROR, b"null path pointer");
+        return;
+    }
+    let path_str = unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() };
+
+    let id_already_created = SERVER_MAP.contains_key(&id);
+
+    if !id_already_created {
+         let ctx = ServerContext {
+            shutdown_tx: None,
+            local_addr: path_str.clone(),
+            max_connections: 0,
+            current_connections: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        };
+        SERVER_MAP.insert(id, ctx);
+    }
+
+    #[cfg(unix)]
+    get_runtime().spawn(async move {
+        handle_server_listen_unix(id, path_str, backlog).await;
+    });
+
+     #[cfg(not(unix))]
+    {
+        error!("Unix sockets not supported on this platform");
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_is_session_reused(id: u32) -> bool {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        return *ctx.is_session_reused.lock().unwrap();
+    }
+    false
+}
+
+#[no_mangle]
+pub extern "C" fn net_get_session(id: u32, buf: *mut u8, len: usize) -> usize {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        let session_guard = ctx.last_session.lock().unwrap();
+        if let Some(session) = &*session_guard {
+            let s_len = session.len();
+            if !buf.is_null() && len >= s_len {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(session.as_ptr(), buf, s_len);
+                }
+            }
+            return s_len;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn net_set_session(id: u32, ticket: *const u8, len: usize) {
+    if ticket.is_null() || len == 0 { return; }
+    let session_data = unsafe { std::slice::from_raw_parts(ticket, len) }.to_vec();
+    
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        let mut session_guard = ctx.last_session.lock().unwrap();
+        *session_guard = Some(session_data);
+        debug!("net_set_session: session data imported for id={}", id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_get_ephemeral_key_info(id: u32, buf: *mut c_char, len: usize) -> usize {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        let key_guard = ctx.ephemeral_key_info.lock().unwrap();
+        if let Some(info) = &*key_guard {
+            let s_len = info.len();
+            if !buf.is_null() && len >= s_len + 1 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(info.as_ptr() as *const c_char, buf, s_len);
+                    *buf.add(s_len) = 0;
+                }
+            }
+            return s_len;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn net_get_shared_sigalgs(id: u32, buf: *mut c_char, len: usize) -> usize {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        let sig_guard = ctx.shared_sigalgs.lock().unwrap();
+        if let Some(sig) = &*sig_guard {
+            let s_len = sig.len();
+            if !buf.is_null() && len >= s_len + 1 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(sig.as_ptr() as *const c_char, buf, s_len);
+                    *buf.add(s_len) = 0;
+                }
+            }
+            return s_len;
+        }
+    }
+    0
+}

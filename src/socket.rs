@@ -1,0 +1,605 @@
+//! Socket connection and task management
+//!
+//! This module handles TCP and TLS client connections, DNS resolution,
+//! and spawning the background reader/writer/timeout tasks for each socket.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use log::{debug, error, info};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use rustls::{ClientConfig, RootCertStore};
+use rustls::pki_types::ServerName;
+use tokio_rustls::TlsConnector;
+#[cfg(unix)]
+use tokio::net::UnixStream;
+
+use crate::context::SocketCommand;
+use crate::runtime::{emit_event, get_runtime, SOCKET_MAP, SECURE_CONTEXT_MAP};
+use crate::stream::NetStream;
+use crate::types::{
+    EVENT_CLOSE, EVENT_CONNECT, EVENT_DATA, EVENT_ERROR, EVENT_LOOKUP, EVENT_TIMEOUT, EVENT_WRITTEN,
+};
+
+// -----------------------------------------------------------------------------
+// Socket Connection Logic
+// -----------------------------------------------------------------------------
+
+/// Handles a standard TCP socket connection with DNS resolution and multiple address retry
+pub async fn handle_socket_connection(id: u32, host: String, port: u16) {
+    debug!("Connecting to {}:{}", host, port);
+
+    let addr_str = format!("{}:{}", host, port);
+    match tokio::net::lookup_host(&addr_str).await {
+        Ok(addrs) => {
+            let addrs: Vec<_> = addrs.collect();
+            if addrs.is_empty() {
+                emit_event(id, EVENT_ERROR, "DNS resolution returned no addresses".as_bytes());
+                return;
+            }
+
+            // Emit lookup event for the first address
+            let first_addr = &addrs[0];
+            let ip = first_addr.ip().to_string();
+            let family = if first_addr.is_ipv6() { 6 } else { 4 };
+            let lookup_data = format!("{},{},{}", ip, family, host);
+            emit_event(id, EVENT_LOOKUP, lookup_data.as_bytes());
+
+            // Try all addresses until one succeeds
+            let mut last_error: Option<std::io::Error> = None;
+            for addr in addrs {
+                debug!("Trying to connect to {}", addr);
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => {
+                        debug!("Connected to {}", addr);
+                        // Initialize tasks and context BEFORE emitting EVENT_CONNECT
+                        spawn_socket_tasks(id, NetStream::Tcp(stream));
+                        emit_event(id, EVENT_CONNECT, &[]);
+                        return; // Success, exit early
+                    }
+                    Err(e) => {
+                        debug!("Failed to connect to {}: {}", addr, e);
+                        last_error = Some(e);
+                        // Continue to next address
+                    }
+                }
+            }
+
+            // All addresses failed
+            if let Some(e) = last_error {
+                error!(
+                    "Failed to connect to {}:{} - all addresses exhausted: {}",
+                    host, port, e
+                );
+                emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+            }
+        }
+        Err(e) => {
+            error!("DNS resolution failed for {}: {}", host, e);
+            emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+        }
+    };
+}
+
+/// Handles a TLS socket connection with certificate verification support
+pub async fn handle_tls_socket_connection(
+    id: u32,
+    host: String,
+    port: u16,
+    server_name: String,
+    reject_unauthorized: bool,
+    secure_context_id: Option<u32>,
+) {
+    debug!(
+        "Connecting TLS to {}:{} (sni={}, reject_unauthorized={}, sc_id={:?})",
+        host, port, server_name, reject_unauthorized, secure_context_id
+    );
+
+    // 0. Get verification error Arc
+    let (verification_error_arc, keylog_enabled) = if let Some(ctx) = SOCKET_MAP.get(&id) {
+        (ctx.verification_error.clone(), ctx.keylog_enabled.load(Ordering::SeqCst))
+    } else {
+        return; // Socket already destroyed
+    };
+
+    // 1. Resolve and Connect TCP
+    let addr_str = format!("{}:{}", host, port);
+    let tcp_stream = match tokio::net::lookup_host(&addr_str).await {
+        Ok(addrs) => {
+            let mut last_error = None;
+            let mut connected_stream = None;
+
+            for addr in addrs {
+                debug!("Trying to connect TCP to {}", addr);
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => {
+                        debug!("Connected TCP to {}", addr);
+                        connected_stream = Some(stream);
+                        break;
+                    }
+                    Err(e) => {
+                        last_error = Some(e);
+                    }
+                }
+            }
+
+            match connected_stream {
+                Some(s) => s,
+                None => {
+                    let err_msg = last_error
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "No addresses found".to_string());
+                    error!("Failed to connect TCP for TLS to {}: {}", host, err_msg);
+                    emit_event(id, EVENT_ERROR, err_msg.as_bytes());
+                    return;
+                }
+            }
+        }
+        Err(e) => {
+            error!("DNS resolution failed for {}: {}", host, e);
+            emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+            return;
+        }
+    };
+
+    // 2. Configure TLS
+    let config = if let Some(sc_id) = secure_context_id {
+        if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
+            // Note: For client-only contexts (e.g., custom CA trust), cert_chain and private_key may be None
+            // Don't panic if they're not set - they're only needed for mTLS
+
+            let mut cfg: ClientConfig = (*sc.get_client_config(reject_unauthorized, if keylog_enabled { Some(id) } else { None })).clone();
+            cfg.resumption = tokio_rustls::rustls::client::Resumption::store(
+                Arc::new(crate::tls::ProxyClientSessionStore::new(id, crate::runtime::CLIENT_SESSION_STORE.clone()))
+            );
+            Arc::new(cfg)
+        } else {
+            error!("Secure context {} not found for client connection", sc_id);
+            emit_event(id, EVENT_ERROR, b"Secure context not found");
+            return;
+        }
+    } else {
+        let mut root_cert_store = RootCertStore::empty();
+        root_cert_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let native_certs = rustls_native_certs::load_native_certs();
+        for cert in native_certs.certs {
+            let _ = root_cert_store.add(cert);
+        }
+
+        let verifier = crate::tls::LazyVerifier {
+            reject_unauthorized,
+            error: verification_error_arc,
+            root_cert_store: Arc::new(root_cert_store),
+        };
+
+        let mut cfg = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        
+        if keylog_enabled {
+            cfg.key_log = Arc::new(crate::tls::NitroKeyLog { socket_id: Some(id) });
+        }
+
+        cfg.resumption = rustls::client::Resumption::store(
+            Arc::new(crate::tls::ProxyClientSessionStore::new(id, crate::runtime::CLIENT_SESSION_STORE.clone()))
+        );
+        Arc::new(cfg)
+    };
+
+    let connector = TlsConnector::from(config);
+
+    // Support IP addresses as well as hostnames for ServerName
+    let domain: ServerName<'static> = match server_name.as_str().try_into() {
+        Ok(dns_name) => {
+            let name: rustls::pki_types::ServerName<'_> = dns_name;
+            name.to_owned()
+        }
+        Err(_) => {
+            // Fallback: try parsing as IP if SNI conversion failed
+            if let Ok(ip) = server_name.parse::<std::net::IpAddr>() {
+                 ServerName::from(ip)
+            } else {
+                error!("Invalid server name for TLS: {}", server_name);
+                emit_event(id, EVENT_ERROR, "Invalid server name".as_bytes());
+                return;
+            }
+        }
+    };
+
+    // 3. Handshake
+    crate::runtime::LAST_SESSION_REUSE_ATTEMPTED.store(false, Ordering::SeqCst);
+    debug!("Starting TLS handshake for socket {} with domain {:?}", id, domain);
+    
+    match connector.connect(domain, tcp_stream).await {
+        Ok(tls_stream) => {
+            let (_, session) = tls_stream.get_ref();
+            // In rustls 0.21, we use our store hit flag as a proxy for resumption
+            let is_session_reused = crate::runtime::LAST_SESSION_REUSE_ATTEMPTED.load(std::sync::atomic::Ordering::SeqCst);
+            debug!("TLS handshake successful for socket {}, resumed={}", id, is_session_reused);
+            
+            // Extract TLS metadata
+            let protocol = format!("{:?}", session.protocol_version().unwrap_or(rustls::ProtocolVersion::Unknown(0)));
+            let cipher = format!("{:?}", session.negotiated_cipher_suite().map(|c| c.suite()).unwrap_or(rustls::CipherSuite::Unknown(0)));
+            let alpn = session.alpn_protocol().map(|p| String::from_utf8_lossy(p).to_string());
+            let peer_cert = session.peer_certificates().and_then(|certs| certs.first()).map(|c| c.as_ref().to_vec());
+
+            // Extract advanced metadata (Phase 13) - now available in rustls 0.23!
+            let ephemeral = session.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name()));
+            let sigalgs = session.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
+            debug!("TLS Extracted: kx={:?}, sigalgs={:?}", ephemeral, sigalgs);
+
+            if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
+                *ctx.protocol.lock().unwrap() = Some(protocol);
+                *ctx.cipher.lock().unwrap() = Some(cipher);
+                *ctx.alpn.lock().unwrap() = alpn;
+                *ctx.peer_cert.lock().unwrap() = peer_cert;
+                *ctx.is_session_reused.lock().unwrap() = is_session_reused;
+                *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
+                *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
+            }
+
+            spawn_socket_tasks(id, NetStream::TlsClient(tls_stream));
+            // Trigger standard connect event
+            emit_event(id, EVENT_CONNECT, &[]);
+        }
+        Err(e) => {
+            error!("TLS handshake failed for socket {}: {}", id, e);
+            emit_event(id, EVENT_ERROR, format!("TLS error: {}", e).as_bytes());
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Socket Task Spawning
+// -----------------------------------------------------------------------------
+
+/// Spawns background tasks for a socket and initializes its context
+pub fn spawn_socket_tasks(id: u32, stream: NetStream) {
+    let local_addr_str = stream.local_addr();
+    let peer_addr_str = stream.peer_addr();
+    info!(
+        "Socket {} addresses: local={}, peer={}",
+        id, local_addr_str, peer_addr_str
+    );
+
+    let (tx, rx) = mpsc::channel::<SocketCommand>(32);
+    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
+
+    let start_paused = {
+        if let Some(ctx) = SOCKET_MAP.get(&id) {
+            ctx.is_paused
+        } else {
+            true
+        }
+    };
+
+    let (pause_tx, pause_rx) = watch::channel(start_paused);
+    let (timeout_tx, timeout_rx) = watch::channel(0u64);
+    let (activity_tx, activity_rx) = mpsc::channel::<()>(32);
+
+    {
+        if let Some(mut ctx) = SOCKET_MAP.get_mut(&id) {
+            ctx.tx = Some(tx);
+            ctx.shutdown_tx = Some(shutdown_tx);
+            ctx.pause_tx = Some(pause_tx);
+            ctx.timeout_tx = Some(timeout_tx);
+            ctx.activity_tx = Some(activity_tx.clone());
+            ctx.local_addr = local_addr_str;
+            ctx.remote_addr = peer_addr_str;
+        }
+    }
+
+    spawn_socket_tasks_with_channels(
+        id,
+        stream,
+        None,
+        rx,
+        shutdown_rx,
+        pause_rx,
+        timeout_rx,
+        activity_tx,
+        activity_rx,
+    );
+}
+
+/// Spawns background tasks with pre-created channels (used for server-accepted sockets)
+pub fn spawn_socket_tasks_with_channels(
+    id: u32,
+    stream: NetStream,
+    counter: Option<Arc<AtomicU32>>,
+    rx: mpsc::Receiver<SocketCommand>,
+    shutdown_rx: mpsc::Receiver<()>,
+    mut pause_rx: watch::Receiver<bool>,
+    timeout_rx: watch::Receiver<u64>,
+    activity_tx: mpsc::Sender<()>,
+    activity_rx: mpsc::Receiver<()>,
+) {
+    debug!("Spawning socket tasks for id={}", id);
+    let (mut reader, mut writer) = stream.into_split();
+
+    // 1. Writer
+    let activity_tx_w = activity_tx.clone();
+    let writer_id = id;
+    let mut writer_rx = rx;
+    let mut writer_shutdown_rx = shutdown_rx;
+    get_runtime().spawn(async move {
+        debug!("Socket {} writer task started", writer_id);
+        loop {
+            tokio::select! {
+                res = writer_rx.recv() => {
+                     match res {
+                         Some(cmd) => {
+                             let _ = activity_tx_w.send(()).await;
+                             match cmd {
+                                SocketCommand::Data(data) => {
+                                    match writer.write_all(&data).await {
+                                         Ok(_) => {
+                                             let _ = writer.flush().await;
+                                             emit_event(writer_id, EVENT_WRITTEN, &[]);
+                                         }
+                                         Err(e) => {
+                                             emit_event(writer_id, EVENT_ERROR, format!("Write failed: {}", e).as_bytes());
+                                         }
+                                    }
+                                }
+                                SocketCommand::SetNoDelay(enable) => {
+                                    if let Some(tcp_writer) = writer.as_tcp_writer() {
+                                        let _ = tcp_writer.as_ref().set_nodelay(enable);
+                                    }
+                                }
+                                SocketCommand::SetKeepAlive(enable, delay) => {
+                                    if let Some(tcp_writer) = writer.as_tcp_writer() {
+                                        let sock_ref = socket2::SockRef::from(tcp_writer.as_ref());
+                                        if enable {
+                                            let ka = socket2::TcpKeepalive::new().with_time(Duration::from_millis(delay));
+                                            let _ = sock_ref.set_tcp_keepalive(&ka);
+                                            let _ = sock_ref.set_keepalive(true);
+                                        } else {
+                                            let _ = sock_ref.set_keepalive(false);
+                                        }
+                                    }
+                                }
+                                SocketCommand::ShutdownWrite => {
+                                     let _ = writer.shutdown().await;
+                                 }
+                                 SocketCommand::ResetAndDestroy => {
+                                     if let Some(tcp_writer) = writer.as_tcp_writer() {
+                                         let sock_ref = socket2::SockRef::from(tcp_writer.as_ref());
+                                         let _ = sock_ref.set_linger(Some(Duration::from_secs(0)));
+                                     }
+                                     let _ = writer.shutdown().await;
+                                     break;
+                                 }
+                             }
+                         }
+                         None => { break; }
+                     }
+                }
+                _ = writer_shutdown_rx.recv() => {
+                     break;
+                 }
+            }
+        }
+    });
+
+    // 2. Reader
+    let activity_tx_r = activity_tx.clone();
+    let counter_r = counter.clone();
+    let reader_id = id;
+    get_runtime().spawn(async move {
+        debug!("Socket {} reader task started", reader_id);
+        pause_rx.mark_changed();
+        let mut buf = [0u8; 65536];
+        loop {
+            let current_paused = *pause_rx.borrow();
+            if current_paused {
+                if pause_rx.changed().await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            match reader.read(&mut buf).await {
+                Ok(0) => {
+                    emit_event(reader_id, EVENT_CLOSE, &[]);
+                    if let Some(c) = &counter_r {
+                        c.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    let _ = activity_tx_r.send(()).await;
+                    emit_event(reader_id, EVENT_DATA, &buf[..n]);
+                }
+                Err(e) => {
+                    // For TLS, UnexpectedEof implies the connection was closed without a close_notify
+                    // which is common for many HTTPS servers. We treat it as a standard close.
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        emit_event(reader_id, EVENT_CLOSE, &[]);
+                    } else {
+                        emit_event(reader_id, EVENT_ERROR, e.to_string().as_bytes());
+                    }
+                    if let Some(c) = &counter_r {
+                        c.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    break;
+                }
+            }
+        }
+    });
+
+    // 3. Timeout Watcher
+    let watcher_id = id;
+    let mut watcher_timeout_rx = timeout_rx;
+    let mut watcher_activity_rx = activity_rx;
+    get_runtime().spawn(async move {
+        debug!("Socket {} timeout task started", watcher_id);
+        let mut current_timeout = 0u64;
+        loop {
+            let delay = if current_timeout > 0 {
+                Duration::from_millis(current_timeout)
+            } else {
+                Duration::from_secs(3600 * 24 * 365)
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => { if current_timeout > 0 { emit_event(watcher_id, EVENT_TIMEOUT, &[]); } }
+                _ = watcher_activity_rx.recv() => { }
+                change = watcher_timeout_rx.changed() => {
+                    if change.is_err() { break; }
+                    current_timeout = *watcher_timeout_rx.borrow();
+                }
+            }
+        }
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Unix Domain Sockets
+// -----------------------------------------------------------------------------
+
+#[cfg(unix)]
+pub async fn handle_unix_connection(id: u32, path: String) {
+    debug!("Connecting to Unix socket: {}", path);
+    match UnixStream::connect(&path).await {
+        Ok(stream) => {
+            debug!("Connected to Unix socket {}", path);
+            emit_event(id, EVENT_CONNECT, &[]);
+            spawn_socket_tasks(id, NetStream::Unix(stream));
+        }
+        Err(e) => {
+            error!("Failed to connect to Unix socket {}: {}", path, e);
+            let err_msg = e.to_string();
+            emit_event(id, EVENT_ERROR, err_msg.as_bytes());
+        }
+    }
+}
+
+#[cfg(unix)]
+pub async fn handle_unix_tls_socket_connection(
+    id: u32,
+    path: String,
+    server_name: String,
+    reject_unauthorized: bool,
+    secure_context_id: Option<u32>,
+) {
+    debug!(
+        "Connecting Unix TLS to {} (sni={}, reject_unauthorized={}, sc_id={:?})",
+        path, server_name, reject_unauthorized, secure_context_id
+    );
+
+    // 0. Get verification error Arc and keylog status
+    let (verification_error_arc, keylog_enabled) = if let Some(ctx) = SOCKET_MAP.get(&id) {
+        (ctx.verification_error.clone(), ctx.keylog_enabled.load(Ordering::SeqCst))
+    } else {
+        return;
+    };
+
+    // 1. Connect UnixStream
+    let unix_stream = match UnixStream::connect(&path).await {
+        Ok(s) => s,
+        Err(e) => {
+            error!("Failed to connect Unix socket for TLS at {}: {}", path, e);
+            emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+            return;
+        }
+    };
+
+    // 2. Build TlsConnector
+    let config = if let Some(sc_id) = secure_context_id {
+        if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
+            let mut cfg: ClientConfig = (*sc.get_client_config(reject_unauthorized, if keylog_enabled { Some(id) } else { None })).clone();
+            cfg.resumption = rustls::client::Resumption::store(
+                Arc::new(crate::tls::ProxyClientSessionStore::new(id, crate::runtime::CLIENT_SESSION_STORE.clone()))
+            );
+            Arc::new(cfg)
+        } else {
+            error!("Secure context {} not found for Unix client connection", sc_id);
+            emit_event(id, EVENT_ERROR, b"Secure context not found");
+            return;
+        }
+    } else {
+        let mut root_cert_store = RootCertStore::empty();
+        root_cert_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let native_certs = rustls_native_certs::load_native_certs();
+        for cert in native_certs.certs {
+            let _ = root_cert_store.add(cert);
+        }
+
+        let verifier = crate::tls::LazyVerifier::new(reject_unauthorized);
+        let mut cfg = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        
+        cfg.resumption = rustls::client::Resumption::store(
+            Arc::new(crate::tls::ProxyClientSessionStore::new(id, crate::runtime::CLIENT_SESSION_STORE.clone()))
+        );
+        if keylog_enabled {
+            cfg.key_log = Arc::new(crate::tls::NitroKeyLog { socket_id: Some(id) });
+        }
+        Arc::new(cfg)
+    };
+
+    let connector = TlsConnector::from(config);
+    let domain = if server_name.is_empty() {
+        "localhost".to_string()
+    } else {
+        server_name
+    };
+
+    let p_domain: ServerName<'static> = match domain.as_str().try_into() {
+        Ok(dns_name) => {
+            let name: rustls::pki_types::ServerName<'_> = dns_name;
+            name.to_owned()
+        }
+        Err(_) => {
+            emit_event(id, EVENT_ERROR, b"Invalid server name");
+            return;
+        }
+    };
+
+    // 3. Handshake
+    match connector.connect(p_domain, unix_stream).await {
+        Ok(tls_stream) => {
+            debug!("Unix TLS Handshake successful");
+            let (_, conn) = tls_stream.get_ref();
+            
+            // Store TLS metadata
+            if let Some(ctx) = SOCKET_MAP.get(&id) {
+                if let Some(v) = conn.protocol_version() {
+                    *ctx.protocol.lock().unwrap() = Some(format!("{:?}", v));
+                }
+                if let Some(c) = conn.negotiated_cipher_suite() {
+                    *ctx.cipher.lock().unwrap() = Some(format!("{:?}", c.suite()));
+                }
+                if let Some(alpn) = conn.alpn_protocol() {
+                    *ctx.alpn.lock().unwrap() = Some(String::from_utf8_lossy(alpn).into_owned());
+                }
+                
+                // Advanced metadata (Phase 13) - now available in rustls 0.23!
+                let ephemeral = conn.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name()));
+                let sigalgs = conn.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
+                *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
+                *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
+
+                let is_session_reused = crate::runtime::LAST_SESSION_REUSE_ATTEMPTED.load(std::sync::atomic::Ordering::SeqCst);
+                *ctx.is_session_reused.lock().unwrap() = is_session_reused;
+            }
+
+            emit_event(id, EVENT_CONNECT, &[]);
+            spawn_socket_tasks(id, NetStream::TlsClientUnix(tls_stream));
+        }
+        Err(e) => {
+            error!("Unix TLS Handshake failed: {}", e);
+            // Check if it was a verification error we suppressed
+            let suppressed_error = verification_error_arc.lock().unwrap().take();
+            if let Some(err_str) = suppressed_error {
+                emit_event(id, EVENT_ERROR, err_str.as_bytes());
+            } else {
+                emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+            }
+        }
+    }
+}

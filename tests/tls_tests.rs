@@ -1,0 +1,303 @@
+use rust_c_net::{
+    net_init, net_connect_tls, net_create_socket, 
+    net_create_server, net_create_secure_context, net_listen_tls,
+    net_get_protocol, net_get_cipher, net_get_alpn,
+    net_get_server_local_address, net_get_peer_certificate_json,
+    net_is_session_reused, net_set_session, net_resume,
+    net_get_authorization_error, net_get_ciphers
+};
+use std::ffi::{CString, CStr};
+use std::ptr;
+use std::time::Duration;
+
+mod common;
+use common::{
+    init_test_env, mock_callback, start_echo_server, wait_for_event, clear_events,
+    EVENT_ERROR,
+};
+
+#[tokio::test]
+async fn test_tls_handshake_failure_on_plain_server() {
+    init_test_env();
+    clear_events();
+
+    // 1. Initialize environment
+    net_init(mock_callback, ptr::null_mut());
+
+    // 2. Start a PLAIN TCP echo server (not TLS)
+    let (port, _server_handle) = start_echo_server().await;
+
+    // 3. Create a socket
+    let socket_id = net_create_socket();
+
+    // 4. Try to connect with TLS to the plain server
+    // This should fail during handshake
+    let host = CString::new("127.0.0.1").unwrap();
+    let sni = CString::new("localhost").unwrap(); // SNI
+
+    net_connect_tls(socket_id, host.as_ptr(), port as i32, sni.as_ptr(), 1);
+
+    // 5. Expect an ERROR event (TLS handshake error)
+    // The server will echo the "Client Hello" back, which is NOT a valid Server Hello, so client reports error.
+    let event = wait_for_event(socket_id, EVENT_ERROR, 2000).await;
+    
+    assert!(event.is_some(), "Expected TLS handshake error event");
+    let error_msg = String::from_utf8(event.unwrap().data).unwrap();
+    println!("Received expected TLS error: {}", error_msg);
+    // Error message usually contains "invalid dnsname" or "corrupt message" or similar depending on rustls version and what happened
+    // In this case, since we used "127.0.0.1" but SNI "localhost", rustls might complain about IP vs SNI if we used "localhost" as host?
+    // Actually, `net_connect_tls` does lookup on `host`.
+}
+
+#[tokio::test]
+async fn test_tls_metadata_inspection() {
+    init_test_env();
+    clear_events();
+
+    // 1. Initialize
+    net_init(mock_callback, ptr::null_mut());
+
+    // 2. Create Secure Context (using test certs)
+    let cert_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/cert.pem");
+    let key_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/key.pem");
+    
+    let cert_cstr = CString::new(cert_pem).unwrap();
+    let key_cstr = CString::new(key_pem).unwrap();
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+    assert!(sc_id > 0, "Failed to create secure context");
+
+    // 3. Start TLS Server
+    let server_id = net_create_server();
+    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    
+    // Wait for server to start and get port
+    wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
+    
+    let mut addr_buf = [0i8; 256];
+    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
+    let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
+    println!("Server listening on port {}", port);
+
+    // 4. Connect TLS Client
+    let client_id = net_create_socket();
+    let host = CString::new("127.0.0.1").unwrap();
+    let sni = CString::new("localhost").unwrap();
+    
+    // reject_unauthorized = false because it's a self-signed cert
+    net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+
+    // 5. Wait for connection
+    let connect_event = wait_for_event(client_id, common::EVENT_CONNECT, 2000).await;
+    assert!(connect_event.is_some(), "TLS client failed to connect");
+
+    // 6. Inspect metadata
+    let mut proto_buf = [0i8; 128];
+    let mut cipher_buf = [0i8; 256];
+    let mut alpn_buf = [0i8; 64];
+
+    net_get_protocol(client_id, proto_buf.as_mut_ptr(), proto_buf.len());
+    net_get_cipher(client_id, cipher_buf.as_mut_ptr(), cipher_buf.len());
+    net_get_alpn(client_id, alpn_buf.as_mut_ptr(), alpn_buf.len());
+
+    let proto = unsafe { CStr::from_ptr(proto_buf.as_ptr()).to_string_lossy() };
+    let cipher = unsafe { CStr::from_ptr(cipher_buf.as_ptr()).to_string_lossy() };
+    let alpn = unsafe { CStr::from_ptr(alpn_buf.as_ptr()).to_string_lossy() };
+
+    println!("TLS Protocol: {}", proto);
+    println!("TLS Cipher: {}", cipher);
+    println!("TLS ALPN: {}", alpn);
+
+    assert!(!proto.is_empty(), "Protocol should not be empty");
+    assert!(!cipher.is_empty(), "Cipher should not be empty");
+    // ALPN might be empty if not negotiated, but we can check if it's "Unknown" or similar if we set one
+
+    // 7. Check authorization error (should be set since we used self-signed cert)
+    let mut auth_err_buf = [0i8; 1024];
+    let auth_err_len = net_get_authorization_error(client_id, auth_err_buf.as_mut_ptr(), auth_err_buf.len());
+    let auth_err = unsafe { CStr::from_ptr(auth_err_buf.as_ptr()).to_string_lossy() };
+    
+    println!("Authorization error length: {}", auth_err_len);
+    println!("Authorization error: {}", auth_err);
+    
+    assert!(auth_err_len > 0, "Authorization error should be set for self-signed cert");
+    assert!(auth_err.contains("CaUsedAsEndEntity") || auth_err.contains("UnknownIssuer"), 
+            "Expected cert verification error, got: {}", auth_err);
+}
+
+#[tokio::test]
+async fn test_tls_certificate_parsing() {
+    init_test_env();
+    clear_events();
+
+    // 1. Initialize
+    net_init(mock_callback, ptr::null_mut());
+
+    // 2. Create Secure Context
+    let cert_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/cert.pem");
+    let key_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/key.pem");
+    
+    let cert_cstr = CString::new(cert_pem).unwrap();
+    let key_cstr = CString::new(key_pem).unwrap();
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+
+    // 3. Start TLS Server
+    let server_id = net_create_server();
+    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
+    
+    let mut addr_buf = [0i8; 256];
+    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
+    let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
+
+    // 4. Connect TLS Client
+    let client_id = net_create_socket();
+    let host = CString::new("127.0.0.1").unwrap();
+    let sni = CString::new("localhost").unwrap();
+    net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    wait_for_event(client_id, common::EVENT_CONNECT, 2000).await;
+
+    // 5. Get Certificate JSON
+    let mut json_buf = [0i8; 8192];
+    let len = net_get_peer_certificate_json(client_id, json_buf.as_mut_ptr(), json_buf.len());
+    assert!(len > 0, "Certificate JSON should not be empty");
+
+    let json_str = unsafe { CStr::from_ptr(json_buf.as_ptr()).to_string_lossy() };
+    println!("Certificate JSON: {}", json_str);
+
+    // 6. Verify JSON content
+    let info: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    
+    assert!(info.get("subject").is_some());
+    assert!(info.get("issuer").is_some());
+    assert!(info.get("valid_from").is_some());
+    assert!(info.get("valid_to").is_some());
+    assert!(info.get("fingerprint").is_some());
+    assert!(info.get("fingerprint256").is_some());
+    assert!(info.get("serial_number").is_some());
+
+    let subject = info.get("subject").unwrap().as_object().unwrap();
+    assert_eq!(subject.get("CN").unwrap().as_str().unwrap(), "localhost");
+    
+    let fingerprint = info.get("fingerprint").unwrap().as_str().unwrap();
+    assert!(fingerprint.contains(':'), "Fingerprint should be colon-separated");
+    assert_eq!(fingerprint.len(), 59); // 20 bytes * 2 chars + 19 colons = 59
+}
+
+#[tokio::test]
+async fn test_tls_session_resumption() {
+    init_test_env();
+    clear_events();
+
+    // 1. Initialize
+    net_init(mock_callback, ptr::null_mut());
+
+    // 2. Create Secure Context
+    let cert_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/cert.pem");
+    let key_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/key.pem");
+    
+    let cert_cstr = CString::new(cert_pem).unwrap();
+    let key_cstr = CString::new(key_pem).unwrap();
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+
+    // 3. Start TLS Server
+    let server_id = net_create_server();
+    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
+    
+    let mut addr_buf = [0i8; 256];
+    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
+    let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
+
+    // 4. First Connection (Full Handshake)
+    let client1_id = net_create_socket();
+    let host = CString::new("127.0.0.1").unwrap();
+    let sni = CString::new("localhost").unwrap();
+    net_connect_tls(client1_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    wait_for_event(client1_id, common::EVENT_CONNECT, 2000).await;
+    net_resume(client1_id);
+
+    // Verify NOT resumed
+    assert!(!net_is_session_reused(client1_id), "First connection should not be resumed");
+
+    // 5. Short sleep to allow the ticket to be received and processed
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    
+    // 6. Second Connection (Should be RESUMED)
+    let client2_id = net_create_socket();
+    net_connect_tls(client2_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    wait_for_event(client2_id, common::EVENT_CONNECT, 2000).await;
+    net_resume(client2_id);
+
+    // Verify RESUMED
+    assert!(net_is_session_reused(client2_id), "Second connection to same host should be resumed");
+}
+
+#[tokio::test]
+async fn test_tls_reject_unauthorized() {
+    init_test_env();
+    clear_events();
+
+    // 1. Initialize
+    net_init(mock_callback, ptr::null_mut());
+
+    // 2. Create Secure Context (self-signed cert)
+    let cert_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/cert.pem");
+    let key_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/key.pem");
+    
+    let cert_cstr = CString::new(cert_pem).unwrap();
+    let key_cstr = CString::new(key_pem).unwrap();
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+    assert!(sc_id > 0, "Failed to create secure context");
+
+    // 3. Start TLS Server
+    let server_id = net_create_server();
+    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    
+    wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
+    
+    let mut addr_buf = [0i8; 256];
+    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
+    let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
+    println!("Server listening on port {}", port);
+
+    // 4. Connect TLS Client with reject_unauthorized = TRUE (should fail)
+    let client_id = net_create_socket();
+    let host = CString::new("127.0.0.1").unwrap();
+    let sni = CString::new("localhost").unwrap();
+    
+    // reject_unauthorized = true - should reject self-signed cert
+    net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 1);
+
+    // 5. Expect ERROR event, not CONNECT
+    let error_event = wait_for_event(client_id, common::EVENT_ERROR, 2000).await;
+    let connect_event = wait_for_event(client_id, common::EVENT_CONNECT, 500).await;
+    
+    println!("Error event: {:?}", error_event);
+    println!("Connect event: {:?}", connect_event);
+    
+    assert!(error_event.is_some(), "TLS handshake with self-signed cert should emit ERROR event");
+    assert!(connect_event.is_none(), "TLS handshake with self-signed cert should NOT emit CONNECT event");
+    
+    // Verify error message contains cert rejection info
+    if let Some(evt) = error_event {
+        let err_msg = String::from_utf8_lossy(&evt.data);
+        println!("TLS Error: {}", err_msg);
+        assert!(err_msg.contains("certificate") || err_msg.contains("TLS"), 
+                "Error should be about certificate verification: {}", err_msg);
+    }
+}
+#[test]
+fn test_get_ciphers() {
+    init_test_env();
+    let mut buf = [0i8; 1024];
+    let len = net_get_ciphers(buf.as_mut_ptr(), buf.len());
+    assert!(len > 0);
+    
+    use std::ffi::CStr;
+    let s = unsafe { CStr::from_ptr(buf.as_ptr()).to_string_lossy() };
+    assert!(s.contains("TLS_AES_128_GCM_SHA256"));
+}

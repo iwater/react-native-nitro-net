@@ -14,12 +14,17 @@ use lazy_static::lazy_static;
 /// 事件类型常量 (与 lib.rs 保持一致)
 pub const EVENT_CONNECT: c_int = 1;
 pub const EVENT_DATA: c_int = 2;
+#[allow(dead_code)]
 pub const EVENT_ERROR: c_int = 3;
+#[allow(dead_code)]
 pub const EVENT_CLOSE: c_int = 4;
 pub const EVENT_DRAIN: c_int = 5;
 pub const EVENT_CONNECTION: c_int = 6;
 pub const EVENT_TIMEOUT: c_int = 7;
 pub const EVENT_LOOKUP: c_int = 8;
+pub const EVENT_SESSION: c_int = 9;
+pub const EVENT_KEYLOG: c_int = 10;
+pub const EVENT_OCSP: c_int = 11;
 
 /// 接收到的事件记录
 #[derive(Debug, Clone)]
@@ -36,10 +41,12 @@ lazy_static! {
 
 static INIT: Once = Once::new();
 
-/// 初始化测试环境 (设置 logger 等)
+/// 初始化测试环境 (设置 logger 和 CryptoProvider)
 pub fn init_test_env() {
     INIT.call_once(|| {
         let _ = env_logger::builder().is_test(true).try_init();
+        // Install ring as the default crypto provider for rustls 0.23
+        let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
 

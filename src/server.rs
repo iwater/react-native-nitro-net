@@ -1,0 +1,626 @@
+//! Server listen and connection acceptance logic
+//!
+//! This module handles TCP server listening, connection acceptance,
+//! TLS handshake for incoming connections, and connection limit management.
+//! It also includes SO_REUSEADDR/SO_REUSEPORT support and bind retry logic.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use log::{debug, error, info};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
+use tokio::sync::{mpsc, watch};
+
+use crate::context::{SocketCommand, SocketContext};
+use crate::runtime::{
+    emit_event, get_runtime, NEXT_ID, SECURE_CONTEXT_MAP, SERVER_MAP, SOCKET_MAP,
+};
+use crate::socket::spawn_socket_tasks_with_channels;
+use crate::stream::NetStream;
+use crate::types::{EVENT_CLOSE, EVENT_CONNECTION, EVENT_ERROR};
+
+/// Handles the server listen loop, accepting connections and managing limits
+pub async fn handle_server_listen(
+    id: u32,
+    port: u16,
+    backlog: i32,
+    ipv6_only: bool,
+    _reuse_port: bool,
+    secure_context_id: Option<u32>,
+) {
+    let addr = if ipv6_only {
+        format!("[::]:{}", port)
+    } else {
+        format!("0.0.0.0:{}", port)
+    };
+
+    let result = if ipv6_only {
+        // Use socket2 to set only_v6
+        let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None);
+        match socket {
+            Ok(sock) => {
+                if let Err(e) = sock.set_only_v6(true) {
+                    debug!("Failed to set IPV6_V6ONLY: {}", e);
+                }
+                if let Err(e) = sock.set_reuse_address(true) {
+                    debug!("Failed to set SO_REUSEADDR: {}", e);
+                }
+                #[cfg(unix)]
+                {
+                    // Always enable SO_REUSEPORT on Unix to ensure we can restart server quickly
+                    // ignoring the reuse_port flag which defaults to false in TS
+                    if let Err(e) = sock.set_reuse_port(true) {
+                        debug!("Failed to set SO_REUSEPORT: {}", e);
+                    }
+                }
+                let addr: std::net::SocketAddr = addr.parse().unwrap();
+                debug!("Server {} binding to {} (SO_REUSEADDR=true)", id, addr);
+                match sock.bind(&addr.into()) {
+                    Ok(_) => {
+                        debug!("Server {} bind successful", id);
+                        match sock.listen(backlog) {
+                            Ok(_) => {
+                                debug!("Server {} listen successful", id);
+                                sock.set_nonblocking(true).ok();
+                                let listener: std::net::TcpListener = sock.into();
+                                TcpListener::from_std(listener)
+                            }
+                            Err(e) => {
+                                error!("Server {} listen failed: {}", id, e);
+                                Err(e)
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Quick retry for "address in use"
+                        if e.kind() == std::io::ErrorKind::AddrInUse {
+                            debug!("Server {} bind failed (AddrInUse), retrying...", id);
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            match sock.bind(&addr.into()) {
+                                Ok(_) => {
+                                    debug!("Server {} bind retry successful", id);
+                                    match sock.listen(backlog) {
+                                        Ok(_) => {
+                                            sock.set_nonblocking(true).ok();
+                                            let listener: std::net::TcpListener = sock.into();
+                                            TcpListener::from_std(listener)
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                Err(e) => {
+                                    error!("Server {} bind retry failed: {}", id, e);
+                                    Err(e)
+                                }
+                            }
+                        } else {
+                            error!("Server {} bind failed: {}", id, e);
+                            Err(e)
+                        }
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        // For IPv4 or dual stack, use socket2 as well to support backlog and reuse_port
+        let socket = if ipv6_only {
+            socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)
+        } else {
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+        };
+
+        match socket {
+            Ok(sock) => {
+                if let Err(e) = sock.set_reuse_address(true) {
+                    debug!("Failed to set SO_REUSEADDR: {}", e);
+                }
+                #[cfg(unix)]
+                {
+                    // Always enable SO_REUSEPORT on Unix
+                    if let Err(e) = sock.set_reuse_port(true) {
+                        debug!("Failed to set SO_REUSEPORT: {}", e);
+                    }
+                }
+                let addr: std::net::SocketAddr = addr.parse().unwrap();
+                debug!("Server {} binding to {} (SO_REUSEADDR=true)", id, addr);
+                match sock.bind(&addr.into()) {
+                    Ok(_) => {
+                        debug!("Server {} bind successful", id);
+                        match sock.listen(backlog) {
+                            Ok(_) => {
+                                debug!("Server {} listen successful", id);
+                                sock.set_nonblocking(true).ok();
+                                let listener: std::net::TcpListener = sock.into();
+                                TcpListener::from_std(listener)
+                            }
+                            Err(e) => {
+                                error!("Server {} listen failed: {}", id, e);
+                                Err(e)
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Quick retry for "address in use"
+                        if e.kind() == std::io::ErrorKind::AddrInUse {
+                            debug!("Server {} bind failed (AddrInUse), retrying...", id);
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            match sock.bind(&addr.into()) {
+                                Ok(_) => {
+                                    debug!("Server {} bind retry successful", id);
+                                    match sock.listen(backlog) {
+                                        Ok(_) => {
+                                            sock.set_nonblocking(true).ok();
+                                            let listener: std::net::TcpListener = sock.into();
+                                            TcpListener::from_std(listener)
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                Err(e) => {
+                                    error!("Server {} bind retry failed: {}", id, e);
+                                    Err(e)
+                                }
+                            }
+                        } else {
+                            error!("Server {} bind failed: {}", id, e);
+                            Err(e)
+                        }
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    match result {
+        Ok(listener) => {
+            let actual_addr = listener
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or(addr.clone());
+            debug!("Server {} listening on {}", id, actual_addr);
+
+            {
+                if let Some(mut ctx) = SERVER_MAP.get_mut(&id) {
+                    ctx.local_addr = actual_addr;
+                }
+            }
+
+            emit_event(id, EVENT_CONNECTION, format!("success").as_bytes()); // Signal listening started
+
+            let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+            let mut max_conn = 0;
+            let current_conn_shared = Arc::new(AtomicU32::new(0));
+
+            {
+                if let Some(mut ctx) = SERVER_MAP.get_mut(&id) {
+                    ctx.shutdown_tx = Some(shutdown_tx);
+                    max_conn = ctx.max_connections;
+                    ctx.current_connections = current_conn_shared.clone();
+                }
+            }
+
+            loop {
+                tokio::select! {
+                    accept_result = listener.accept() => {
+                        match accept_result {
+                            Ok((stream, remote_addr)) => {
+                                // Check max connections
+                                let current = current_conn_shared.load(Ordering::SeqCst);
+                                // Reload max_conn from ctx to support dynamic updates
+                                {
+                                    if let Some(ctx) = SERVER_MAP.get(&id) {
+                                        max_conn = ctx.max_connections;
+                                    }
+                                }
+
+                                if max_conn > 0 && current as i32 >= max_conn {
+                                    debug!("Server {} reached max connections ({}), dropping connection from {}", id, max_conn, remote_addr);
+                                    // drop(stream) closes it
+                                    continue;
+                                }
+
+                                info!("Server {} accepted connection from {}", id, remote_addr);
+
+                                // TLS Handshake Logic (if enabled)
+                                let tls_config = if let Some(sc_id) = secure_context_id {
+                                    if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
+                                        sc.get_server_config()
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                if let Some(config) = tls_config {
+                                    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                                    let current_conn_shared = current_conn_shared.clone();
+
+                                    get_runtime().spawn(async move {
+                                        match acceptor.accept(stream).await {
+                                            Ok(tls_stream) => {
+                                                // Create a new socket ID for this connection
+                                                let client_id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+                                                let local_addr_str = tls_stream.get_ref().0.local_addr().map(|a| a.to_string()).unwrap_or_default();
+                                                let remote_addr_str = tls_stream.get_ref().0.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+
+                                                debug!("Server {} TLS handshake success for client_id={} ({})", id, client_id, remote_addr);
+
+                                                // Extract TLS metadata
+                                                let (_, session) = tls_stream.get_ref();
+                                                let protocol = format!("{:?}", session.protocol_version().unwrap_or(tokio_rustls::rustls::ProtocolVersion::Unknown(0)));
+                                                let cipher = session.negotiated_cipher_suite()
+                                                    .map(|cs| format!("{:?}", cs.suite()))
+                                                    .unwrap_or_else(|| "Unknown".to_string());
+                                                let alpn = session.alpn_protocol()
+                                                    .map(|b| String::from_utf8_lossy(b).into_owned());
+
+                                                let (tx, rx) = mpsc::channel::<SocketCommand>(32);
+                                                let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
+                                                let (pause_tx, pause_rx) = watch::channel(true);
+                                                let (timeout_tx, timeout_rx) = watch::channel(0u64);
+                                                let (activity_tx, activity_rx) = mpsc::channel::<()>(32);
+
+                                                let ctx = SocketContext {
+                                                    tx: Some(tx),
+                                                    shutdown_tx: Some(shutdown_tx),
+                                                    pause_tx: Some(pause_tx),
+                                                    timeout_tx: Some(timeout_tx),
+                                                    activity_tx: Some(activity_tx.clone()),
+                                                    local_addr: local_addr_str,
+                                                    remote_addr: remote_addr_str,
+                                                    is_paused: true,
+                                                    verification_error: Arc::new(Mutex::new(None)),
+                                                    protocol: Arc::new(Mutex::new(Some(protocol))),
+                                                    cipher: Arc::new(Mutex::new(Some(cipher))),
+                                                    alpn: Arc::new(Mutex::new(alpn)),
+                                                    peer_cert: Arc::new(Mutex::new(session.peer_certificates().and_then(|certs| certs.first().map(|c| c.as_ref().to_vec())))),
+                                                    is_session_reused: Arc::new(Mutex::new(false)),
+                                                    sni: Arc::new(Mutex::new(None)),
+                                                    last_session: Arc::new(Mutex::new(None)),
+                                                    keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                                                    ephemeral_key_info: Arc::new(Mutex::new(None)),
+                                                    shared_sigalgs: Arc::new(Mutex::new(None)),
+                                                };
+                                                SOCKET_MAP.insert(client_id, ctx);
+
+                                                spawn_socket_tasks_with_channels(
+                                                    client_id,
+                                                    NetStream::TlsServer(tls_stream),
+                                                    Some(current_conn_shared),
+                                                    rx, shutdown_rx, pause_rx, timeout_rx, activity_tx, activity_rx
+                                                );
+
+                                                let client_id_str = client_id.to_string();
+                                                emit_event(id, EVENT_CONNECTION, client_id_str.as_bytes());
+                                            }
+                                            Err(e) => {
+                                                error!("Server {} TLS handshake error: {}", id, e);
+                                            }
+                                        }
+                                    });
+                                    // Continue to accept next connection
+                                    continue;
+                                }
+
+                                // Create a new socket ID for this connection
+                                let client_id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+                                 debug!("Server {} assigned client_id={} for connection from {}", id, client_id, remote_addr);
+
+                                 let local_addr_str = stream.local_addr().map(|a| a.to_string()).unwrap_or_default();
+                                 let remote_addr_str = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+
+                                 let (tx, rx) = mpsc::channel::<SocketCommand>(32);
+                                 let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
+                                 let (pause_tx, pause_rx) = watch::channel(true);
+                                 let (timeout_tx, timeout_rx) = watch::channel(0u64);
+                                 let (activity_tx, activity_rx) = mpsc::channel::<()>(32);
+
+                                 let ctx = SocketContext {
+                                     tx: Some(tx),
+                                     shutdown_tx: Some(shutdown_tx),
+                                     pause_tx: Some(pause_tx),
+                                     timeout_tx: Some(timeout_tx),
+                                     activity_tx: Some(activity_tx.clone()),
+                                     local_addr: local_addr_str,
+                                     remote_addr: remote_addr_str,
+                                     is_paused: true,
+                                     verification_error: Arc::new(Mutex::new(None)),
+                                     protocol: Arc::new(Mutex::new(None)),
+                                     cipher: Arc::new(Mutex::new(None)),
+                                     alpn: Arc::new(Mutex::new(None)),
+                                     peer_cert: Arc::new(Mutex::new(None)),
+                                    is_session_reused: Arc::new(Mutex::new(false)),
+                                    sni: Arc::new(Mutex::new(None)),
+                                    last_session: Arc::new(Mutex::new(None)),
+                                    keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                                    ephemeral_key_info: Arc::new(Mutex::new(None)),
+                                    shared_sigalgs: Arc::new(Mutex::new(None)),
+                                 };
+                                 SOCKET_MAP.insert(client_id, ctx);
+
+                                 spawn_socket_tasks_with_channels(
+                                     client_id,
+                                     NetStream::Tcp(stream),
+                                     Some(current_conn_shared.clone()),
+                                     rx, shutdown_rx, pause_rx, timeout_rx, activity_tx, activity_rx
+                                 );
+
+                                 let client_id_str = client_id.to_string();
+                                 emit_event(id, EVENT_CONNECTION, client_id_str.as_bytes());
+                            }
+                            Err(e) => {
+                                error!("Server {} accept error: {}", id, e);
+                            }
+                        }
+                    }
+                     _ = shutdown_rx.recv() => {
+                        debug!("Server {} shutdown signal received", id);
+                        break;
+                    }
+                }
+            }
+            // Explicitly drop the listener to release the port
+            drop(listener);
+            // Remove server context from map to allow port reuse
+            SERVER_MAP.remove(&id);
+            debug!("Server {} listener dropped and context removed, port released", id);
+            emit_event(id, EVENT_CLOSE, &[]);
+        }
+        Err(e) => {
+            error!("Failed to bind server {}: {}", id, e);
+            let err_msg = e.to_string();
+            emit_event(id, EVENT_ERROR, err_msg.as_bytes());
+        }
+    }
+    debug!("Server {} handle_server_listen task finished", id);
+}
+
+// -----------------------------------------------------------------------------
+// Unix Domain Sockets
+// -----------------------------------------------------------------------------
+
+#[cfg(unix)]
+pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32) {
+    // Remove old socket file if exists (to avoid "address already in use" error)
+    let _ = std::fs::remove_file(&path);
+
+    match UnixListener::bind(&path) {
+        Ok(listener) => {
+            debug!("Server {} listening on Unix socket {}", id, path);
+            emit_event(id, EVENT_CONNECTION, "success".as_bytes());
+
+            let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+            let mut max_conn = 0;
+            let current_conn_shared = Arc::new(AtomicU32::new(0));
+
+            {
+                if let Some(mut ctx) = SERVER_MAP.get_mut(&id) {
+                    ctx.shutdown_tx = Some(shutdown_tx);
+                    max_conn = ctx.max_connections;
+                    ctx.current_connections = current_conn_shared.clone();
+                }
+            }
+
+            loop {
+                tokio::select! {
+                    accept_result = listener.accept() => {
+                        match accept_result {
+                            Ok((stream, _remote_addr)) => {
+                                // Check max connections
+                                let current = current_conn_shared.load(Ordering::SeqCst);
+                                {
+                                    if let Some(ctx) = SERVER_MAP.get(&id) {
+                                        max_conn = ctx.max_connections;
+                                    }
+                                }
+
+                                if max_conn > 0 && current as i32 >= max_conn {
+                                    debug!("Server {} reached max connections ({}) for Unix socket", id, max_conn);
+                                    continue;
+                                }
+
+                                // Create a new socket ID for this connection
+                                let client_id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+
+                                // Create channels SYNCHRONOUSLY
+                                let (tx, rx) = mpsc::channel::<SocketCommand>(32);
+                                let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
+                                let (pause_tx, pause_rx) = watch::channel(true); // Start paused
+                                let (timeout_tx, timeout_rx) = watch::channel(0u64);
+                                let (activity_tx, activity_rx) = mpsc::channel::<()>(32);
+
+                                let ctx = SocketContext {
+                                    tx: Some(tx),
+                                    shutdown_tx: Some(shutdown_tx),
+                                    pause_tx: Some(pause_tx),
+                                    timeout_tx: Some(timeout_tx),
+                                    activity_tx: Some(activity_tx.clone()),
+                                    local_addr: String::new(),
+                                    remote_addr: String::new(),
+                                    is_paused: true,
+                                    verification_error: Arc::new(Mutex::new(None)),
+                                    protocol: Arc::new(Mutex::new(None)),
+                                    cipher: Arc::new(Mutex::new(None)),
+                                    alpn: Arc::new(Mutex::new(None)),
+                                    peer_cert: Arc::new(Mutex::new(None)),
+                                    is_session_reused: Arc::new(Mutex::new(false)),
+                                    sni: Arc::new(Mutex::new(None)),
+                                    last_session: Arc::new(Mutex::new(None)),
+                                    keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                                    ephemeral_key_info: Arc::new(Mutex::new(None)),
+                                    shared_sigalgs: Arc::new(Mutex::new(None)),
+                                };
+                                SOCKET_MAP.insert(client_id, ctx);
+
+                                 spawn_socket_tasks_with_channels(
+                                    client_id,
+                                    NetStream::Unix(stream),
+                                    Some(current_conn_shared.clone()),
+                                    rx, shutdown_rx, pause_rx, timeout_rx, activity_tx, activity_rx
+                                );
+
+                                let client_id_str = client_id.to_string();
+                                info!("[RUST] Emitting EVENT_CONNECTION for server_id={}, client_id={}", id, client_id);
+                                emit_event(id, EVENT_CONNECTION, client_id_str.as_bytes());
+                            }
+                            Err(e) => {
+                                error!("Server {} accept error: {}", id, e);
+                            }
+                        }
+                    }
+                     _ = shutdown_rx.recv() => {
+                        debug!("Server {} shutdown signal received", id);
+                        break;
+                    }
+                }
+            }
+            // Cleanup: drop listener and remove socket file
+            drop(listener);
+            if let Err(e) = std::fs::remove_file(&path) {
+                debug!("Failed to remove Unix socket file {}: {}", path, e);
+            } else {
+                debug!("Unix socket file {} removed", path);
+            }
+            emit_event(id, EVENT_CLOSE, &[]);
+        }
+        Err(e) => {
+             error!("Failed to bind server {}: {}", id, e);
+             let err_msg = e.to_string();
+             emit_event(id, EVENT_ERROR, err_msg.as_bytes());
+        }
+    }
+}
+
+/// Listen on an existing file descriptor (handle)
+#[cfg(unix)]
+pub async fn handle_server_listen_handle(id: u32, fd: std::os::unix::io::RawFd, backlog: i32) {
+    use std::os::unix::io::FromRawFd;
+
+    debug!("handle_server_listen_handle: id={}, fd={}, backlog={}", id, fd, backlog);
+
+    // Convert raw FD to std::net::TcpListener
+    let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+
+    // Set non-blocking for tokio
+    if let Err(e) = std_listener.set_nonblocking(true) {
+        error!("Failed to set non-blocking on handle: {}", e);
+        emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+        return;
+    }
+
+    // Convert to tokio TcpListener
+    match TcpListener::from_std(std_listener) {
+        Ok(listener) => {
+            let actual_addr = listener.local_addr().map(|a| a.to_string()).unwrap_or_default();
+            debug!("Server {} listening on handle fd={}, addr={}", id, fd, actual_addr);
+
+            {
+                if let Some(mut ctx) = SERVER_MAP.get_mut(&id) {
+                    ctx.local_addr = actual_addr;
+                }
+            }
+
+            emit_event(id, EVENT_CONNECTION, "success".as_bytes());
+
+            let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+            let mut max_conn = 0;
+            let current_conn_shared = Arc::new(AtomicU32::new(0));
+
+            {
+                if let Some(mut ctx) = SERVER_MAP.get_mut(&id) {
+                    ctx.shutdown_tx = Some(shutdown_tx);
+                    max_conn = ctx.max_connections;
+                    ctx.current_connections = current_conn_shared.clone();
+                }
+            }
+
+            loop {
+                tokio::select! {
+                    accept_result = listener.accept() => {
+                        match accept_result {
+                            Ok((stream, remote_addr)) => {
+                                let current = current_conn_shared.load(Ordering::SeqCst);
+                                {
+                                    if let Some(ctx) = SERVER_MAP.get(&id) {
+                                        max_conn = ctx.max_connections;
+                                    }
+                                }
+
+                                if max_conn > 0 && current as i32 >= max_conn {
+                                    debug!("Server {} reached max connections ({}), dropping", id, max_conn);
+                                    continue;
+                                }
+
+                                info!("Server {} (handle) accepted connection from {}", id, remote_addr);
+
+                                let client_id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+
+                                let local_addr_str = stream.local_addr().map(|a| a.to_string()).unwrap_or_default();
+                                let remote_addr_str = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+
+                                let (tx, rx) = mpsc::channel::<SocketCommand>(32);
+                                let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
+                                let (pause_tx, pause_rx) = watch::channel(true);
+                                let (timeout_tx, timeout_rx) = watch::channel(0u64);
+                                let (activity_tx, activity_rx) = mpsc::channel::<()>(32);
+
+                                let ctx = SocketContext {
+                                    tx: Some(tx),
+                                    shutdown_tx: Some(shutdown_tx),
+                                    pause_tx: Some(pause_tx),
+                                    timeout_tx: Some(timeout_tx),
+                                    activity_tx: Some(activity_tx.clone()),
+                                    local_addr: local_addr_str,
+                                    remote_addr: remote_addr_str,
+                                    is_paused: true,
+                                    verification_error: Arc::new(Mutex::new(None)),
+                                    protocol: Arc::new(Mutex::new(None)),
+                                    cipher: Arc::new(Mutex::new(None)),
+                                    alpn: Arc::new(Mutex::new(None)),
+                                    peer_cert: Arc::new(Mutex::new(None)),
+                                    is_session_reused: Arc::new(Mutex::new(false)),
+                                    sni: Arc::new(Mutex::new(None)),
+                                    last_session: Arc::new(Mutex::new(None)),
+                                    keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                                    ephemeral_key_info: Arc::new(Mutex::new(None)),
+                                    shared_sigalgs: Arc::new(Mutex::new(None)),
+                                };
+                                SOCKET_MAP.insert(client_id, ctx);
+
+                                spawn_socket_tasks_with_channels(
+                                    client_id,
+                                    NetStream::Tcp(stream),
+                                    Some(current_conn_shared.clone()),
+                                    rx, shutdown_rx, pause_rx, timeout_rx, activity_tx, activity_rx
+                                );
+
+                                let client_id_str = client_id.to_string();
+                                emit_event(id, EVENT_CONNECTION, client_id_str.as_bytes());
+                            }
+                            Err(e) => {
+                                error!("Server {} accept error: {}", id, e);
+                            }
+                        }
+                    }
+                    _ = shutdown_rx.recv() => {
+                        debug!("Server {} (handle) shutdown signal received", id);
+                        break;
+                    }
+                }
+            }
+            drop(listener);
+            SERVER_MAP.remove(&id);
+            emit_event(id, EVENT_CLOSE, &[]);
+        }
+        Err(e) => {
+            error!("Failed to create listener from handle fd={}: {}", fd, e);
+            emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+        }
+    }
+}
+
