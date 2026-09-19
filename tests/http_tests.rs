@@ -157,3 +157,37 @@ fn test_ffi_http_parser_destroy() {
     let res = net_http_parser_feed(id, data.as_ptr(), data.len(), buf.as_mut_ptr(), buf.len());
     assert_eq!(res, -3);
 }
+
+/// chunk 长度由对端控制。接近 usize::MAX 的长度会让
+/// `env_end + 2 + chunk_len + 2` 回绕，绕过长度检查后 slice 越界 panic（panic=abort 则崩 App）。
+/// 期望：拒绝该 chunk（Err），绝不 panic。
+#[test]
+fn test_chunked_overflow_chunk_len_no_panic() {
+    let mut p = HttpParser::new(ParserMode::Response);
+    // 先喂完整响应头
+    let _ = p.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+    // 喂一个接近 usize::MAX 的 chunk 长度（攻击载荷）
+    let result = p.feed(b"fffffffffffffffd\r\n");
+    // 不得 panic；应返回 Err（超出单 chunk 上限被拒）
+    assert!(result.is_err(), "oversized chunk length must be rejected, got {:?}", result.map(|o| o.is_some()));
+}
+
+#[test]
+fn test_chunked_missing_crlf_after_data_rejected() {
+    let mut p = HttpParser::new(ParserMode::Response);
+    let _ = p.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+    // chunk 数据后不是 \r\n
+    let result = p.feed(b"3\r\nabcXX0\r\n\r\n");
+    assert!(result.is_err(), "chunk data not followed by CRLF must be rejected");
+}
+
+#[test]
+fn test_chunked_extension_accepted() {
+    let mut p = HttpParser::new(ParserMode::Response);
+    let _ = p.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+    let r = p.feed(b"3;foo=bar\r\nabc\r\n0\r\n\r\n");
+    assert!(r.is_ok(), "chunk extension must be accepted, got {:?}", r.err());
+    let msg = r.unwrap().expect("complete chunked message expected");
+    assert_eq!(msg.body, b"abc");
+    assert!(msg.complete);
+}

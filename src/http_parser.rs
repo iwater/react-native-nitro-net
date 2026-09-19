@@ -4,6 +4,10 @@ use std::collections::HashMap;
 
 const MAX_READ_CHUNK: usize = 256 * 1024;
 
+/// 单个 chunk 的最大长度。chunk 长度由对端控制，必须设上限：
+/// 否则 `env_end + 2 + chunk_len + 2` 会回绕绕过长度检查，导致 slice 越界 panic。
+const MAX_CHUNK_LEN: usize = 64 * 1024 * 1024;
+
 pub enum ParserMode {
     Request,
     Response,
@@ -239,7 +243,13 @@ impl HttpParser {
             };
 
             let len_str = std::str::from_utf8(&self.buf[0..env_end]).map_err(|e| e.to_string())?;
-            let chunk_len = usize::from_str_radix(len_str.trim(), 16).map_err(|e| e.to_string())?;
+            // 去掉 chunk extension（"a;foo=bar" → "a"）
+            let len_part = len_str.split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(len_part, 16).map_err(|e| e.to_string())?;
+            // 对端可控的长度必须限幅，否则后续算术会回绕
+            if chunk_len > MAX_CHUNK_LEN {
+                return Err(format!("Chunk length {} exceeds limit {}", chunk_len, MAX_CHUNK_LEN));
+            }
             
             if chunk_len == 0 {
                 // End of chunks. Wait for optional Trailers + final \r\n
@@ -278,12 +288,26 @@ impl HttpParser {
                 }
             }
             
-            if self.buf.len() < env_end + 2 + chunk_len + 2 {
+            // 用 checked_add 计算边界：即便上限校验被绕过也不会静默回绕
+            let data_start = env_end + 2;
+            let data_end = match data_start.checked_add(chunk_len) {
+                Some(v) => v,
+                None => return Err("Chunk length overflow".to_string()),
+            };
+            let needed = match data_end.checked_add(2) {
+                Some(v) => v,
+                None => return Err("Chunk length overflow".to_string()),
+            };
+            if self.buf.len() < needed {
                 break; // Partial chunk
             }
-            
-            body.extend_from_slice(&self.buf[env_end + 2 .. env_end + 2 + chunk_len]);
-            self.buf.drain(0..env_end + 2 + chunk_len + 2);
+            // chunk 数据后必须是 CRLF
+            if self.buf[data_end] != b'\r' || self.buf[data_end + 1] != b'\n' {
+                return Err("Missing CRLF after chunk data".to_string());
+            }
+
+            body.extend_from_slice(&self.buf[data_start..data_end]);
+            self.buf.drain(0..needed);
             
             if body.len() >= MAX_READ_CHUNK {
                 break;
