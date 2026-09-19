@@ -579,8 +579,19 @@ pub async fn handle_server_listen_handle(id: u32, fd: std::os::unix::io::RawFd, 
 
     debug!("handle_server_listen_handle: id={}, fd={}, backlog={}", id, fd, backlog);
 
-    // Convert raw FD to std::net::TcpListener
-    let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    // 先 dup 再接管：`from_raw_fd` 会取得所有权，listener 析构时 close 掉该 fd。
+    // fd 是调用方（C/JS 侧）的，直接接管会导致它停止监听后被我们 close ——
+    // 调用方再 close 就是 double-close，而且可能误关已被复用的 fd（R-H6）。
+    let owned_fd = unsafe { libc::dup(fd) };
+    if owned_fd < 0 {
+        let err = std::io::Error::last_os_error().to_string();
+        error!("handle_server_listen_handle: dup({}) failed: {}", fd, err);
+        emit_event(id, NET_EVENT_ERROR, err.as_bytes());
+        return;
+    }
+
+    // Convert duplicated FD to std::net::TcpListener
+    let std_listener = unsafe { std::net::TcpListener::from_raw_fd(owned_fd) };
 
     // Set non-blocking for tokio
     if let Err(e) = std_listener.set_nonblocking(true) {

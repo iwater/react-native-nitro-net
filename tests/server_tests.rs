@@ -119,3 +119,48 @@ async fn test_connection_refused() {
         }
     }
 }
+
+// -----------------------------------------------------------------------------
+// Task 6：net_listen_handle 不得接管调用方的 fd（R-H6，double-close）
+// -----------------------------------------------------------------------------
+
+/// 调用方把自己的监听 fd 交给 `net_listen_handle`；服务器停止时**不能**把这个 fd 关掉。
+///
+/// 修复前 `TcpListener::from_raw_fd(fd)` 直接接管所有权，服务器停止 → listener 析构
+/// → 关闭了调用方的 fd（而 C/JS 侧仍持有它 → 后续 close 变成 double-close，
+/// 且可能误关已被复用的 fd）。
+#[cfg(unix)]
+#[tokio::test]
+async fn test_listen_handle_does_not_take_ownership_of_caller_fd() {
+    use std::os::unix::io::AsRawFd;
+
+    let _guard = common::begin_event_test();
+    rust_c_net::net_init(common::mock_callback, std::ptr::null_mut());
+
+    // 调用方自己的监听 fd（测试期间保持存活，由本测试负责关闭）
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind caller fd");
+    let fd = listener.as_raw_fd();
+    assert!(
+        unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1,
+        "前置条件：调用方 fd 应当有效"
+    );
+
+    let id = rust_c_net::net_create_server();
+    rust_c_net::net_listen_handle(id, fd, 128);
+
+    let ready = common::wait_for_event(id, common::EVENT_CONNECTION, 2000).await;
+    assert!(ready.is_some(), "net_listen_handle 未进入监听状态");
+
+    // 关闭服务器；handler 返回时其 listener 会被析构
+    rust_c_net::net_server_close(id);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let still_open = unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
+    assert!(
+        still_open,
+        "net_listen_handle 接管了调用方的 fd：服务器停止时把我们的 fd 关掉了（double-close 风险）"
+    );
+
+    rust_c_net::net_destroy_server(id);
+    drop(listener);
+}
