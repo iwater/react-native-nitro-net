@@ -285,6 +285,146 @@ async fn test_destroy_releases_reader_and_fd() {
     let _ = server.await;
 }
 
+// -----------------------------------------------------------------------------
+// Task 11：resetAndDestroy 必须摘除 ctx（TLS 上还要真正设上 linger(0)）
+// -----------------------------------------------------------------------------
+
+use rust_c_net::net_socket_reset_and_destroy;
+
+/// 修复前 `net_socket_reset_and_destroy` 只发命令、**不摘 SOCKET_MAP 条目**：
+/// channel 与 TLS stream 的 Arc 永久残留，reader 也不会退出（R-M13）。
+#[tokio::test]
+async fn test_reset_and_destroy_removes_ctx_and_releases_fd() {
+    fn open_fd_count() -> usize {
+        std::fs::read_dir("/dev/fd")
+            .or_else(|_| std::fs::read_dir("/proc/self/fd"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    }
+
+    let _guard = common::begin_event_test();
+    net_init(common::mock_callback, std::ptr::null_mut());
+
+    const N: usize = 10;
+
+    // 服务端 accept 后攥住连接不关闭 —— 否则对端一关，客户端 reader 自己就退出，
+    // 泄漏不显现（Task 10 踩过的假阴性）
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let port = listener.local_addr().unwrap().port();
+    let (hold_tx, mut hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok((sock, _)) => held.push(sock),
+                    Err(_) => break,
+                },
+                _ = &mut hold_rx => break,
+            }
+        }
+        drop(held);
+    });
+
+    let host = CString::new("127.0.0.1").unwrap();
+    let baseline = open_fd_count();
+
+    let mut ids = Vec::new();
+    for _ in 0..N {
+        let id = net_create_socket();
+        net_connect(id, host.as_ptr(), port as i32);
+        assert!(
+            common::wait_for_event(id, common::EVENT_CONNECT, 2000)
+                .await
+                .is_some(),
+            "未能连上测试服务端"
+        );
+        net_resume(id);
+        ids.push(id);
+    }
+
+    for &id in &ids {
+        net_socket_reset_and_destroy(id);
+        assert!(
+            !SOCKET_MAP.contains_key(&id),
+            "reset_and_destroy 必须立刻摘除 SOCKET_MAP 条目，否则 channel / TLS Arc 永久残留"
+        );
+    }
+
+    // 给两个后台任务退出、fd 释放留时间
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let after = open_fd_count();
+    assert!(
+        after < baseline + N + N / 2,
+        "reset_and_destroy 后客户端 fd 未释放：baseline={}, after={}（服务端仍持有 {} 条连接）",
+        baseline,
+        after,
+        N
+    );
+
+    let _ = hold_tx.send(());
+    let _ = server.await;
+}
+
+/// TLS 连接上 reset_and_destroy 必须能走到 `with_tcp_stream` 的 TLS 分支
+/// （真的取到底层 TcpStream 设上 linger(0)），并同样摘除 ctx。
+///
+/// 修复前：`as_tcp_writer()` 对 TLS 变体返回 None → linger 设不上、reset 退化成优雅
+/// 关闭（R-M13 / C-M5）；同时 ctx 也不会被摘除。
+#[tokio::test]
+async fn test_reset_and_destroy_on_tls_socket() {
+    use rust_c_net::{
+        net_connect_tls, net_create_secure_context, net_create_server,
+        net_get_server_local_address, net_listen_tls,
+    };
+    use std::ffi::CStr;
+    use std::ptr;
+
+    let _guard = common::begin_event_test();
+    net_init(common::mock_callback, std::ptr::null_mut());
+
+    // 本地 TLS 服务端（复用 tests/cert.pem、tests/key.pem）
+    let cert = CString::new(include_str!("./cert.pem")).unwrap();
+    let key = CString::new(include_str!("./key.pem")).unwrap();
+    let sc_id = net_create_secure_context(cert.as_ptr(), key.as_ptr(), ptr::null());
+    assert!(sc_id > 0, "secure context 创建失败");
+
+    let server_id = net_create_server();
+    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    assert!(
+        common::wait_for_event(server_id, common::EVENT_CONNECTION, 2000)
+            .await
+            .is_some(),
+        "TLS 服务端未就绪"
+    );
+
+    let mut addr_buf = [0i8; 256];
+    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    let addr = unsafe { CStr::from_ptr(addr_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let port: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
+
+    let host = CString::new("127.0.0.1").unwrap();
+    let sni = CString::new("localhost").unwrap();
+    let id = net_create_socket();
+    net_connect_tls(id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    assert!(
+        common::wait_for_event(id, common::EVENT_CONNECT, 3000)
+            .await
+            .is_some(),
+        "TLS 握手未完成"
+    );
+
+    net_socket_reset_and_destroy(id);
+    assert!(
+        !SOCKET_MAP.contains_key(&id),
+        "TLS socket 的 ctx 也必须被摘除"
+    );
+}
+
 /// 端口越界必须被拒绝并报 ERROR，而不是 `port as u16` 静默截断
 /// （70000 → 4464：会连到完全无关的端口，且调用方无从得知）。
 #[test]

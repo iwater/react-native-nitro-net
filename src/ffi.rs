@@ -582,13 +582,23 @@ pub extern "C" fn net_destroy_socket(id: u32) {
 
 #[no_mangle]
 pub extern "C" fn net_socket_reset_and_destroy(id: u32) {
-    if let Some(ctx) = SOCKET_MAP.get(&id) {
-        if let Some(tx) = &ctx.tx {
-            let tx = tx.clone();
+    // 必须把 ctx 从 map 里摘掉，否则 channel / TLS stream 的 Arc 会永久残留（R-M13）。
+    // 命令走 clone 出来的 tx：writer 持有对应的 rx，摘除 map 条目不影响在途命令。
+    if let Some((_, ctx)) = SOCKET_MAP.remove(&id) {
+        if let Some(tx) = ctx.tx {
             get_runtime().spawn(async move {
                 let _ = tx.send(SocketCommand::ResetAndDestroy).await;
             });
         }
+        // 只唤醒 reader，**不**唤醒 writer：writer 的 select 同时监听命令通道与 shutdown
+        // 通道，两者都就绪时 select 随机取一个 —— 若先走 shutdown 分支，ResetAndDestroy
+        // 就永远不会被处理，linger(0) 设不上、RST 语义丢失。让 writer 由命令驱动退出。
+        if let Some(stx) = ctx.shutdown_reader_tx {
+            let _ = stx.try_send(());
+        }
+        debug!("Socket {} reset & destroyed (ctx removed)", id);
+    } else {
+        debug!("Socket {} not found for reset_and_destroy", id);
     }
 }
 

@@ -367,13 +367,13 @@ pub fn spawn_socket_tasks_with_channels(
                                     }
                                 }
                                 SocketCommand::SetNoDelay(enable) => {
-                                    if let Some(tcp_writer) = writer.as_tcp_writer() {
-                                        let _ = tcp_writer.as_ref().set_nodelay(enable);
-                                    }
+                                    // 用 with_tcp_stream 而非 as_tcp_writer：后者对 TLS 变体返回
+                                    // None，会让 TLS 连接上的 setNoDelay 静默失效
+                                    let _ = writer.with_tcp_stream(|tcp| tcp.set_nodelay(enable));
                                 }
                                 SocketCommand::SetKeepAlive(enable, delay) => {
-                                    if let Some(tcp_writer) = writer.as_tcp_writer() {
-                                        let sock_ref = socket2::SockRef::from(tcp_writer.as_ref());
+                                    let _ = writer.with_tcp_stream(|tcp| {
+                                        let sock_ref = socket2::SockRef::from(tcp);
                                         if enable {
                                             let ka = socket2::TcpKeepalive::new().with_time(Duration::from_millis(delay));
                                             let _ = sock_ref.set_tcp_keepalive(&ka);
@@ -381,16 +381,19 @@ pub fn spawn_socket_tasks_with_channels(
                                         } else {
                                             let _ = sock_ref.set_keepalive(false);
                                         }
-                                    }
+                                    });
                                 }
                                 SocketCommand::ShutdownWrite => {
                                      let _ = writer.shutdown().await;
                                  }
                                  SocketCommand::ResetAndDestroy => {
-                                     if let Some(tcp_writer) = writer.as_tcp_writer() {
-                                         let sock_ref = socket2::SockRef::from(tcp_writer.as_ref());
+                                     // linger(0)：close 时发 RST 而不是 FIN。必须走 with_tcp_stream ——
+                                     // 这正是 R-M13 / C-M5 的修复点：TLS 连接上原先 as_tcp_writer()
+                                     // 返回 None、linger 设不上，reset 实际退化成优雅关闭。
+                                     let _ = writer.with_tcp_stream(|tcp| {
+                                         let sock_ref = socket2::SockRef::from(tcp);
                                          let _ = sock_ref.set_linger(Some(Duration::from_secs(0)));
-                                     }
+                                     });
                                      let _ = writer.shutdown().await;
                                      break;
                                  }

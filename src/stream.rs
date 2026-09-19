@@ -64,6 +64,13 @@ impl SharedClientTlsStream<TcpStream> {
         let guard = self.inner.lock().ok();
         guard.and_then(|g| g.get_ref().0.peer_addr().ok()).map(|a| a.to_string()).unwrap_or_default()
     }
+
+    /// 借出底层 TCP 流执行 socket 级操作（set_linger / set_nodelay / keepalive）。
+    /// inner 是 Mutex，没法把引用交出去，所以用回调形式。
+    pub fn with_tcp_stream<R>(&self, f: impl FnOnce(&TcpStream) -> R) -> Option<R> {
+        let guard = self.inner.lock().ok()?;
+        Some(f(guard.get_ref().0))
+    }
 }
 
 #[cfg(unix)]
@@ -150,6 +157,12 @@ impl SharedServerTlsStream<TcpStream> {
     pub fn peer_addr(&self) -> String {
         let guard = self.inner.lock().ok();
         guard.and_then(|g| g.get_ref().0.peer_addr().ok()).map(|a| a.to_string()).unwrap_or_default()
+    }
+
+    /// 借出底层 TCP 流执行 socket 级操作（见 SharedClientTlsStream::with_tcp_stream）
+    pub fn with_tcp_stream<R>(&self, f: impl FnOnce(&TcpStream) -> R) -> Option<R> {
+        let guard = self.inner.lock().ok()?;
+        Some(f(guard.get_ref().0))
     }
 }
 
@@ -335,9 +348,17 @@ impl AsyncWrite for NetWriteHalf {
 }
 
 impl NetWriteHalf {
-    pub fn as_tcp_writer(&self) -> Option<&tokio::net::tcp::OwnedWriteHalf> {
+    /// 在底层 TCP 流上执行 socket 级操作（set_linger / set_nodelay / keepalive）。
+    ///
+    /// **TLS 变体也能取到底层 TCP 流** —— 原先这里的 `as_tcp_writer` 对 TLS 返回 None，
+    /// 于是 TLS 连接上 linger(0) 设不上、reset 实际退化成优雅关闭（R-M13 / C-M5），
+    /// setNoDelay/setKeepAlive 也静默失效。已用本方法取代它，避免再踩同一个坑。
+    /// 非 TCP 变体（unix）返回 None。
+    pub fn with_tcp_stream<R>(&self, f: impl FnOnce(&TcpStream) -> R) -> Option<R> {
         match self {
-            NetWriteHalf::Tcp(w) => Some(w),
+            NetWriteHalf::Tcp(w) => Some(f(w.as_ref())),
+            NetWriteHalf::SharedTlsClient(s) => s.with_tcp_stream(f),
+            NetWriteHalf::SharedTlsServer(s) => s.with_tcp_stream(f),
             _ => None,
         }
     }
