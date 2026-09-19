@@ -53,6 +53,13 @@ pub fn init_runtime_with_config(config: NetConfig) -> Runtime {
 // Global State Maps
 // -----------------------------------------------------------------------------
 
+/// TLS 握手超时（客户端 connect 与服务端 accept 共用）。
+///
+/// 对端只完成 TCP 连接却不推进 TLS 握手时，握手 future 会一直 pending ——
+/// 连接数计数（max_connections）就这么被僵尸连接占满（R-M9）。
+/// 先硬编码，后续需要再走 FFI 配置。
+pub const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 lazy_static! {
     /// Socket context map - using DashMap for lock-free concurrent access
     pub static ref SOCKET_MAP: DashMap<u32, SocketContext> = DashMap::new();

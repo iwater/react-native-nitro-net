@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, watch};
 use crate::context::{SocketCommand, SocketContext};
 use crate::runtime::{
     emit_event, get_runtime, NEXT_ID, SECURE_CONTEXT_MAP, SERVER_MAP, SOCKET_MAP,
+    TLS_HANDSHAKE_TIMEOUT,
 };
 use crate::socket::spawn_socket_tasks_with_channels;
 use crate::stream::NetStream;
@@ -248,8 +249,11 @@ pub async fn handle_server_listen(
                                     let current_conn_shared = current_conn_shared.clone();
 
                                     get_runtime().spawn(async move {
-                                        match acceptor.accept(stream).await {
-                                            Ok(tls_stream) => {
+                                        // 握手加超时（R-M9）：客户端只建 TCP 不握手时，
+                                        // 这个任务会一直挂在 accept 上并占着连接计数。
+                                        let accept = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+                                        match accept {
+                                            Ok(Ok(tls_stream)) => {
                                                 // Create a new socket ID for this connection
                                                 let client_id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
                                                 let local_addr_str = tls_stream.get_ref().0.local_addr().map(|a| a.to_string()).unwrap_or_default();
@@ -313,8 +317,14 @@ pub async fn handle_server_listen(
                                                 let client_id_str = client_id.to_string();
                                                 emit_event(id, NET_EVENT_CONNECTION, client_id_str.as_bytes());
                                             }
-                                            Err(e) => {
+                                            Ok(Err(e)) => {
                                                 error!("Server {} TLS handshake error: {}", id, e);
+                                            }
+                                            Err(_) => {
+                                                error!(
+                                                    "Server {} TLS handshake timed out after {:?}; dropping connection",
+                                                    id, TLS_HANDSHAKE_TIMEOUT
+                                                );
                                             }
                                         }
                                     });
@@ -487,8 +497,10 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32, sec
                                         if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
                                             if let Some(config) = sc.get_server_config() {
                                                 let acceptor = TlsAcceptor::from(config);
-                                                match acceptor.accept(stream).await {
-                                                Ok(tls_stream) => {
+                                                // 握手加超时（R-M9）
+                                                let accept = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+                                                match accept {
+                                                Ok(Ok(tls_stream)) => {
                                                     let (_, session) = tls_stream.get_ref();
                                                     let protocol = format!("{:?}", session.protocol_version().unwrap_or(rustls::ProtocolVersion::Unknown(0)));
                                                     let cipher = format!("{:?}", session.negotiated_cipher_suite().map(|c| c.suite()).unwrap_or(rustls::CipherSuite::Unknown(0)));
@@ -518,9 +530,22 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32, sec
                                                         rx, shutdown_rx, pause_rx, timeout_rx, activity_tx, activity_rx
                                                     );
                                                 },
-                                                Err(e) => {
+                                                Ok(Err(e)) => {
                                                     error!("Unix TLS accept error for client {}: {}", client_id, e);
                                                     emit_event(client_id, NET_EVENT_ERROR, e.to_string().as_bytes());
+                                                    SOCKET_MAP.remove(&client_id);
+                                                    return;
+                                                }
+                                                Err(_) => {
+                                                    error!(
+                                                        "Unix TLS accept timed out after {:?} for client {}",
+                                                        TLS_HANDSHAKE_TIMEOUT, client_id
+                                                    );
+                                                    emit_event(
+                                                        client_id,
+                                                        NET_EVENT_ERROR,
+                                                        format!("TLS handshake timed out after {:?}", TLS_HANDSHAKE_TIMEOUT).as_bytes(),
+                                                    );
                                                     SOCKET_MAP.remove(&client_id);
                                                     return;
                                                 }

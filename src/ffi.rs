@@ -986,6 +986,9 @@ pub extern "C" fn net_set_timeout(id: u32, timeout_ms: u64) {
     debug!("net_set_timeout for id={}, ms={}", id, timeout_ms);
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         if let Some(tx) = &ctx.timeout_tx {
+            // 注：`watch::Sender::send` 内部就是 `send_replace`，**值相同也会通知**接收方，
+            // 所以"触发过 timeout 之后用同样的毫秒数重新 arm"能正常生效
+            // （见 tests/timeout_tests.rs::test_set_timeout_same_value_rearms_after_firing）。
             if tx.send(timeout_ms).is_err() {
                 debug!("net_set_timeout: receiver dropped for id={}", id);
             }

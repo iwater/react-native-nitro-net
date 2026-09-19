@@ -18,7 +18,7 @@ use tokio_rustls::TlsConnector;
 use tokio::net::UnixStream;
 
 use crate::context::SocketCommand;
-use crate::runtime::{emit_event, get_runtime, SOCKET_MAP, SECURE_CONTEXT_MAP};
+use crate::runtime::{emit_event, get_runtime, SOCKET_MAP, SECURE_CONTEXT_MAP, TLS_HANDSHAKE_TIMEOUT};
 use crate::stream::NetStream;
 use crate::types::{
     NET_EVENT_CLOSE, NET_EVENT_CONNECT, NET_EVENT_DATA, NET_EVENT_ERROR, NET_EVENT_LOOKUP, NET_EVENT_TIMEOUT, NET_EVENT_WRITTEN,
@@ -216,9 +216,12 @@ pub async fn handle_tls_socket_connection(
         *ctx.is_session_reused.lock().unwrap() = false;
     }
     debug!("Starting TLS handshake for socket {} with domain {:?}", id, domain);
-    
-    match connector.connect(domain, tcp_stream).await {
-        Ok(tls_stream) => {
+
+    // 握手必须有上限：对端只 TCP 连上却不完成握手时，这里会一直挂着（R-M9）。
+    let handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(domain, tcp_stream)).await;
+
+    match handshake {
+        Ok(Ok(tls_stream)) => {
             let (_, session) = tls_stream.get_ref();
             // 复用标志由 ProxyClientSessionStore 在握手过程中直接写回本 socket
             let is_session_reused = SOCKET_MAP
@@ -257,9 +260,20 @@ pub async fn handle_tls_socket_connection(
             // Trigger standard connect event
             emit_event(id, NET_EVENT_CONNECT, &[]);
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             error!("TLS handshake failed for socket {}: {}", id, e);
             emit_event(id, NET_EVENT_ERROR, format!("TLS error: {}", e).as_bytes());
+        }
+        Err(_) => {
+            error!(
+                "TLS handshake timed out for socket {} after {:?}",
+                id, TLS_HANDSHAKE_TIMEOUT
+            );
+            emit_event(
+                id,
+                NET_EVENT_ERROR,
+                format!("TLS handshake timed out after {:?}", TLS_HANDSHAKE_TIMEOUT).as_bytes(),
+            );
         }
     }
 }
@@ -422,6 +436,9 @@ pub fn spawn_socket_tasks_with_channels(
     let counter_r = counter.clone();
     let reader_id = id;
     let mut reader_shutdown_rx = shutdown_reader_rx;
+    // reader 退出（EOF / 读错误 / 被销毁）后 timeout watcher 就没有存在意义了，
+    // 用它通知 watcher 一起退出（见下方 watcher）。
+    let (reader_done_tx, reader_done_rx) = tokio::sync::oneshot::channel::<()>();
     get_runtime().spawn(async move {
         debug!("Socket {} reader task started", reader_id);
         pause_rx.mark_changed();
@@ -472,30 +489,52 @@ pub fn spawn_socket_tasks_with_channels(
         if let Some(c) = &counter_r {
             c.fetch_sub(1, Ordering::SeqCst);
         }
+        // 唤醒 timeout watcher 退出（接收端已不存在时忽略错误）
+        let _ = reader_done_tx.send(());
     });
 
     // 3. Timeout Watcher
     let watcher_id = id;
     let mut watcher_timeout_rx = timeout_rx;
     let mut watcher_activity_rx = activity_rx;
+    let mut reader_done_rx = reader_done_rx;
     get_runtime().spawn(async move {
         debug!("Socket {} timeout task started", watcher_id);
         let mut current_timeout = 0u64;
+        // 是否处于"计时中"。触发过一次后解除武装，直到再次有活动或重新 net_set_timeout：
+        // Node 的 socket timeout 是**每次空闲期只报一次**（实测 v22.12.0：空闲 100ms 报一次，
+        // 之后 250ms 有数据 → 再空闲 100ms 才报第二次）。以前这里周期性重发，上层会收到
+        // 一串 'timeout'（R-M7）。
+        let mut armed = false;
         loop {
-            let delay = if current_timeout > 0 {
+            let delay = if armed && current_timeout > 0 {
                 Duration::from_millis(current_timeout)
             } else {
                 Duration::from_secs(3600 * 24 * 365)
             };
             tokio::select! {
-                _ = tokio::time::sleep(delay) => { if current_timeout > 0 { emit_event(watcher_id, NET_EVENT_TIMEOUT, &[]); } }
-                _ = watcher_activity_rx.recv() => { }
+                _ = tokio::time::sleep(delay) => {
+                    if armed && current_timeout > 0 {
+                        emit_event(watcher_id, NET_EVENT_TIMEOUT, &[]);
+                        armed = false; // 一次空闲期只报一次，等下次活动/重设再武装
+                    }
+                }
+                // 读写活动都会重置计时（writer 每条命令也发活动，见上方 writer 任务）
+                _ = watcher_activity_rx.recv() => { if current_timeout > 0 { armed = true; } }
                 change = watcher_timeout_rx.changed() => {
                     if change.is_err() { break; }
                     current_timeout = *watcher_timeout_rx.borrow();
+                    armed = current_timeout > 0;
+                }
+                _ = &mut reader_done_rx => {
+                    // reader 已经结束：连接没了。以前这里会一直活着 —— ctx 里存着
+                    // timeout_tx/activity_tx，watch/mpsc 的发送端永不 drop，`changed()` 永不返回
+                    // Err，于是**每个 socket 泄漏一个任务 + 一个 1 年 sleep**（R-M7）。
+                    break;
                 }
             }
         }
+        debug!("Socket {} timeout task exited", watcher_id);
     });
 }
 
@@ -616,8 +655,10 @@ pub async fn handle_unix_tls_socket_connection(
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         *ctx.is_session_reused.lock().unwrap() = false;
     }
-    match connector.connect(p_domain, unix_stream).await {
-        Ok(tls_stream) => {
+    // 握手必须有上限（R-M9），与 TCP 路径一致
+    let handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(p_domain, unix_stream)).await;
+    match handshake {
+        Ok(Ok(tls_stream)) => {
             debug!("Unix TLS Handshake successful");
             
             // Extract metadata before moving tls_stream
@@ -648,7 +689,7 @@ pub async fn handle_unix_tls_socket_connection(
             spawn_socket_tasks(id, NetStream::SharedTlsClientUnix(shared_stream));
             emit_event(id, NET_EVENT_CONNECT, &[]);
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             error!("Unix TLS Handshake failed: {}", e);
             // Check if it was a verification error we suppressed
             let suppressed_error = verification_error_arc.lock().unwrap().take();
@@ -657,6 +698,17 @@ pub async fn handle_unix_tls_socket_connection(
             } else {
                 emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
             }
+        }
+        Err(_) => {
+            error!(
+                "Unix TLS handshake timed out after {:?} (socket {})",
+                TLS_HANDSHAKE_TIMEOUT, id
+            );
+            emit_event(
+                id,
+                NET_EVENT_ERROR,
+                format!("TLS handshake timed out after {:?}", TLS_HANDSHAKE_TIMEOUT).as_bytes(),
+            );
         }
     }
 }
