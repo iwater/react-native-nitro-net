@@ -509,8 +509,10 @@ pub async fn handle_unix_connection(id: u32, path: String) {
     match UnixStream::connect(&path).await {
         Ok(stream) => {
             debug!("Connected to Unix socket {}", path);
-            emit_event(id, NET_EVENT_CONNECT, &[]);
+            // 与 TCP 路径保持一致：先装好任务/通道再 emit CONNECT ——
+            // 否则 JS 在 connect 回调里立即 write 时 ctx.tx 还没装，数据会被静默丢弃（R-M4）
             spawn_socket_tasks(id, NetStream::Unix(stream));
+            emit_event(id, NET_EVENT_CONNECT, &[]);
         }
         Err(e) => {
             error!("Failed to connect to Unix socket {}: {}", path, e);
@@ -637,8 +639,9 @@ pub async fn handle_unix_tls_socket_connection(
                 *ctx.shared_tls_stream.lock().unwrap() = Some(crate::context::TlsStreamRef::ClientUnix(shared_stream.clone()));
             }
 
-            emit_event(id, NET_EVENT_CONNECT, &[]);
+            // 与 TCP / unix 普通路径一致：先装任务再 emit CONNECT（R-M4）
             spawn_socket_tasks(id, NetStream::SharedTlsClientUnix(shared_stream));
+            emit_event(id, NET_EVENT_CONNECT, &[]);
         }
         Err(e) => {
             error!("Unix TLS Handshake failed: {}", e);

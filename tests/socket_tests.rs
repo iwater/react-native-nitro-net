@@ -504,3 +504,80 @@ fn test_getter_two_call_contract() {
     assert_eq!(n, 4);
     assert_eq!(sbuf, [1, 2, 3, 4], "session 是二进制，无 NUL 终止符");
 }
+
+// -----------------------------------------------------------------------------
+// Task 17：unix 路径必须先装好写通道再 emit CONNECT（R-M4）
+// -----------------------------------------------------------------------------
+
+#[cfg(unix)]
+static UNIX_CONNECT_TX_READY: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// 探针回调：仍然把事件记进共享日志，同时在 CONNECT 到达的**那一刻**检查
+/// 该 socket 的写通道是否已经装好。
+#[cfg(unix)]
+extern "C" fn unix_probe_cb(
+    id: u32,
+    event_type: std::os::raw::c_int,
+    data: *const u8,
+    len: usize,
+    context: *mut std::ffi::c_void,
+) {
+    common::mock_callback(id, event_type, data, len, context);
+    if event_type == common::EVENT_CONNECT {
+        if let Some(ctx) = SOCKET_MAP.get(&id) {
+            if ctx.tx.is_some() {
+                UNIX_CONNECT_TX_READY.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// `handle_unix_connection` 原先先 emit CONNECT、后 spawn 任务装 channel：JS 在 connect
+/// 回调里立即 `write()` 时 `ctx.tx` 还是 None，数据被静默丢弃（R-M4）。
+/// TCP 路径本来就是"先 spawn 再 emit"，这里把 unix 路径对齐，并用探针把不变量钉住。
+#[cfg(unix)]
+#[tokio::test]
+async fn test_unix_connect_emits_after_write_channel_ready() {
+    use std::sync::atomic::Ordering;
+
+    let _guard = common::begin_event_test();
+    net_init(unix_probe_cb, std::ptr::null_mut());
+    UNIX_CONNECT_TX_READY.store(0, Ordering::SeqCst);
+
+    let path = format!(
+        "/tmp/rust_c_net_rm4_{}_{}.sock",
+        std::process::id(),
+        rand::random::<u32>()
+    );
+    let _ = std::fs::remove_file(&path);
+
+    let server_id = rust_c_net::net_create_server();
+    let path_cstr = CString::new(path.clone()).unwrap();
+    rust_c_net::net_listen_unix(server_id, path_cstr.as_ptr(), 128);
+    assert!(
+        common::wait_for_event(server_id, common::EVENT_CONNECTION, 2000)
+            .await
+            .is_some(),
+        "unix 服务端未就绪"
+    );
+
+    let client_id = net_create_socket();
+    let client_path = CString::new(path.clone()).unwrap();
+    rust_c_net::net_connect_unix(client_id, client_path.as_ptr());
+
+    assert!(
+        common::wait_for_event(client_id, common::EVENT_CONNECT, 2000)
+            .await
+            .is_some(),
+        "unix 连接未成功"
+    );
+    assert_eq!(
+        UNIX_CONNECT_TX_READY.load(Ordering::SeqCst),
+        1,
+        "CONNECT 送达时写通道还没装好：JS 在 connect 回调里立即 write 会静默丢数据（R-M4）"
+    );
+
+    let _ = std::fs::remove_file(&path);
+    rust_c_net::net_server_close(server_id);
+}
