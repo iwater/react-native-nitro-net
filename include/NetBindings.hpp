@@ -183,9 +183,26 @@ void net_listen_tls_unix(uint32_t id, const char *path, int backlog, uint32_t se
 
 bool net_is_session_reused(uint32_t id);
 
-uintptr_t net_get_session(uint32_t id, uint8_t *buf, uintptr_t len);
+/// 读取本 socket 关联的 session 数据。
+///
+/// **注意：rustls 0.23 不暴露 session 的序列化。** 会话值是 (ticket, secret) 对，
+/// secret 由 rustls 内部持有、不会序列化成字节，因此这里无法像 Node 那样交出一个
+/// 可复用的 session Buffer。没有真实数据时返回 0，**不再返回伪造的 dummy**
+/// （假实现比没有更糟，见 R-M2）。要复用会话请依赖 rustls 自己的会话缓存
+/// （`runtime::CLIENT_SESSION_STORE`）：同一 host 的后续连接会自动命中。
+uintptr_t net_get_session(uint32_t id,
+                          uint8_t *buf,
+                          uintptr_t len);
 
-void net_set_session(uint32_t id, const uint8_t *ticket, uintptr_t len);
+/// 导入 session 数据：**当前为 no-op（暂不支持）**。
+///
+/// rustls 0.23 的 `ClientSessionStore` 只接受由 rustls 自己构造的
+/// `Tls12ClientSessionValue` / `Tls13ClientSessionValue`，没有从原始字节构造的公开 API
+/// （恢复所需的 PSK secret 也不经序列化暴露），因此无法把外部 Buffer 注入会话缓存。
+/// 与其像以前那样先存进 `last_session` 再假装生效（"能调但无效"），不如显式 no-op + 告警。
+void net_set_session(uint32_t id,
+                     const uint8_t *ticket,
+                     uintptr_t len);
 
 uintptr_t net_get_ephemeral_key_info(uint32_t id, char *buf, uintptr_t len);
 

@@ -581,3 +581,77 @@ async fn test_unix_connect_emits_after_write_channel_ready() {
     let _ = std::fs::remove_file(&path);
     rust_c_net::net_server_close(server_id);
 }
+
+// -----------------------------------------------------------------------------
+// Task 20：session 接口不再返回伪造数据（R-M2）
+// -----------------------------------------------------------------------------
+
+/// R-M2：`net_set_session` 以前把外部字节存进 `last_session` 就"假装生效"（能调但无效），
+/// 而 `last_session` 里的 dummy 也由 session store 写入。两处现在都删掉：
+/// `net_set_session` 是显式 no-op（rustls 0.23 无法从原始字节注入会话），
+/// `net_get_session` 不再返回伪造数据。
+#[tokio::test]
+async fn test_session_api_does_not_fabricate_data() {
+    use rust_c_net::{
+        net_connect_tls, net_create_secure_context, net_create_server,
+        net_get_server_local_address, net_listen_tls,
+    };
+    use std::ffi::CStr;
+    use std::ptr;
+
+    let _guard = common::begin_event_test();
+    net_init(common::mock_callback, std::ptr::null_mut());
+
+    // 1) set_session 不得再造出一个"可读"的 session
+    let id = net_create_socket();
+    let payload = [1u8, 2, 3, 4, 5, 6];
+    rust_c_net::net_set_session(id, payload.as_ptr(), payload.len());
+    assert_eq!(
+        net_get_session(id, std::ptr::null_mut(), 0),
+        0,
+        "net_set_session 不应再伪造 session（假实现比没有更糟，R-M2）"
+    );
+
+    // 2) 真实 TLS 握手后也不该冒出 dummy（以前 insert_tls13_ticket / set_tls12_session
+    //    会往 last_session 写 4 字节假数据）
+    let cert = CString::new(include_str!("./cert.pem")).unwrap();
+    let key = CString::new(include_str!("./key.pem")).unwrap();
+    let sc_id = net_create_secure_context(cert.as_ptr(), key.as_ptr(), ptr::null());
+    let server_id = net_create_server();
+    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    assert!(
+        common::wait_for_event(server_id, common::EVENT_CONNECTION, 2000)
+            .await
+            .is_some(),
+        "TLS 服务端未就绪"
+    );
+
+    let mut addr_buf = [0i8; 256];
+    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    let addr = unsafe { CStr::from_ptr(addr_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let port: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
+
+    let host = CString::new("127.0.0.1").unwrap();
+    let sni = CString::new("localhost").unwrap();
+    let client_id = net_create_socket();
+    net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    assert!(
+        common::wait_for_event(client_id, common::EVENT_CONNECT, 3000)
+            .await
+            .is_some(),
+        "TLS 握手未完成"
+    );
+
+    // 等会话票据到达（TLS 1.3 的 NewSessionTicket 在握手之后才发）——
+    // 修复前 dummy 正是在这条路径上被写进去的
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        net_get_session(client_id, std::ptr::null_mut(), 0),
+        0,
+        "TLS 握手后不得出现 dummy session"
+    );
+
+    rust_c_net::net_server_close(server_id);
+}

@@ -212,11 +212,10 @@ impl ClientSessionStore for ProxyClientSessionStore {
 
     fn set_tls12_session(&self, server_name: ServerName<'static>, value: Tls12ClientSessionValue) {
         debug!("ProxyClientSessionStore: set_tls12_session for {:?}", server_name);
-        
-        // Store for retrieval by getSession()
-        if let Some(ctx) = crate::runtime::SOCKET_MAP.get(&self.socket_id) {
-            *ctx.last_session.lock().unwrap() = Some(vec![1, 2, 12, 0]); // Dummy for now
-        }
+
+        // 注：这里以前会把一个 dummy 字节串（vec![1,2,12,0]）塞进 ctx.last_session，让
+        // net_get_session() 看起来"有 session 可用"。但 rustls 的会话值无法序列化，
+        // 那段数据从未参与任何恢复 —— 是纯粹的假实现，Task 20 删除（假实现比没有更糟）。
 
         self.inner.set_tls12_session(server_name, value);
         
@@ -240,11 +239,9 @@ impl ClientSessionStore for ProxyClientSessionStore {
 
     fn insert_tls13_ticket(&self, server_name: ServerName<'static>, value: Tls13ClientSessionValue) {
         debug!("ProxyClientSessionStore: insert_tls13_ticket for {:?}", server_name);
-        
-        // Store for retrieval by getSession()
-        if let Some(ctx) = crate::runtime::SOCKET_MAP.get(&self.socket_id) {
-            *ctx.last_session.lock().unwrap() = Some(vec![1, 3, 13, 1]); 
-        }
+
+        // 注：同 set_tls12_session —— 这里以前写 dummy（vec![1,3,13,1]）冒充"有 session"，
+        // 但 rustls 不会把会话序列化成字节，那段数据从未参与恢复。Task 20 删除。
 
         self.inner.insert_tls13_ticket(server_name, value);
         
