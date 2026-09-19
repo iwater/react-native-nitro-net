@@ -77,6 +77,20 @@ lazy_static! {
     
     /// Global server session store for resumption
     pub static ref SERVER_SESSION_STORE: Arc<tokio_rustls::rustls::server::ServerSessionMemoryCache> = tokio_rustls::rustls::server::ServerSessionMemoryCache::new(1024);
+
+    /// 默认客户端 RootCertStore（webpki 根 + 系统证书），进程内只加载一次
+    ///
+    /// `rustls_native_certs::load_native_certs()` 在 macOS/iOS 上会查 Keychain、阻塞
+    /// worker 数十毫秒；原先每条"无 secure-context"的 TLS 连接都要做一次，还要重建
+    /// 整个 store（R-H9）。缓存之后每次连接只是 `Arc::clone`（O(1)）。
+    pub static ref DEFAULT_ROOT_STORE: Arc<rustls::RootCertStore> = {
+        let mut store = rustls::RootCertStore::empty();
+        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for cert in rustls_native_certs::load_native_certs().certs {
+            let _ = store.add(cert);
+        }
+        Arc::new(store)
+    };
 }
 
 // -----------------------------------------------------------------------------

@@ -11,7 +11,7 @@ use log::{debug, error, info};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 #[cfg(unix)]
@@ -162,17 +162,13 @@ pub async fn handle_tls_socket_connection(
             return;
         }
     } else {
-        let mut root_cert_store = RootCertStore::empty();
-        root_cert_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let native_certs = rustls_native_certs::load_native_certs();
-        for cert in native_certs.certs {
-            let _ = root_cert_store.add(cert);
-        }
-
+        // 用进程级缓存的默认 RootCertStore：原先这里每次连接都要
+        // `load_native_certs()`（macOS/iOS 上是一次 Keychain 查询，阻塞 worker
+        // 数十毫秒）并重建整个 store（R-H9）。Arc 克隆是 O(1)。
         let verifier = crate::tls::LazyVerifier {
             reject_unauthorized,
             error: verification_error_arc,
-            root_cert_store: Arc::new(root_cert_store),
+            root_cert_store: crate::runtime::DEFAULT_ROOT_STORE.clone(),
         };
 
         let mut cfg = ClientConfig::builder()
@@ -566,13 +562,10 @@ pub async fn handle_unix_tls_socket_connection(
             return;
         }
     } else {
-        let mut root_cert_store = RootCertStore::empty();
-        root_cert_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let native_certs = rustls_native_certs::load_native_certs();
-        for cert in native_certs.certs {
-            let _ = root_cert_store.add(cert);
-        }
-
+        // 注意：这里原先建了一个 root_cert_store 却**从没用上** —— 下面的
+        // `LazyVerifier::new()` 内部自己建了个空 store，等于每次连接都白查一次
+        // Keychain（R-H9 的另一半）。这段死代码在本任务删除；
+        // 真正的接线（让 Unix 路径也用上默认根证书）属 Task 19（R-H10/R-H11）。
         let verifier = crate::tls::LazyVerifier::new(reject_unauthorized);
         let mut cfg = ClientConfig::builder()
             .dangerous()

@@ -413,3 +413,17 @@ async fn test_enable_trace() {
     // This is a simple smoke test - trace output is logged via debug!()
     println!("trace enabled for socket {}", socket_id);
 }
+
+/// Task 18 的缓存不变量：默认根证书 store 必须"进程内一份、且真的装进了根证书"。
+///
+/// 系统 Keychain 那部分依赖运行环境（这里不做断言）；webpki 根是编译进来的、与环境无关，
+/// 用它锁住"缓存被正确构建"这件事 —— 空 store 或没接线都会被这条抓到。
+#[test]
+fn test_default_root_store_is_populated() {
+    let store = &*rust_c_net::runtime::DEFAULT_ROOT_STORE;
+    assert!(
+        store.roots.len() > 50,
+        "默认 RootCertStore 只装了 {} 个根证书，webpki 根显然没装进去",
+        store.roots.len()
+    );
+}
