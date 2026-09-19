@@ -1,13 +1,202 @@
 //! Network stream abstraction types
 //!
 //! This module provides a unified interface for TCP, TLS, and Unix streams.
+//! It includes SharedTlsStream for keeping TLS connections accessible for
+//! export_keying_material and other post-handshake operations.
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
+
+// -----------------------------------------------------------------------------
+// Shared TLS Stream (for export_keying_material support)
+// -----------------------------------------------------------------------------
+
+/// A wrapper around TlsStream that allows shared access for both I/O and
+/// connection operations like export_keying_material.
+///
+/// It implements AsyncRead/AsyncWrite by locking a synchronous Mutex
+/// and polling the underlying stream. This prevents deadlocks where
+/// one task holds an async lock while waiting for I/O.
+pub struct SharedClientTlsStream<IO> {
+    inner: Arc<Mutex<ClientTlsStream<IO>>>,
+}
+
+impl<IO> Clone for SharedClientTlsStream<IO> {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin> SharedClientTlsStream<IO> {
+    pub fn new(stream: ClientTlsStream<IO>) -> Self {
+        Self { inner: Arc::new(Mutex::new(stream)) }
+    }
+
+    /// Export keying material from the TLS connection (RFC 5705).
+    pub fn export_keying_material_sync(
+        &self,
+        length: usize,
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<Vec<u8>, rustls::Error> {
+        let guard = self.inner.lock().map_err(|_| rustls::Error::General("Poisoned mutex".to_string()))?;
+        let (_, conn) = guard.get_ref();
+        let mut output = vec![0u8; length];
+        conn.export_keying_material(&mut output, label, context)?;
+        Ok(output)
+    }
+}
+
+impl SharedClientTlsStream<TcpStream> {
+    pub fn local_addr(&self) -> String {
+        let guard = self.inner.lock().ok();
+        guard.and_then(|g| g.get_ref().0.local_addr().ok()).map(|a| a.to_string()).unwrap_or_default()
+    }
+
+    pub fn peer_addr(&self) -> String {
+        let guard = self.inner.lock().ok();
+        guard.and_then(|g| g.get_ref().0.peer_addr().ok()).map(|a| a.to_string()).unwrap_or_default()
+    }
+}
+
+#[cfg(unix)]
+impl SharedClientTlsStream<UnixStream> {
+    pub fn local_addr(&self) -> String {
+        let guard = self.inner.lock().ok();
+        guard.and_then(|g| g.get_ref().0.local_addr().ok()).map(|a| format!("{:?}", a)).unwrap_or_default()
+    }
+
+    pub fn peer_addr(&self) -> String {
+        let guard = self.inner.lock().ok();
+        guard.and_then(|g| g.get_ref().0.peer_addr().ok()).map(|a| format!("{:?}", a)).unwrap_or_default()
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for SharedClientTlsStream<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        Pin::new(&mut *guard).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SharedClientTlsStream<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        Pin::new(&mut *guard).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        Pin::new(&mut *guard).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        Pin::new(&mut *guard).poll_shutdown(cx)
+    }
+}
+
+/// Same for server TLS streams
+pub struct SharedServerTlsStream<IO> {
+    inner: Arc<Mutex<ServerTlsStream<IO>>>,
+}
+
+impl<IO> Clone for SharedServerTlsStream<IO> {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin> SharedServerTlsStream<IO> {
+    pub fn new(stream: ServerTlsStream<IO>) -> Self {
+        Self { inner: Arc::new(Mutex::new(stream)) }
+    }
+
+    pub fn export_keying_material_sync(
+        &self,
+        length: usize,
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<Vec<u8>, rustls::Error> {
+        let guard = self.inner.lock().map_err(|_| rustls::Error::General("Poisoned mutex".to_string()))?;
+        let (_, conn) = guard.get_ref();
+        let mut output = vec![0u8; length];
+        conn.export_keying_material(&mut output, label, context)?;
+        Ok(output)
+    }
+}
+
+impl SharedServerTlsStream<TcpStream> {
+    pub fn local_addr(&self) -> String {
+        let guard = self.inner.lock().ok();
+        guard.and_then(|g| g.get_ref().0.local_addr().ok()).map(|a| a.to_string()).unwrap_or_default()
+    }
+
+    pub fn peer_addr(&self) -> String {
+        let guard = self.inner.lock().ok();
+        guard.and_then(|g| g.get_ref().0.peer_addr().ok()).map(|a| a.to_string()).unwrap_or_default()
+    }
+}
+
+#[cfg(unix)]
+impl SharedServerTlsStream<UnixStream> {
+    pub fn local_addr(&self) -> String {
+        let guard = self.inner.lock().ok();
+        guard.and_then(|g| g.get_ref().0.local_addr().ok()).map(|a| format!("{:?}", a)).unwrap_or_default()
+    }
+
+    pub fn peer_addr(&self) -> String {
+        let guard = self.inner.lock().ok();
+        guard.and_then(|g| g.get_ref().0.peer_addr().ok()).map(|a| format!("{:?}", a)).unwrap_or_default()
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for SharedServerTlsStream<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        Pin::new(&mut *guard).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SharedServerTlsStream<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        Pin::new(&mut *guard).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        Pin::new(&mut *guard).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        Pin::new(&mut *guard).poll_shutdown(cx)
+    }
+}
 
 // -----------------------------------------------------------------------------
 // Read Half
@@ -17,26 +206,42 @@ pub enum NetReadHalf {
     Tcp(tokio::net::tcp::OwnedReadHalf),
     TlsClient(tokio::io::ReadHalf<ClientTlsStream<TcpStream>>),
     TlsServer(tokio::io::ReadHalf<ServerTlsStream<TcpStream>>),
+    SharedTlsClient(SharedClientTlsStream<TcpStream>),
+    SharedTlsServer(SharedServerTlsStream<TcpStream>),
     #[cfg(unix)]
     Unix(tokio::net::unix::OwnedReadHalf),
     #[cfg(unix)]
     TlsClientUnix(tokio::io::ReadHalf<ClientTlsStream<UnixStream>>),
     #[cfg(unix)]
     TlsServerUnix(tokio::io::ReadHalf<ServerTlsStream<UnixStream>>),
+    #[cfg(unix)]
+    SharedTlsClientUnix(SharedClientTlsStream<UnixStream>),
+    #[cfg(unix)]
+    SharedTlsServerUnix(SharedServerTlsStream<UnixStream>),
 }
 
-impl NetReadHalf {
-    pub async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            NetReadHalf::Tcp(r) => r.read(buf).await,
-            NetReadHalf::TlsClient(r) => r.read(buf).await,
-            NetReadHalf::TlsServer(r) => r.read(buf).await,
+impl AsyncRead for NetReadHalf {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            NetReadHalf::Tcp(r) => Pin::new(r).poll_read(cx, buf),
+            NetReadHalf::TlsClient(r) => Pin::new(r).poll_read(cx, buf),
+            NetReadHalf::TlsServer(r) => Pin::new(r).poll_read(cx, buf),
+            NetReadHalf::SharedTlsClient(r) => Pin::new(r).poll_read(cx, buf),
+            NetReadHalf::SharedTlsServer(r) => Pin::new(r).poll_read(cx, buf),
             #[cfg(unix)]
-            NetReadHalf::Unix(r) => r.read(buf).await,
+            NetReadHalf::Unix(r) => Pin::new(r).poll_read(cx, buf),
             #[cfg(unix)]
-            NetReadHalf::TlsClientUnix(r) => r.read(buf).await,
+            NetReadHalf::TlsClientUnix(r) => Pin::new(r).poll_read(cx, buf),
             #[cfg(unix)]
-            NetReadHalf::TlsServerUnix(r) => r.read(buf).await,
+            NetReadHalf::TlsServerUnix(r) => Pin::new(r).poll_read(cx, buf),
+            #[cfg(unix)]
+            NetReadHalf::SharedTlsClientUnix(r) => Pin::new(r).poll_read(cx, buf),
+            #[cfg(unix)]
+            NetReadHalf::SharedTlsServerUnix(r) => Pin::new(r).poll_read(cx, buf),
         }
     }
 }
@@ -49,57 +254,87 @@ pub enum NetWriteHalf {
     Tcp(tokio::net::tcp::OwnedWriteHalf),
     TlsClient(tokio::io::WriteHalf<ClientTlsStream<TcpStream>>),
     TlsServer(tokio::io::WriteHalf<ServerTlsStream<TcpStream>>),
+    SharedTlsClient(SharedClientTlsStream<TcpStream>),
+    SharedTlsServer(SharedServerTlsStream<TcpStream>),
     #[cfg(unix)]
     Unix(tokio::net::unix::OwnedWriteHalf),
     #[cfg(unix)]
     TlsClientUnix(tokio::io::WriteHalf<ClientTlsStream<UnixStream>>),
     #[cfg(unix)]
     TlsServerUnix(tokio::io::WriteHalf<ServerTlsStream<UnixStream>>),
+    #[cfg(unix)]
+    SharedTlsClientUnix(SharedClientTlsStream<UnixStream>),
+    #[cfg(unix)]
+    SharedTlsServerUnix(SharedServerTlsStream<UnixStream>),
+}
+
+impl AsyncWrite for NetWriteHalf {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match &mut *self {
+            NetWriteHalf::Tcp(w) => Pin::new(w).poll_write(cx, buf),
+            NetWriteHalf::TlsClient(w) => Pin::new(w).poll_write(cx, buf),
+            NetWriteHalf::TlsServer(w) => Pin::new(w).poll_write(cx, buf),
+            NetWriteHalf::SharedTlsClient(w) => Pin::new(w).poll_write(cx, buf),
+            NetWriteHalf::SharedTlsServer(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(unix)]
+            NetWriteHalf::Unix(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(unix)]
+            NetWriteHalf::TlsClientUnix(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(unix)]
+            NetWriteHalf::TlsServerUnix(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(unix)]
+            NetWriteHalf::SharedTlsClientUnix(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(unix)]
+            NetWriteHalf::SharedTlsServerUnix(w) => Pin::new(w).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            NetWriteHalf::Tcp(w) => Pin::new(w).poll_flush(cx),
+            NetWriteHalf::TlsClient(w) => Pin::new(w).poll_flush(cx),
+            NetWriteHalf::TlsServer(w) => Pin::new(w).poll_flush(cx),
+            NetWriteHalf::SharedTlsClient(w) => Pin::new(w).poll_flush(cx),
+            NetWriteHalf::SharedTlsServer(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(unix)]
+            NetWriteHalf::Unix(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(unix)]
+            NetWriteHalf::TlsClientUnix(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(unix)]
+            NetWriteHalf::TlsServerUnix(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(unix)]
+            NetWriteHalf::SharedTlsClientUnix(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(unix)]
+            NetWriteHalf::SharedTlsServerUnix(w) => Pin::new(w).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            NetWriteHalf::Tcp(w) => Pin::new(w).poll_shutdown(cx),
+            NetWriteHalf::TlsClient(w) => Pin::new(w).poll_shutdown(cx),
+            NetWriteHalf::TlsServer(w) => Pin::new(w).poll_shutdown(cx),
+            NetWriteHalf::SharedTlsClient(w) => Pin::new(w).poll_shutdown(cx),
+            NetWriteHalf::SharedTlsServer(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(unix)]
+            NetWriteHalf::Unix(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(unix)]
+            NetWriteHalf::TlsClientUnix(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(unix)]
+            NetWriteHalf::TlsServerUnix(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(unix)]
+            NetWriteHalf::SharedTlsClientUnix(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(unix)]
+            NetWriteHalf::SharedTlsServerUnix(w) => Pin::new(w).poll_shutdown(cx),
+        }
+    }
 }
 
 impl NetWriteHalf {
-    pub async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        match self {
-            NetWriteHalf::Tcp(w) => w.write_all(buf).await,
-            NetWriteHalf::TlsClient(w) => w.write_all(buf).await,
-            NetWriteHalf::TlsServer(w) => w.write_all(buf).await,
-            #[cfg(unix)]
-            NetWriteHalf::Unix(w) => w.write_all(buf).await,
-            #[cfg(unix)]
-            NetWriteHalf::TlsClientUnix(w) => w.write_all(buf).await,
-            #[cfg(unix)]
-            NetWriteHalf::TlsServerUnix(w) => w.write_all(buf).await,
-        }
-    }
-
-    pub async fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            NetWriteHalf::Tcp(w) => w.flush().await,
-            NetWriteHalf::TlsClient(w) => w.flush().await,
-            NetWriteHalf::TlsServer(w) => w.flush().await,
-            #[cfg(unix)]
-            NetWriteHalf::Unix(w) => w.flush().await,
-            #[cfg(unix)]
-            NetWriteHalf::TlsClientUnix(w) => w.flush().await,
-            #[cfg(unix)]
-            NetWriteHalf::TlsServerUnix(w) => w.flush().await,
-        }
-    }
-
-    pub async fn shutdown(&mut self) -> std::io::Result<()> {
-        match self {
-            NetWriteHalf::Tcp(w) => w.shutdown().await,
-            NetWriteHalf::TlsClient(w) => w.shutdown().await,
-            NetWriteHalf::TlsServer(w) => w.shutdown().await,
-            #[cfg(unix)]
-            NetWriteHalf::Unix(w) => w.shutdown().await,
-            #[cfg(unix)]
-            NetWriteHalf::TlsClientUnix(w) => w.shutdown().await,
-            #[cfg(unix)]
-            NetWriteHalf::TlsServerUnix(w) => w.shutdown().await,
-        }
-    }
-
     pub fn as_tcp_writer(&self) -> Option<&tokio::net::tcp::OwnedWriteHalf> {
         match self {
             NetWriteHalf::Tcp(w) => Some(w),
@@ -116,12 +351,18 @@ pub enum NetStream {
     Tcp(TcpStream),
     TlsClient(ClientTlsStream<TcpStream>),
     TlsServer(ServerTlsStream<TcpStream>),
+    SharedTlsClient(SharedClientTlsStream<TcpStream>),
+    SharedTlsServer(SharedServerTlsStream<TcpStream>),
     #[cfg(unix)]
     Unix(UnixStream),
     #[cfg(unix)]
     TlsClientUnix(ClientTlsStream<UnixStream>),
     #[cfg(unix)]
     TlsServerUnix(ServerTlsStream<UnixStream>),
+    #[cfg(unix)]
+    SharedTlsClientUnix(SharedClientTlsStream<UnixStream>),
+    #[cfg(unix)]
+    SharedTlsServerUnix(SharedServerTlsStream<UnixStream>),
 }
 
 impl NetStream {
@@ -140,6 +381,8 @@ impl NetStream {
                 .local_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_default(),
+            NetStream::SharedTlsClient(s) => s.local_addr(),
+            NetStream::SharedTlsServer(s) => s.local_addr(),
             #[cfg(unix)]
             NetStream::Unix(s) => s
                 .local_addr()
@@ -159,6 +402,10 @@ impl NetStream {
                 .local_addr()
                 .map(|a| format!("{:?}", a))
                 .unwrap_or_default(),
+            #[cfg(unix)]
+            NetStream::SharedTlsClientUnix(s) => s.local_addr(),
+            #[cfg(unix)]
+            NetStream::SharedTlsServerUnix(s) => s.local_addr(),
         }
     }
 
@@ -177,6 +424,8 @@ impl NetStream {
                 .peer_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_default(),
+            NetStream::SharedTlsClient(s) => s.peer_addr(),
+            NetStream::SharedTlsServer(s) => s.peer_addr(),
             #[cfg(unix)]
             NetStream::Unix(s) => s
                 .peer_addr()
@@ -196,6 +445,10 @@ impl NetStream {
                 .peer_addr()
                 .map(|a| format!("{:?}", a))
                 .unwrap_or_default(),
+            #[cfg(unix)]
+            NetStream::SharedTlsClientUnix(s) => s.peer_addr(),
+            #[cfg(unix)]
+            NetStream::SharedTlsServerUnix(s) => s.peer_addr(),
         }
     }
 
@@ -213,6 +466,12 @@ impl NetStream {
                 let (r, w) = tokio::io::split(s);
                 (NetReadHalf::TlsServer(r), NetWriteHalf::TlsServer(w))
             }
+            NetStream::SharedTlsClient(s) => {
+                (NetReadHalf::SharedTlsClient(s.clone()), NetWriteHalf::SharedTlsClient(s))
+            }
+            NetStream::SharedTlsServer(s) => {
+                (NetReadHalf::SharedTlsServer(s.clone()), NetWriteHalf::SharedTlsServer(s))
+            }
             #[cfg(unix)]
             NetStream::Unix(s) => {
                 let (r, w) = s.into_split();
@@ -227,6 +486,14 @@ impl NetStream {
             NetStream::TlsServerUnix(s) => {
                 let (r, w) = tokio::io::split(s);
                 (NetReadHalf::TlsServerUnix(r), NetWriteHalf::TlsServerUnix(w))
+            }
+            #[cfg(unix)]
+            NetStream::SharedTlsClientUnix(s) => {
+                (NetReadHalf::SharedTlsClientUnix(s.clone()), NetWriteHalf::SharedTlsClientUnix(s))
+            }
+            #[cfg(unix)]
+            NetStream::SharedTlsServerUnix(s) => {
+                (NetReadHalf::SharedTlsServerUnix(s.clone()), NetWriteHalf::SharedTlsServerUnix(s))
             }
         }
     }

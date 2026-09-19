@@ -13,17 +13,17 @@ use std::os::raw::{c_int, c_void};
 pub type CallbackPtr = extern "C" fn(id: u32, event_type: c_int, data: *const u8, len: usize, context: *mut c_void);
 
 // Event Types
-pub const EVENT_CONNECT: c_int = 1;
-pub const EVENT_DATA: c_int = 2;
-pub const EVENT_ERROR: c_int = 3;
-pub const EVENT_CLOSE: c_int = 4;
-pub const EVENT_WRITTEN: c_int = 5; // Also known as DRAIN
-pub const EVENT_CONNECTION: c_int = 6; // For servers (new connection)
-pub const EVENT_TIMEOUT: c_int = 7;
-pub const EVENT_LOOKUP: c_int = 8;
-pub const EVENT_SESSION: c_int = 9;
-pub const EVENT_KEYLOG: c_int = 10;
-pub const EVENT_OCSP: c_int = 11;
+pub const NET_EVENT_CONNECT: c_int = 1;
+pub const NET_EVENT_DATA: c_int = 2;
+pub const NET_EVENT_ERROR: c_int = 3;
+pub const NET_EVENT_CLOSE: c_int = 4;
+pub const NET_EVENT_WRITTEN: c_int = 5; // Also known as DRAIN
+pub const NET_EVENT_CONNECTION: c_int = 6; // For servers (new connection)
+pub const NET_EVENT_TIMEOUT: c_int = 7;
+pub const NET_EVENT_LOOKUP: c_int = 8;
+pub const NET_EVENT_SESSION: c_int = 9;
+pub const NET_EVENT_KEYLOG: c_int = 10;
+pub const NET_EVENT_OCSP: c_int = 11;
 
 // -----------------------------------------------------------------------------
 // Thread-Safe Pointer Wrapper

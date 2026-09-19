@@ -29,7 +29,7 @@ impl KeyLog for NitroKeyLog {
     fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
         let line = format!("{} {} {}\n", label, hex::encode(client_random), hex::encode(secret));
         let id = self.socket_id.unwrap_or(0); // 0 means global/unassociated
-        crate::runtime::emit_event(id, crate::types::EVENT_KEYLOG, line.as_bytes());
+        crate::runtime::emit_event(id, crate::types::NET_EVENT_KEYLOG, line.as_bytes());
     }
 }
 
@@ -216,8 +216,8 @@ impl ClientSessionStore for ProxyClientSessionStore {
         self.inner.set_tls12_session(server_name, value);
         
         // Emit session event to JS
-        debug!("Emitting EVENT_SESSION for socket {}", self.socket_id);
-        crate::runtime::emit_event(self.socket_id, crate::types::EVENT_SESSION, &[]);
+        debug!("Emitting NET_EVENT_SESSION for socket {}", self.socket_id);
+        crate::runtime::emit_event(self.socket_id, crate::types::NET_EVENT_SESSION, &[]);
     }
 
     fn tls12_session(&self, server_name: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
@@ -244,8 +244,8 @@ impl ClientSessionStore for ProxyClientSessionStore {
         self.inner.insert_tls13_ticket(server_name, value);
         
         // Emit session event to JS
-        debug!("Emitting EVENT_SESSION for socket {}", self.socket_id);
-        crate::runtime::emit_event(self.socket_id, crate::types::EVENT_SESSION, &[]);
+        debug!("Emitting NET_EVENT_SESSION for socket {}", self.socket_id);
+        crate::runtime::emit_event(self.socket_id, crate::types::NET_EVENT_SESSION, &[]);
     }
 
     fn take_tls13_ticket(&self, server_name: &ServerName<'_>) -> Option<Tls13ClientSessionValue> {
@@ -266,30 +266,38 @@ impl ClientSessionStore for ProxyClientSessionStore {
 ///
 /// Maintains a mapping from hostnames to certificates, allowing a single
 /// server to serve multiple domains.
+use std::sync::RwLock;
+
 pub struct DynamicCertResolver {
     pub certs: DashMap<String, Arc<CertifiedKey>>,
-    pub default_cert: Arc<CertifiedKey>,
+    pub default_cert: RwLock<Option<Arc<CertifiedKey>>>,
 }
 
 impl std::fmt::Debug for DynamicCertResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DynamicCertResolver")
             .field("certs_count", &self.certs.len())
+            .field("has_default", &self.default_cert.read().unwrap().is_some())
             .finish()
     }
 }
 
 impl DynamicCertResolver {
-    pub fn new(default_cert: CertifiedKey) -> Self {
+    pub fn new(default_cert: Option<CertifiedKey>) -> Self {
         Self {
             certs: DashMap::new(),
-            default_cert: Arc::new(default_cert),
+            default_cert: RwLock::new(default_cert.map(Arc::new)),
         }
     }
 
     pub fn add_cert(&self, hostname: String, cert: CertifiedKey) {
         debug!("DynamicCertResolver: adding cert for hostname: '{}'", hostname);
         self.certs.insert(hostname, Arc::new(cert));
+    }
+    
+    pub fn set_default_cert(&self, cert: CertifiedKey) {
+        debug!("DynamicCertResolver: setting default cert");
+        *self.default_cert.write().unwrap() = Some(Arc::new(cert));
     }
 }
 
@@ -301,7 +309,15 @@ impl ResolvesServerCert for DynamicCertResolver {
                 return Some(cert.clone());
             }
         }
-        debug!("DynamicCertResolver: using default cert");
-        Some(self.default_cert.clone())
+        
+        // Use default cert if available
+        let default = self.default_cert.read().unwrap();
+        if let Some(cert) = &*default {
+             debug!("DynamicCertResolver: using default cert");
+             Some(cert.clone())
+        } else {
+             debug!("DynamicCertResolver: no default cert available");
+             None
+        }
     }
 }

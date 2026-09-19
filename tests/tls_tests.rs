@@ -4,7 +4,8 @@ use rust_c_net::{
     net_get_protocol, net_get_cipher, net_get_alpn,
     net_get_server_local_address, net_get_peer_certificate_json,
     net_is_session_reused, net_set_session, net_resume,
-    net_get_authorization_error, net_get_ciphers
+    net_get_authorization_error, net_get_ciphers,
+    net_socket_export_keying_material, net_socket_enable_trace
 };
 use std::ffi::{CString, CStr};
 use std::ptr;
@@ -58,8 +59,8 @@ async fn test_tls_metadata_inspection() {
     net_init(mock_callback, ptr::null_mut());
 
     // 2. Create Secure Context (using test certs)
-    let cert_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/cert.pem");
-    let key_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/key.pem");
+    let cert_pem = include_str!("./cert.pem");
+    let key_pem = include_str!("./key.pem");
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
@@ -134,8 +135,8 @@ async fn test_tls_certificate_parsing() {
     net_init(mock_callback, ptr::null_mut());
 
     // 2. Create Secure Context
-    let cert_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/cert.pem");
-    let key_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/key.pem");
+    let cert_pem = include_str!("./cert.pem");
+    let key_pem = include_str!("./key.pem");
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
@@ -194,8 +195,8 @@ async fn test_tls_session_resumption() {
     net_init(mock_callback, ptr::null_mut());
 
     // 2. Create Secure Context
-    let cert_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/cert.pem");
-    let key_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/key.pem");
+    let cert_pem = include_str!("./cert.pem");
+    let key_pem = include_str!("./key.pem");
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
@@ -244,8 +245,8 @@ async fn test_tls_reject_unauthorized() {
     net_init(mock_callback, ptr::null_mut());
 
     // 2. Create Secure Context (self-signed cert)
-    let cert_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/cert.pem");
-    let key_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/key.pem");
+    let cert_pem = include_str!("./cert.pem");
+    let key_pem = include_str!("./key.pem");
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
@@ -300,4 +301,115 @@ fn test_get_ciphers() {
     use std::ffi::CStr;
     let s = unsafe { CStr::from_ptr(buf.as_ptr()).to_string_lossy() };
     assert!(s.contains("TLS_AES_128_GCM_SHA256"));
+}
+
+#[tokio::test]
+async fn test_export_keying_material() {
+    init_test_env();
+    clear_events();
+
+    // 1. Initialize
+    net_init(mock_callback, ptr::null_mut());
+
+    // 2. Create Secure Context
+    let cert_pem = include_str!("./cert.pem");
+    let key_pem = include_str!("./key.pem");
+    
+    let cert_cstr = CString::new(cert_pem).unwrap();
+    let key_cstr = CString::new(key_pem).unwrap();
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+    assert!(sc_id > 0, "Failed to create secure context");
+
+    // 3. Start TLS Server
+    let server_id = net_create_server();
+    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
+    
+    let mut addr_buf = [0i8; 256];
+    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
+    let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
+
+    // 4. Connect TLS Client
+    let client_id = net_create_socket();
+    let host = CString::new("127.0.0.1").unwrap();
+    let sni = CString::new("localhost").unwrap();
+    net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    wait_for_event(client_id, common::EVENT_CONNECT, 2000).await;
+
+    // 5. Test export_keying_material using spawn_blocking
+    // to avoid "cannot block from async context" panic
+    let label = CString::new("test-label").unwrap();
+    let length = 32usize;
+    
+    let (result, exported) = tokio::task::spawn_blocking(move || {
+        let mut output_buf = vec![0u8; 64];
+        let result = net_socket_export_keying_material(
+            client_id,
+            length,
+            label.as_ptr(),
+            ptr::null(),  // no context
+            0,
+            output_buf.as_mut_ptr(),
+            output_buf.len(),
+        );
+        (result, output_buf)
+    }).await.unwrap();
+    
+    println!("export_keying_material result: {}", result);
+    
+    // Result should be positive (number of bytes returned)
+    assert!(result > 0, "export_keying_material should return positive value, got: {}", result);
+    assert_eq!(result as usize, length, "Should return requested length");
+    
+    // Verify the output is not all zeros (keying material should be random-looking)
+    let exported_slice = &exported[..length];
+    let non_zero_count = exported_slice.iter().filter(|&&b| b != 0).count();
+    assert!(non_zero_count > length / 2, 
+            "Exported keying material should not be mostly zeros");
+    println!("Exported {} bytes: {:?}", length, exported_slice);
+
+    // 6. Test with context data
+    let label2 = CString::new("test-label").unwrap();
+    let context = vec![1u8, 2, 3, 4, 5];
+    
+    let (result2, exported2) = tokio::task::spawn_blocking(move || {
+        let mut output_buf2 = vec![0u8; 64];
+        let result2 = net_socket_export_keying_material(
+            client_id,
+            length,
+            label2.as_ptr(),
+            context.as_ptr(),
+            context.len(),
+            output_buf2.as_mut_ptr(),
+            output_buf2.len(),
+        );
+        (result2, output_buf2)
+    }).await.unwrap();
+    
+    assert!(result2 > 0, "export_keying_material with context should work");
+    
+    // Different context should produce different output
+    let exported2_slice = &exported2[..length];
+    assert_ne!(exported_slice, exported2_slice, "Different contexts should produce different keying material");
+    println!("Exported with context: {:?}", exported2_slice);
+}
+
+#[tokio::test]
+async fn test_enable_trace() {
+    init_test_env();
+    clear_events();
+
+    // 1. Initialize
+    net_init(mock_callback, ptr::null_mut());
+
+    // 2. Create socket
+    let socket_id = net_create_socket();
+    
+    // 3. Enable trace - should not crash
+    net_socket_enable_trace(socket_id);
+    
+    // 4. Verify no error
+    // This is a simple smoke test - trace output is logged via debug!()
+    println!("trace enabled for socket {}", socket_id);
 }

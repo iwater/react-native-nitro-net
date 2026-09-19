@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
 use rustls::{ServerConfig, ClientConfig, RootCertStore};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use log::error;
+// use log::error;
 
 // -----------------------------------------------------------------------------
 // Socket Types
@@ -44,6 +44,19 @@ pub struct SocketContext {
     pub keylog_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub ephemeral_key_info: Arc<Mutex<Option<String>>>,
     pub shared_sigalgs: Arc<Mutex<Option<String>>>,
+    pub trace_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// Stores the shared TLS stream for export_keying_material calls.
+    pub shared_tls_stream: Arc<Mutex<Option<TlsStreamRef>>>,
+}
+
+/// Reference to a shared TLS stream for export_keying_material
+pub enum TlsStreamRef {
+    Client(crate::stream::SharedClientTlsStream<tokio::net::TcpStream>),
+    Server(crate::stream::SharedServerTlsStream<tokio::net::TcpStream>),
+    #[cfg(unix)]
+    ClientUnix(crate::stream::SharedClientTlsStream<tokio::net::UnixStream>),
+    #[cfg(unix)]
+    ServerUnix(crate::stream::SharedServerTlsStream<tokio::net::UnixStream>),
 }
 
 // -----------------------------------------------------------------------------
@@ -56,6 +69,7 @@ pub struct ServerContext {
     pub local_addr: String,
     pub max_connections: i32,
     pub current_connections: Arc<AtomicU32>,
+    pub want_to_stop: bool,
 }
 
 // -----------------------------------------------------------------------------

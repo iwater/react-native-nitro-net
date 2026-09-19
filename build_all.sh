@@ -22,15 +22,15 @@ done
 echo "🧹 Cleaning previous builds..."
 cargo clean
 
-echo "🔧 Building Rust library..."
+echo "🔧 Building Rust library and generating headers..."
 cargo build --release
 
 if [ $? -ne 0 ]; then
-    echo "❌ Failed to build Rust library"
+    echo "❌ Failed to build Rust library or generate headers"
     exit 1
 fi
 
-echo "✅ Rust library built successfully"
+echo "✅ Rust library and headers (include/NetBindings.hpp) built successfully"
 
 # iOS Build
 if [ "$AUTO_CONFIRM" = true ]; then
@@ -149,7 +149,7 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
     echo "🤖 Building Android libraries..."
     
     if [ -z "$ANDROID_NDK_HOME" ]; then
-        ANDROID_NDK_HOME="$HOME/Library/Android/sdk/ndk/25.1.8937393"
+        ANDROID_NDK_HOME="$HOME/Library/Android/sdk/ndk/27.1.12297006"
         if [ ! -d "$ANDROID_NDK_HOME" ]; then
             # Try to guess or warn
             echo "⚠️ Android NDK check failed, assuming standard paths or caller env"
@@ -165,7 +165,7 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
     
     for target in "${ANDROID_TARGETS[@]}"; do
         echo "  Building for $target..."
-        cargo ndk --target "$target" --platform 21 build --release
+        RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" cargo ndk --target "$target" --platform 21 build --release
         
         if [ $? -ne 0 ]; then
             echo "❌ Failed to build for $target"

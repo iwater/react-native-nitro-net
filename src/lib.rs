@@ -9,6 +9,7 @@ pub mod context;
 pub mod runtime;
 pub mod socket;
 pub mod server;
+pub mod http_parser;
 pub mod ffi;
 
 // Re-export all FFI functions at the crate root for tests and legacy compatibility

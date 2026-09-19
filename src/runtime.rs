@@ -14,6 +14,7 @@ use once_cell::sync::OnceCell;
 use tokio::runtime::{Builder, Runtime};
 
 use crate::context::{SecureContext, ServerContext, SocketContext};
+use crate::http_parser::HttpParserState;
 use crate::types::{CallbackPtr, NetConfig, SendPtr};
 
 // -----------------------------------------------------------------------------
@@ -61,6 +62,9 @@ lazy_static! {
     
     /// Secure context map for TLS server configurations
     pub static ref SECURE_CONTEXT_MAP: DashMap<u32, SecureContext> = DashMap::new();
+
+    /// HTTP parser state (parser + pending JSON cache)
+    pub static ref HTTP_PARSER_MAP: DashMap<u32, Mutex<HttpParserState>> = DashMap::new();
     
     /// Atomic counter for generating unique IDs
     pub static ref NEXT_ID: AtomicU32 = AtomicU32::new(1);

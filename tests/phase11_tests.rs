@@ -23,8 +23,8 @@ async fn test_tls_keylogging() {
 
     // 2. Create Secure Context (reusing certs from tls_tests if possible, but let's assume we need them)
     // For simplicity, we can use a dummy cert/key or skip verification
-    let cert_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/cert.pem");
-    let key_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/key.pem");
+    let cert_pem = include_str!("./cert.pem");
+    let key_pem = include_str!("./key.pem");
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
@@ -76,8 +76,8 @@ async fn test_tls_ocsp_stapling() {
     net_init(mock_callback, ptr::null_mut());
 
     // 2. Create Secure Context
-    let cert_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/cert.pem");
-    let key_pem = include_str!("../../../../../.gemini/antigravity/brain/4eb346fa-8b11-4408-b4a3-9ad4f13da298/key.pem");
+    let cert_pem = include_str!("./cert.pem");
+    let key_pem = include_str!("./key.pem");
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();

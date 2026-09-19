@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use log::{debug, error, info};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use rustls::{ClientConfig, RootCertStore};
@@ -20,7 +21,7 @@ use crate::context::SocketCommand;
 use crate::runtime::{emit_event, get_runtime, SOCKET_MAP, SECURE_CONTEXT_MAP};
 use crate::stream::NetStream;
 use crate::types::{
-    EVENT_CLOSE, EVENT_CONNECT, EVENT_DATA, EVENT_ERROR, EVENT_LOOKUP, EVENT_TIMEOUT, EVENT_WRITTEN,
+    NET_EVENT_CLOSE, NET_EVENT_CONNECT, NET_EVENT_DATA, NET_EVENT_ERROR, NET_EVENT_LOOKUP, NET_EVENT_TIMEOUT, NET_EVENT_WRITTEN,
 };
 
 // -----------------------------------------------------------------------------
@@ -36,7 +37,7 @@ pub async fn handle_socket_connection(id: u32, host: String, port: u16) {
         Ok(addrs) => {
             let addrs: Vec<_> = addrs.collect();
             if addrs.is_empty() {
-                emit_event(id, EVENT_ERROR, "DNS resolution returned no addresses".as_bytes());
+                emit_event(id, NET_EVENT_ERROR, "DNS resolution returned no addresses".as_bytes());
                 return;
             }
 
@@ -45,7 +46,7 @@ pub async fn handle_socket_connection(id: u32, host: String, port: u16) {
             let ip = first_addr.ip().to_string();
             let family = if first_addr.is_ipv6() { 6 } else { 4 };
             let lookup_data = format!("{},{},{}", ip, family, host);
-            emit_event(id, EVENT_LOOKUP, lookup_data.as_bytes());
+            emit_event(id, NET_EVENT_LOOKUP, lookup_data.as_bytes());
 
             // Try all addresses until one succeeds
             let mut last_error: Option<std::io::Error> = None;
@@ -54,9 +55,9 @@ pub async fn handle_socket_connection(id: u32, host: String, port: u16) {
                 match TcpStream::connect(addr).await {
                     Ok(stream) => {
                         debug!("Connected to {}", addr);
-                        // Initialize tasks and context BEFORE emitting EVENT_CONNECT
+                        // Initialize tasks and context BEFORE emitting NET_EVENT_CONNECT
                         spawn_socket_tasks(id, NetStream::Tcp(stream));
-                        emit_event(id, EVENT_CONNECT, &[]);
+                        emit_event(id, NET_EVENT_CONNECT, &[]);
                         return; // Success, exit early
                     }
                     Err(e) => {
@@ -73,12 +74,12 @@ pub async fn handle_socket_connection(id: u32, host: String, port: u16) {
                     "Failed to connect to {}:{} - all addresses exhausted: {}",
                     host, port, e
                 );
-                emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+                emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
             }
         }
         Err(e) => {
             error!("DNS resolution failed for {}: {}", host, e);
-            emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+            emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
         }
     };
 }
@@ -132,14 +133,14 @@ pub async fn handle_tls_socket_connection(
                         .map(|e| e.to_string())
                         .unwrap_or_else(|| "No addresses found".to_string());
                     error!("Failed to connect TCP for TLS to {}: {}", host, err_msg);
-                    emit_event(id, EVENT_ERROR, err_msg.as_bytes());
+                    emit_event(id, NET_EVENT_ERROR, err_msg.as_bytes());
                     return;
                 }
             }
         }
         Err(e) => {
             error!("DNS resolution failed for {}: {}", host, e);
-            emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+            emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
             return;
         }
     };
@@ -157,7 +158,7 @@ pub async fn handle_tls_socket_connection(
             Arc::new(cfg)
         } else {
             error!("Secure context {} not found for client connection", sc_id);
-            emit_event(id, EVENT_ERROR, b"Secure context not found");
+            emit_event(id, NET_EVENT_ERROR, b"Secure context not found");
             return;
         }
     } else {
@@ -203,7 +204,7 @@ pub async fn handle_tls_socket_connection(
                  ServerName::from(ip)
             } else {
                 error!("Invalid server name for TLS: {}", server_name);
-                emit_event(id, EVENT_ERROR, "Invalid server name".as_bytes());
+                emit_event(id, NET_EVENT_ERROR, "Invalid server name".as_bytes());
                 return;
             }
         }
@@ -231,6 +232,9 @@ pub async fn handle_tls_socket_connection(
             let sigalgs = session.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
             debug!("TLS Extracted: kx={:?}, sigalgs={:?}", ephemeral, sigalgs);
 
+            // Wrap in SharedClientTlsStream for export_keying_material support
+            let shared_stream = crate::stream::SharedClientTlsStream::<tokio::net::TcpStream>::new(tls_stream);
+
             if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
                 *ctx.protocol.lock().unwrap() = Some(protocol);
                 *ctx.cipher.lock().unwrap() = Some(cipher);
@@ -239,15 +243,17 @@ pub async fn handle_tls_socket_connection(
                 *ctx.is_session_reused.lock().unwrap() = is_session_reused;
                 *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
                 *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
+                // Store shared stream for export_keying_material
+                *ctx.shared_tls_stream.lock().unwrap() = Some(crate::context::TlsStreamRef::Client(shared_stream.clone()));
             }
 
-            spawn_socket_tasks(id, NetStream::TlsClient(tls_stream));
+            spawn_socket_tasks(id, NetStream::SharedTlsClient(shared_stream));
             // Trigger standard connect event
-            emit_event(id, EVENT_CONNECT, &[]);
+            emit_event(id, NET_EVENT_CONNECT, &[]);
         }
         Err(e) => {
             error!("TLS handshake failed for socket {}: {}", id, e);
-            emit_event(id, EVENT_ERROR, format!("TLS error: {}", e).as_bytes());
+            emit_event(id, NET_EVENT_ERROR, format!("TLS error: {}", e).as_bytes());
         }
     }
 }
@@ -338,10 +344,10 @@ pub fn spawn_socket_tasks_with_channels(
                                     match writer.write_all(&data).await {
                                          Ok(_) => {
                                              let _ = writer.flush().await;
-                                             emit_event(writer_id, EVENT_WRITTEN, &[]);
+                                             emit_event(writer_id, NET_EVENT_WRITTEN, &[]);
                                          }
                                          Err(e) => {
-                                             emit_event(writer_id, EVENT_ERROR, format!("Write failed: {}", e).as_bytes());
+                                             emit_event(writer_id, NET_EVENT_ERROR, format!("Write failed: {}", e).as_bytes());
                                          }
                                     }
                                 }
@@ -403,7 +409,7 @@ pub fn spawn_socket_tasks_with_channels(
             }
             match reader.read(&mut buf).await {
                 Ok(0) => {
-                    emit_event(reader_id, EVENT_CLOSE, &[]);
+                    emit_event(reader_id, NET_EVENT_CLOSE, &[]);
                     if let Some(c) = &counter_r {
                         c.fetch_sub(1, Ordering::SeqCst);
                     }
@@ -411,15 +417,15 @@ pub fn spawn_socket_tasks_with_channels(
                 }
                 Ok(n) => {
                     let _ = activity_tx_r.send(()).await;
-                    emit_event(reader_id, EVENT_DATA, &buf[..n]);
+                    emit_event(reader_id, NET_EVENT_DATA, &buf[..n]);
                 }
                 Err(e) => {
                     // For TLS, UnexpectedEof implies the connection was closed without a close_notify
                     // which is common for many HTTPS servers. We treat it as a standard close.
                     if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                        emit_event(reader_id, EVENT_CLOSE, &[]);
+                        emit_event(reader_id, NET_EVENT_CLOSE, &[]);
                     } else {
-                        emit_event(reader_id, EVENT_ERROR, e.to_string().as_bytes());
+                        emit_event(reader_id, NET_EVENT_ERROR, e.to_string().as_bytes());
                     }
                     if let Some(c) = &counter_r {
                         c.fetch_sub(1, Ordering::SeqCst);
@@ -444,7 +450,7 @@ pub fn spawn_socket_tasks_with_channels(
                 Duration::from_secs(3600 * 24 * 365)
             };
             tokio::select! {
-                _ = tokio::time::sleep(delay) => { if current_timeout > 0 { emit_event(watcher_id, EVENT_TIMEOUT, &[]); } }
+                _ = tokio::time::sleep(delay) => { if current_timeout > 0 { emit_event(watcher_id, NET_EVENT_TIMEOUT, &[]); } }
                 _ = watcher_activity_rx.recv() => { }
                 change = watcher_timeout_rx.changed() => {
                     if change.is_err() { break; }
@@ -465,13 +471,13 @@ pub async fn handle_unix_connection(id: u32, path: String) {
     match UnixStream::connect(&path).await {
         Ok(stream) => {
             debug!("Connected to Unix socket {}", path);
-            emit_event(id, EVENT_CONNECT, &[]);
+            emit_event(id, NET_EVENT_CONNECT, &[]);
             spawn_socket_tasks(id, NetStream::Unix(stream));
         }
         Err(e) => {
             error!("Failed to connect to Unix socket {}: {}", path, e);
             let err_msg = e.to_string();
-            emit_event(id, EVENT_ERROR, err_msg.as_bytes());
+            emit_event(id, NET_EVENT_ERROR, err_msg.as_bytes());
         }
     }
 }
@@ -501,7 +507,7 @@ pub async fn handle_unix_tls_socket_connection(
         Ok(s) => s,
         Err(e) => {
             error!("Failed to connect Unix socket for TLS at {}: {}", path, e);
-            emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+            emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
             return;
         }
     };
@@ -516,7 +522,7 @@ pub async fn handle_unix_tls_socket_connection(
             Arc::new(cfg)
         } else {
             error!("Secure context {} not found for Unix client connection", sc_id);
-            emit_event(id, EVENT_ERROR, b"Secure context not found");
+            emit_event(id, NET_EVENT_ERROR, b"Secure context not found");
             return;
         }
     } else {
@@ -555,7 +561,7 @@ pub async fn handle_unix_tls_socket_connection(
             name.to_owned()
         }
         Err(_) => {
-            emit_event(id, EVENT_ERROR, b"Invalid server name");
+            emit_event(id, NET_EVENT_ERROR, b"Invalid server name");
             return;
         }
     };
@@ -564,41 +570,44 @@ pub async fn handle_unix_tls_socket_connection(
     match connector.connect(p_domain, unix_stream).await {
         Ok(tls_stream) => {
             debug!("Unix TLS Handshake successful");
-            let (_, conn) = tls_stream.get_ref();
             
+            // Extract metadata before moving tls_stream
+            let (_, conn) = tls_stream.get_ref();
+            let protocol_version = conn.protocol_version().map(|v| format!("{:?}", v));
+            let cipher_suite = conn.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
+            let alpn = conn.alpn_protocol().map(|a| String::from_utf8_lossy(a).into_owned());
+            let ephemeral = conn.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name()));
+            let sigalgs = conn.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
+            
+            // Wrap in SharedClientTlsStream for export_keying_material support
+            let shared_stream = crate::stream::SharedClientTlsStream::<tokio::net::UnixStream>::new(tls_stream);
+
             // Store TLS metadata
-            if let Some(ctx) = SOCKET_MAP.get(&id) {
-                if let Some(v) = conn.protocol_version() {
-                    *ctx.protocol.lock().unwrap() = Some(format!("{:?}", v));
-                }
-                if let Some(c) = conn.negotiated_cipher_suite() {
-                    *ctx.cipher.lock().unwrap() = Some(format!("{:?}", c.suite()));
-                }
-                if let Some(alpn) = conn.alpn_protocol() {
-                    *ctx.alpn.lock().unwrap() = Some(String::from_utf8_lossy(alpn).into_owned());
-                }
-                
-                // Advanced metadata (Phase 13) - now available in rustls 0.23!
-                let ephemeral = conn.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name()));
-                let sigalgs = conn.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
+            if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
+                *ctx.protocol.lock().unwrap() = protocol_version;
+                *ctx.cipher.lock().unwrap() = cipher_suite;
+                *ctx.alpn.lock().unwrap() = alpn;
                 *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
                 *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
 
                 let is_session_reused = crate::runtime::LAST_SESSION_REUSE_ATTEMPTED.load(std::sync::atomic::Ordering::SeqCst);
                 *ctx.is_session_reused.lock().unwrap() = is_session_reused;
+
+                // Store shared stream for export_keying_material
+                *ctx.shared_tls_stream.lock().unwrap() = Some(crate::context::TlsStreamRef::ClientUnix(shared_stream.clone()));
             }
 
-            emit_event(id, EVENT_CONNECT, &[]);
-            spawn_socket_tasks(id, NetStream::TlsClientUnix(tls_stream));
+            emit_event(id, NET_EVENT_CONNECT, &[]);
+            spawn_socket_tasks(id, NetStream::SharedTlsClientUnix(shared_stream));
         }
         Err(e) => {
             error!("Unix TLS Handshake failed: {}", e);
             // Check if it was a verification error we suppressed
             let suppressed_error = verification_error_arc.lock().unwrap().take();
             if let Some(err_str) = suppressed_error {
-                emit_event(id, EVENT_ERROR, err_str.as_bytes());
+                emit_event(id, NET_EVENT_ERROR, err_str.as_bytes());
             } else {
-                emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+                emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
             }
         }
     }

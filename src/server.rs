@@ -11,6 +11,7 @@ use log::{debug, error, info};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
+use tokio_rustls::TlsAcceptor;
 use tokio::sync::{mpsc, watch};
 
 use crate::context::{SocketCommand, SocketContext};
@@ -19,7 +20,7 @@ use crate::runtime::{
 };
 use crate::socket::spawn_socket_tasks_with_channels;
 use crate::stream::NetStream;
-use crate::types::{EVENT_CLOSE, EVENT_CONNECTION, EVENT_ERROR};
+use crate::types::{NET_EVENT_CLOSE, NET_EVENT_CONNECTION, NET_EVENT_ERROR};
 
 /// Handles the server listen loop, accepting connections and managing limits
 pub async fn handle_server_listen(
@@ -189,8 +190,6 @@ pub async fn handle_server_listen(
                 }
             }
 
-            emit_event(id, EVENT_CONNECTION, format!("success").as_bytes()); // Signal listening started
-
             let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
             let mut max_conn = 0;
             let current_conn_shared = Arc::new(AtomicU32::new(0));
@@ -203,7 +202,15 @@ pub async fn handle_server_listen(
                 }
             }
 
+            emit_event(id, NET_EVENT_CONNECTION, format!("success").as_bytes()); // Signal listening started
+
             loop {
+                if let Some(ctx) = SERVER_MAP.get(&id) {
+                    if ctx.want_to_stop {
+                        debug!("Server {} already has want_to_stop=true, stopping loop", id);
+                        break;
+                    }
+                }
                 tokio::select! {
                     accept_result = listener.accept() => {
                         match accept_result {
@@ -258,12 +265,17 @@ pub async fn handle_server_listen(
                                                     .unwrap_or_else(|| "Unknown".to_string());
                                                 let alpn = session.alpn_protocol()
                                                     .map(|b| String::from_utf8_lossy(b).into_owned());
+                                                let peer_cert_bytes = session.peer_certificates()
+                                                    .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()));
 
                                                 let (tx, rx) = mpsc::channel::<SocketCommand>(32);
                                                 let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
                                                 let (pause_tx, pause_rx) = watch::channel(true);
                                                 let (timeout_tx, timeout_rx) = watch::channel(0u64);
                                                 let (activity_tx, activity_rx) = mpsc::channel::<()>(32);
+                                                
+                                                // Wrap in SharedServerTlsStream for export_keying_material support
+                                                let shared_stream = crate::stream::SharedServerTlsStream::<tokio::net::TcpStream>::new(tls_stream);
 
                                                 let ctx = SocketContext {
                                                     tx: Some(tx),
@@ -278,25 +290,27 @@ pub async fn handle_server_listen(
                                                     protocol: Arc::new(Mutex::new(Some(protocol))),
                                                     cipher: Arc::new(Mutex::new(Some(cipher))),
                                                     alpn: Arc::new(Mutex::new(alpn)),
-                                                    peer_cert: Arc::new(Mutex::new(session.peer_certificates().and_then(|certs| certs.first().map(|c| c.as_ref().to_vec())))),
+                                                    peer_cert: Arc::new(Mutex::new(peer_cert_bytes)),
                                                     is_session_reused: Arc::new(Mutex::new(false)),
                                                     sni: Arc::new(Mutex::new(None)),
                                                     last_session: Arc::new(Mutex::new(None)),
                                                     keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                                                     ephemeral_key_info: Arc::new(Mutex::new(None)),
                                                     shared_sigalgs: Arc::new(Mutex::new(None)),
+                                                    trace_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                                                    shared_tls_stream: Arc::new(Mutex::new(Some(crate::context::TlsStreamRef::Server(shared_stream.clone())))),
                                                 };
                                                 SOCKET_MAP.insert(client_id, ctx);
 
                                                 spawn_socket_tasks_with_channels(
                                                     client_id,
-                                                    NetStream::TlsServer(tls_stream),
+                                                    NetStream::SharedTlsServer(shared_stream),
                                                     Some(current_conn_shared),
                                                     rx, shutdown_rx, pause_rx, timeout_rx, activity_tx, activity_rx
                                                 );
 
                                                 let client_id_str = client_id.to_string();
-                                                emit_event(id, EVENT_CONNECTION, client_id_str.as_bytes());
+                                                emit_event(id, NET_EVENT_CONNECTION, client_id_str.as_bytes());
                                             }
                                             Err(e) => {
                                                 error!("Server {} TLS handshake error: {}", id, e);
@@ -340,6 +354,8 @@ pub async fn handle_server_listen(
                                     keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                                     ephemeral_key_info: Arc::new(Mutex::new(None)),
                                     shared_sigalgs: Arc::new(Mutex::new(None)),
+                                    trace_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                                    shared_tls_stream: Arc::new(Mutex::new(None)),
                                  };
                                  SOCKET_MAP.insert(client_id, ctx);
 
@@ -351,7 +367,7 @@ pub async fn handle_server_listen(
                                  );
 
                                  let client_id_str = client_id.to_string();
-                                 emit_event(id, EVENT_CONNECTION, client_id_str.as_bytes());
+                                 emit_event(id, NET_EVENT_CONNECTION, client_id_str.as_bytes());
                             }
                             Err(e) => {
                                 error!("Server {} accept error: {}", id, e);
@@ -369,12 +385,12 @@ pub async fn handle_server_listen(
             // Remove server context from map to allow port reuse
             SERVER_MAP.remove(&id);
             debug!("Server {} listener dropped and context removed, port released", id);
-            emit_event(id, EVENT_CLOSE, &[]);
+            emit_event(id, NET_EVENT_CLOSE, &[]);
         }
         Err(e) => {
             error!("Failed to bind server {}: {}", id, e);
             let err_msg = e.to_string();
-            emit_event(id, EVENT_ERROR, err_msg.as_bytes());
+            emit_event(id, NET_EVENT_ERROR, err_msg.as_bytes());
         }
     }
     debug!("Server {} handle_server_listen task finished", id);
@@ -385,14 +401,13 @@ pub async fn handle_server_listen(
 // -----------------------------------------------------------------------------
 
 #[cfg(unix)]
-pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32) {
+pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32, secure_context_id: Option<u32>) {
     // Remove old socket file if exists (to avoid "address already in use" error)
     let _ = std::fs::remove_file(&path);
 
     match UnixListener::bind(&path) {
         Ok(listener) => {
-            debug!("Server {} listening on Unix socket {}", id, path);
-            emit_event(id, EVENT_CONNECTION, "success".as_bytes());
+            debug!("Server {} listening on Unix socket {} (tls={:?})", id, path, secure_context_id);
 
             let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
             let mut max_conn = 0;
@@ -406,12 +421,18 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32) {
                 }
             }
 
+            emit_event(id, NET_EVENT_CONNECTION, "success".as_bytes());
+
             loop {
+                if let Some(ctx) = SERVER_MAP.get(&id) {
+                    if ctx.want_to_stop {
+                        break;
+                    }
+                }
                 tokio::select! {
                     accept_result = listener.accept() => {
                         match accept_result {
                             Ok((stream, _remote_addr)) => {
-                                // Check max connections
                                 let current = current_conn_shared.load(Ordering::SeqCst);
                                 {
                                     if let Some(ctx) = SERVER_MAP.get(&id) {
@@ -420,21 +441,17 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32) {
                                 }
 
                                 if max_conn > 0 && current as i32 >= max_conn {
-                                    debug!("Server {} reached max connections ({}) for Unix socket", id, max_conn);
                                     continue;
                                 }
 
-                                // Create a new socket ID for this connection
                                 let client_id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-
-                                // Create channels SYNCHRONOUSLY
                                 let (tx, rx) = mpsc::channel::<SocketCommand>(32);
                                 let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
-                                let (pause_tx, pause_rx) = watch::channel(true); // Start paused
+                                let (pause_tx, pause_rx) = watch::channel(true);
                                 let (timeout_tx, timeout_rx) = watch::channel(0u64);
                                 let (activity_tx, activity_rx) = mpsc::channel::<()>(32);
 
-                                let ctx = SocketContext {
+                                let socket_ctx = SocketContext {
                                     tx: Some(tx),
                                     shutdown_tx: Some(shutdown_tx),
                                     pause_tx: Some(pause_tx),
@@ -454,27 +471,86 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32) {
                                     keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                                     ephemeral_key_info: Arc::new(Mutex::new(None)),
                                     shared_sigalgs: Arc::new(Mutex::new(None)),
+                                    trace_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                                    shared_tls_stream: Arc::new(Mutex::new(None)),
                                 };
-                                SOCKET_MAP.insert(client_id, ctx);
+                                SOCKET_MAP.insert(client_id, socket_ctx);
 
-                                 spawn_socket_tasks_with_channels(
-                                    client_id,
-                                    NetStream::Unix(stream),
-                                    Some(current_conn_shared.clone()),
-                                    rx, shutdown_rx, pause_rx, timeout_rx, activity_tx, activity_rx
-                                );
+                                let current_conn_shared_for_task = current_conn_shared.clone();
+                                let sc_id_opt = secure_context_id;
 
-                                let client_id_str = client_id.to_string();
-                                info!("[RUST] Emitting EVENT_CONNECTION for server_id={}, client_id={}", id, client_id);
-                                emit_event(id, EVENT_CONNECTION, client_id_str.as_bytes());
+                                get_runtime().spawn(async move {
+                                    if let Some(sc_id) = sc_id_opt {
+                                        if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
+                                            if let Some(config) = sc.get_server_config() {
+                                                let acceptor = TlsAcceptor::from(config);
+                                                match acceptor.accept(stream).await {
+                                                Ok(tls_stream) => {
+                                                    let (_, session) = tls_stream.get_ref();
+                                                    let protocol = format!("{:?}", session.protocol_version().unwrap_or(rustls::ProtocolVersion::Unknown(0)));
+                                                    let cipher = format!("{:?}", session.negotiated_cipher_suite().map(|c| c.suite()).unwrap_or(rustls::CipherSuite::Unknown(0)));
+                                                    let alpn = session.alpn_protocol().map(|p| String::from_utf8_lossy(p).to_string());
+                                                    let peer_cert = session.peer_certificates().and_then(|certs| certs.first()).map(|c| c.as_ref().to_vec());
+                                                    
+                                                    // Phase 13 metadata
+                                                    let ephemeral = session.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name()));
+                                                    let sigalgs = session.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
+
+                                                    let shared_stream = crate::stream::SharedServerTlsStream::<tokio::net::UnixStream>::new(tls_stream);
+
+                                                    if let Some(mut ctx) = SOCKET_MAP.get_mut(&client_id) {
+                                                        *ctx.protocol.lock().unwrap() = Some(protocol);
+                                                        *ctx.cipher.lock().unwrap() = Some(cipher);
+                                                        *ctx.alpn.lock().unwrap() = alpn;
+                                                        *ctx.peer_cert.lock().unwrap() = peer_cert;
+                                                        *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
+                                                        *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
+                                                        *ctx.shared_tls_stream.lock().unwrap() = Some(crate::context::TlsStreamRef::ServerUnix(shared_stream.clone()));
+                                                    }
+
+                                                    spawn_socket_tasks_with_channels(
+                                                        client_id,
+                                                        NetStream::SharedTlsServerUnix(shared_stream),
+                                                        Some(current_conn_shared_for_task),
+                                                        rx, shutdown_rx, pause_rx, timeout_rx, activity_tx, activity_rx
+                                                    );
+                                                },
+                                                Err(e) => {
+                                                    error!("Unix TLS accept error for client {}: {}", client_id, e);
+                                                    emit_event(client_id, NET_EVENT_ERROR, e.to_string().as_bytes());
+                                                    SOCKET_MAP.remove(&client_id);
+                                                    return;
+                                                }
+                                            }
+                                        } else {
+                                            error!("Secure context {} found but no cert/key configured for Unix server accept", sc_id);
+                                            SOCKET_MAP.remove(&client_id);
+                                            return;
+                                        }
+                                    } else {
+                                        error!("Secure context {} not found for Unix server accept", sc_id);
+                                        SOCKET_MAP.remove(&client_id);
+                                        return;
+                                    }
+                                    } else {
+                                        spawn_socket_tasks_with_channels(
+                                            client_id,
+                                            NetStream::Unix(stream),
+                                            Some(current_conn_shared_for_task),
+                                            rx, shutdown_rx, pause_rx, timeout_rx, activity_tx, activity_rx
+                                        );
+                                    }
+
+                                    let client_id_str = client_id.to_string();
+                                    emit_event(id, NET_EVENT_CONNECTION, client_id_str.as_bytes());
+                                });
                             }
                             Err(e) => {
                                 error!("Server {} accept error: {}", id, e);
                             }
                         }
                     }
-                     _ = shutdown_rx.recv() => {
-                        debug!("Server {} shutdown signal received", id);
+                    _ = shutdown_rx.recv() => {
                         break;
                     }
                 }
@@ -486,12 +562,12 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32) {
             } else {
                 debug!("Unix socket file {} removed", path);
             }
-            emit_event(id, EVENT_CLOSE, &[]);
+            emit_event(id, NET_EVENT_CLOSE, &[]);
         }
         Err(e) => {
              error!("Failed to bind server {}: {}", id, e);
              let err_msg = e.to_string();
-             emit_event(id, EVENT_ERROR, err_msg.as_bytes());
+             emit_event(id, NET_EVENT_ERROR, err_msg.as_bytes());
         }
     }
 }
@@ -509,7 +585,7 @@ pub async fn handle_server_listen_handle(id: u32, fd: std::os::unix::io::RawFd, 
     // Set non-blocking for tokio
     if let Err(e) = std_listener.set_nonblocking(true) {
         error!("Failed to set non-blocking on handle: {}", e);
-        emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+        emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
         return;
     }
 
@@ -525,8 +601,6 @@ pub async fn handle_server_listen_handle(id: u32, fd: std::os::unix::io::RawFd, 
                 }
             }
 
-            emit_event(id, EVENT_CONNECTION, "success".as_bytes());
-
             let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
             let mut max_conn = 0;
             let current_conn_shared = Arc::new(AtomicU32::new(0));
@@ -539,7 +613,15 @@ pub async fn handle_server_listen_handle(id: u32, fd: std::os::unix::io::RawFd, 
                 }
             }
 
+            emit_event(id, NET_EVENT_CONNECTION, "success".as_bytes());
+
             loop {
+                if let Some(ctx) = SERVER_MAP.get(&id) {
+                    if ctx.want_to_stop {
+                        debug!("Server {} (handle) already has want_to_stop=true, stopping loop", id);
+                        break;
+                    }
+                }
                 tokio::select! {
                     accept_result = listener.accept() => {
                         match accept_result {
@@ -589,6 +671,8 @@ pub async fn handle_server_listen_handle(id: u32, fd: std::os::unix::io::RawFd, 
                                     keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                                     ephemeral_key_info: Arc::new(Mutex::new(None)),
                                     shared_sigalgs: Arc::new(Mutex::new(None)),
+                                    trace_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                                    shared_tls_stream: Arc::new(Mutex::new(None)),
                                 };
                                 SOCKET_MAP.insert(client_id, ctx);
 
@@ -600,7 +684,7 @@ pub async fn handle_server_listen_handle(id: u32, fd: std::os::unix::io::RawFd, 
                                 );
 
                                 let client_id_str = client_id.to_string();
-                                emit_event(id, EVENT_CONNECTION, client_id_str.as_bytes());
+                                emit_event(id, NET_EVENT_CONNECTION, client_id_str.as_bytes());
                             }
                             Err(e) => {
                                 error!("Server {} accept error: {}", id, e);
@@ -615,11 +699,11 @@ pub async fn handle_server_listen_handle(id: u32, fd: std::os::unix::io::RawFd, 
             }
             drop(listener);
             SERVER_MAP.remove(&id);
-            emit_event(id, EVENT_CLOSE, &[]);
+            emit_event(id, NET_EVENT_CLOSE, &[]);
         }
         Err(e) => {
             error!("Failed to create listener from handle fd={}: {}", fd, e);
-            emit_event(id, EVENT_ERROR, e.to_string().as_bytes());
+            emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
         }
     }
 }
