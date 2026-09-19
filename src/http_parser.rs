@@ -8,6 +8,11 @@ const MAX_READ_CHUNK: usize = 256 * 1024;
 /// 否则 `env_end + 2 + chunk_len + 2` 会回绕绕过长度检查，导致 slice 越界 panic。
 const MAX_CHUNK_LEN: usize = 64 * 1024 * 1024;
 
+/// header 段（尚未解析完成前）的缓冲上限。对端可以一直不发结尾空行，
+/// 若不设上限，坏数据会留在 buf 里反复失败并无界增长（R-H4）。
+/// body 阶段不设限：body 会被逐 chunk drain，chunked 路径由 Task 1 的校验保护。
+const MAX_HEADER_BUF: usize = 64 * 1024;
+
 pub enum ParserMode {
     Request,
     Response,
@@ -42,6 +47,15 @@ impl HttpParser {
             log::debug!("HttpParser: feed called with {} bytes, total buf len: {}, headers_parsed: {}", data.len(), self.buf.len(), self.headers_parsed);
         }
         
+        // headers 未解析完成前限制缓冲大小：对端只要一直不发结尾空行
+        // 就能把内存撑爆，并让后续 feed 反复在坏数据上失败。
+        if !self.headers_parsed && self.buf.len() > MAX_HEADER_BUF {
+            return Err(format!(
+                "Header section exceeds {}KB limit",
+                MAX_HEADER_BUF / 1024
+            ));
+        }
+
         if !self.headers_parsed {
             match self.mode {
                 ParserMode::Request => self.try_parse_request_headers(),

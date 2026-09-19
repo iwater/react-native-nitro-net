@@ -191,3 +191,67 @@ fn test_chunked_extension_accepted() {
     assert_eq!(msg.body, b"abc");
     assert!(msg.complete);
 }
+
+/// header 段还没结束就撑到 64KB 以上：必须报错，而不是让 buf 无界增长（R-H4）。
+#[test]
+fn test_header_section_size_cap() {
+    let mut p = HttpParser::new(ParserMode::Request);
+    // 合法请求行 + 一个永不结束的 header：没有 CRLF，httparse 视为 Partial，
+    // 数据会一直留在 buf 里 —— 正是无界增长的场景。
+    let mut data = Vec::from(&b"GET / HTTP/1.1\r\nX-Big: "[..]);
+    data.extend_from_slice(&vec![b'a'; 70 * 1024]);
+
+    let err = match p.feed(&data) {
+        Err(e) => e,
+        Ok(_) => panic!("超过 64KB 的 header 段必须报错，却返回了 Ok"),
+    };
+    assert!(err.contains("64KB"), "错误信息应说明 header 段超限，got {}", err);
+}
+
+/// 解析错误必须经 FFI 以 `ERROR:` 前缀透出，且坏数据被清空、后续数据仍可解析。
+///
+/// 修复前 `net_http_parser_feed` 用 `while let Ok(Some(_))` 吞掉 Err：坏数据留在
+/// `parser.buf` 里反复失败、无界增长，连接既不报错也不断开（R-H4 / TS-H6）。
+#[test]
+fn test_ffi_parser_error_propagated_and_recovers() {
+    let id = net_http_parser_create(0); // 0 = Request 模式
+    assert!(id > 0);
+
+    // 80 个 header 超过 httparse 的 64 槽上限 → 解析必然失败
+    let mut req = String::from("GET / HTTP/1.1\r\n");
+    for i in 0..80 {
+        req.push_str(&format!("X-H{}: v{}\r\n", i, i));
+    }
+    req.push_str("\r\n");
+
+    let mut buf = [0 as c_char; 8192];
+    let res = net_http_parser_feed(id, req.as_ptr(), req.len(), buf.as_mut_ptr(), buf.len());
+    assert!(
+        res > 0,
+        "解析失败应以 metadata 形式返回，而不是被吞掉（got {}）",
+        res
+    );
+    let meta = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap() };
+    assert!(
+        meta.starts_with("ERROR:"),
+        "错误应以 ERROR: 前缀透出，got {}",
+        meta
+    );
+
+    // 坏数据已被清空：紧接着喂一个正常请求应当能正常解析
+    let ok = b"GET /after HTTP/1.1\r\nHost: x\r\n\r\n";
+    let res2 = net_http_parser_feed(id, ok.as_ptr(), ok.len(), buf.as_mut_ptr(), buf.len());
+    assert!(
+        res2 > 0,
+        "缓冲区应已被清空，正常请求应可继续解析（got {}）",
+        res2
+    );
+    let meta2 = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap() };
+    assert!(
+        meta2.contains("\"path\":\"/after\""),
+        "unexpected metadata after recovery: {}",
+        meta2
+    );
+
+    net_http_parser_destroy(id);
+}

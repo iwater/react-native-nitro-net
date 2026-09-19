@@ -1309,11 +1309,25 @@ pub extern "C" fn net_http_parser_feed(id: u32, data: *const u8, len: usize, buf
              state.parser.buf.extend_from_slice(data_slice);
         }
         
-        // Use a loop to drain ALL complete messages currently in the buffer
-        while let Ok(Some(msg)) = state.parser.feed(&[]) {
-            let body = msg.body.clone();
-            if let Ok(json) = serde_json::to_string(&msg) {
-                state.pending_messages.push((json, body));
+        // 用循环把缓冲区里所有完整消息取出。必须显式处理 Err：
+        // `while let Ok(Some(_))` 会吞掉解析错误，坏数据留在 parser.buf 里反复失败、
+        // 无界增长，连接既不报错也不断开（R-H4）。
+        loop {
+            match state.parser.feed(&[]) {
+                Ok(Some(msg)) => {
+                    let body = msg.body.clone();
+                    if let Ok(json) = serde_json::to_string(&msg) {
+                        state.pending_messages.push((json, body));
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    // 清掉坏数据，避免下一次 feed 再次撞上同一段缓冲
+                    state.parser.buf.clear();
+                    // 复用既有 `ERROR:` 前缀约定，C++/TS 无需新协议
+                    state.pending_messages.push((format!("ERROR:{}", e), Vec::new()));
+                    break;
+                }
             }
         }
         
