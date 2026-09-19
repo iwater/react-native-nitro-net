@@ -258,3 +258,52 @@ async fn test_max_connections_enforced() {
     drop(c4);
     net_server_close(id);
 }
+
+/// Task 13 的 C++ 修复依赖这个 Rust 侧前置条件：close 之后旧监听器会被释放、
+/// 并由 CLOSE 事件告知上层（`server.rs` 里 `drop(listener)` + `SERVER_MAP.remove`
+/// 之后才 emit CLOSE），因此用**新的 server id** 能在同一端口重新 listen。
+///
+/// 说明：这条在修复前后都会通过 —— 它是"重听"契约的守卫，不是 Task 13 缺陷的复现
+/// （缺陷在 C++ driver 带着 `_id == 0` 去 listen 那一侧）。
+#[tokio::test]
+async fn test_relisten_same_port_after_close() {
+    let _guard = common::begin_event_test();
+    net_init(common::mock_callback, std::ptr::null_mut());
+
+    // 第一个 server：拿到端口后关掉
+    let a = net_create_server();
+    net_listen(a, 0, 128, false, false);
+    assert!(
+        common::wait_for_event(a, common::EVENT_CONNECTION, 2000)
+            .await
+            .is_some(),
+        "第一个 server 未进入监听"
+    );
+
+    let mut addr_buf = [0i8; 256];
+    net_get_server_local_address(a, addr_buf.as_mut_ptr(), addr_buf.len());
+    let addr = unsafe { CStr::from_ptr(addr_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let port: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
+
+    net_server_close(a);
+    assert!(
+        common::wait_for_event(a, common::EVENT_CLOSE, 2000)
+            .await
+            .is_some(),
+        "close 后应收到 CLOSE 事件（上层据此复位状态）"
+    );
+
+    // 第二个 server：同一端口必须能重新监听
+    let b = net_create_server();
+    net_listen(b, port as i32, 128, false, false);
+    assert!(
+        common::wait_for_event(b, common::EVENT_CONNECTION, 2000)
+            .await
+            .is_some(),
+        "同一端口无法重新监听：旧监听器没有释放"
+    );
+
+    net_server_close(b);
+}
