@@ -216,3 +216,61 @@ fn test_net_connect_invalid_port_rejected() {
         msg
     );
 }
+
+// -----------------------------------------------------------------------------
+// Task 5 前置契约：C++ 侧 getter 依赖的"两次调用"语义
+// -----------------------------------------------------------------------------
+
+use rust_c_net::runtime::SOCKET_MAP;
+use rust_c_net::{net_get_protocol, net_get_session};
+use std::os::raw::c_char;
+
+/// C++ 的 `getXxx()` 现在先用 `(nullptr, 0)` 查长度、再按长度精确分配。
+/// 这条契约一旦被改坏，C++ 侧要么越界读栈内存、要么拿到垃圾数据，因此在这里钉住：
+///
+/// 1. `(nullptr, 0)` 只返回真实长度、绝不写内存
+/// 2. 缓冲区差 1 字节（`s_len` 而非 `s_len + 1`）时不写，仍返回真实长度
+/// 3. 字符串 getter 在 `len >= s_len + 1` 时写入内容 + NUL，返回 `s_len`（不含 NUL）
+/// 4. 二进制 getter（session）无 NUL 终止符，要求 `len >= s_len`
+#[test]
+fn test_getter_two_call_contract() {
+    const SENTINEL: u8 = 0x7F;
+
+    let id = net_create_socket();
+    {
+        let ctx = SOCKET_MAP.get(&id).expect("socket ctx");
+        *ctx.protocol.lock().unwrap() = Some("TLSv1.3".to_string());
+        *ctx.last_session.lock().unwrap() = Some(vec![1, 2, 3, 4]);
+    }
+
+    // 1) 只查长度，不写内存
+    let mut buf = [SENTINEL; 16];
+    let n = net_get_protocol(id, std::ptr::null_mut(), 0);
+    assert_eq!(n, 7, "长度查询必须返回真实长度");
+    assert!(buf.iter().all(|&b| b == SENTINEL), "null 缓冲区不得被写入");
+
+    // 2) 差 1 字节：不写（C++ 若在此按返回长度构造 string 就会读到未初始化栈内存）
+    let n = net_get_protocol(id, buf.as_mut_ptr() as *mut c_char, 7);
+    assert_eq!(n, 7);
+    assert!(
+        buf.iter().all(|&b| b == SENTINEL),
+        "缓冲区不足时不得写入任何字节"
+    );
+
+    // 3) 足够大：写入内容 + NUL 终止符
+    let n = net_get_protocol(id, buf.as_mut_ptr() as *mut c_char, 8);
+    assert_eq!(n, 7, "返回长度不含 NUL 终止符");
+    assert_eq!(&buf[..8], b"TLSv1.3\0");
+
+    // 4) 二进制 getter：len >= s_len 即可，无 NUL
+    let mut sbuf = [SENTINEL; 4];
+    let n = net_get_session(id, std::ptr::null_mut(), 0);
+    assert_eq!(n, 4);
+    assert!(
+        sbuf.iter().all(|&b| b == SENTINEL),
+        "session 长度查询不得写入缓冲区"
+    );
+    let n = net_get_session(id, sbuf.as_mut_ptr(), sbuf.len());
+    assert_eq!(n, 4);
+    assert_eq!(sbuf, [1, 2, 3, 4], "session 是二进制，无 NUL 终止符");
+}
