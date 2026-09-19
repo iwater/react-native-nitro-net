@@ -76,3 +76,51 @@ fn test_valid_data_handling() {
     assert!(event.is_some());
     assert_eq!(event.unwrap().data, test_data.to_vec());
 }
+
+// -----------------------------------------------------------------------------
+// emit_event 不得在持锁期间回调（R-H1：重入死锁）
+// -----------------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static REENTRANT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// 回调内同步再次 emit：模拟真实调用链（如 net_listen_tls 失败路径
+/// 在 C 回调里同步调回 FFI）。持 GLOBAL_CALLBACK 锁回调的实现下，
+/// 第二次 emit 会在同一线程重入同一把非重入互斥锁 → 永久死锁。
+extern "C" fn reentrant_cb(
+    _id: u32,
+    _event_type: std::os::raw::c_int,
+    _data: *const u8,
+    _len: usize,
+    _context: *mut std::ffi::c_void,
+) {
+    if REENTRANT_COUNT.fetch_add(1, Ordering::SeqCst) == 0 {
+        rust_c_net::runtime::emit_event(9999, 3, b"reentrant");
+    }
+}
+
+#[test]
+fn test_emit_event_reentrant_no_deadlock() {
+    rust_c_net::net_init(reentrant_cb, std::ptr::null_mut());
+
+    // 在独立线程上 emit：死锁表现为该线程永久阻塞。用 recv_timeout 把
+    // "挂死" 变成一条明确的失败信息，避免这条回归测试本身拖死整个测试进程。
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        rust_c_net::runtime::emit_event(1, 3, b"outer");
+        let _ = tx.send(());
+    });
+
+    if rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .is_err()
+    {
+        panic!(
+            "emit_event deadlocked: reentrant C callback never returned \
+             (GLOBAL_CALLBACK lock is held while invoking the callback)"
+        );
+    }
+
+    assert_eq!(REENTRANT_COUNT.load(Ordering::SeqCst), 2);
+}

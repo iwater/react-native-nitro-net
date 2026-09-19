@@ -84,9 +84,13 @@ lazy_static! {
 // -----------------------------------------------------------------------------
 
 /// Emit an event to the C callback
+///
+/// NOTE: 回调指针取出后立即释放锁——既避免回调链同步重入 FFI 时死锁
+/// （`std::sync::Mutex` 不可重入），也避免所有 socket 的事件在这把全局锁上串行化。
+/// 回调指针只在 `net_init*` 时安装、运行期不变，因此拷贝出来再调用是安全的。
 pub fn emit_event(id: u32, event_type: c_int, data: &[u8]) {
-    let cb_guard = GLOBAL_CALLBACK.lock().unwrap();
-    if let Some((cb, context_ptr)) = *cb_guard {
+    let cb_opt = { *GLOBAL_CALLBACK.lock().unwrap() };
+    if let Some((cb, context_ptr)) = cb_opt {
         let data_ptr = if data.is_empty() {
             std::ptr::null()
         } else {
