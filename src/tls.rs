@@ -48,15 +48,10 @@ pub struct LazyVerifier {
     pub root_cert_store: Arc<RootCertStore>,
 }
 
-impl LazyVerifier {
-    pub fn new(reject_unauthorized: bool) -> Self {
-        Self {
-            reject_unauthorized,
-            error: Arc::new(Mutex::new(None)),
-            root_cert_store: Arc::new(RootCertStore::empty()),
-        }
-    }
-}
+// 注：原有一个 `LazyVerifier::new(reject_unauthorized)` 便利构造，它内部总是新建
+// **空** root store 和**孤儿** error 槽 —— 两处调用点（Unix TLS 路径、SecureContext 的
+// 客户端配置）都因此接错线（R-H10/R-H11）。Task 19 把它删掉，改为两处都显式构造：
+// error 槽来自 socket ctx、root store 来自 `runtime::DEFAULT_ROOT_STORE`。
 
 impl ServerCertVerifier for LazyVerifier {
     fn verify_server_cert(

@@ -427,3 +427,69 @@ fn test_default_root_store_is_populated() {
         store.roots.len()
     );
 }
+
+/// R-H10：SecureContext 路径的 verifier 必须把验证失败写进**本 socket** 的 error 槽。
+/// 原先 `get_client_config` 内部 `Arc::new(Mutex::new(None))` 建的是孤儿 Arc，
+/// 于是 `net_get_authorization_error()` 永远读不到东西。
+///
+/// 构造：secure context 没加任何 CA（root_store 为空）+ reject_unauthorized=1 →
+/// LazyVerifier 会记下 "No root certificates available for verification"。
+#[tokio::test]
+async fn test_authorization_error_slot_wired_on_secure_context_path() {
+    let _guard = common::begin_event_test();
+    net_init(mock_callback, ptr::null_mut());
+
+    // 同一个 secure context 兼作服务端（cert/key）与客户端（root_store 为空）
+    let cert = CString::new(include_str!("./cert.pem")).unwrap();
+    let key = CString::new(include_str!("./key.pem")).unwrap();
+    let sc_id =
+        rust_c_net::net_create_secure_context(cert.as_ptr(), key.as_ptr(), ptr::null());
+    assert!(sc_id > 0, "secure context 创建失败");
+
+    let server_id = net_create_server();
+    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    assert!(
+        wait_for_event(server_id, common::EVENT_CONNECTION, 2000)
+            .await
+            .is_some(),
+        "TLS 服务端未就绪"
+    );
+
+    let mut addr_buf = [0i8; 256];
+    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    let addr = unsafe { CStr::from_ptr(addr_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let port: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
+
+    let host = CString::new("127.0.0.1").unwrap();
+    let sni = CString::new("localhost").unwrap();
+    let client_id = net_create_socket();
+    rust_c_net::net_connect_tls_with_context(
+        client_id,
+        host.as_ptr(),
+        port as i32,
+        sni.as_ptr(),
+        1, // reject_unauthorized：root_store 为空 → 必然失败
+        sc_id,
+    );
+
+    let err_evt = wait_for_event(client_id, EVENT_ERROR, 3000).await;
+    assert!(err_evt.is_some(), "应当收到 ERROR 事件");
+
+    // 关键断言：失败原因必须能从**本 socket** 的 error 槽读出来
+    let mut buf = [0i8; 1024];
+    let n = rust_c_net::net_get_authorization_error(client_id, buf.as_mut_ptr(), buf.len());
+    assert!(
+        n > 0,
+        "net_get_authorization_error 读不到东西：verifier 的 error 槽没接上调用方的（R-H10）"
+    );
+    let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        msg.to_lowercase().contains("root certificate"),
+        "unexpected authorization error: {}",
+        msg
+    );
+}

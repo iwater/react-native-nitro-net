@@ -85,7 +85,12 @@ fn test_secure_context_manual_creation() {
         let server_config = sc.get_server_config().expect("Failed to get server config");
         assert!(sc.server_config.lock().unwrap().is_some());
         
-        let _client_config = sc.get_client_config(true, None);
+        // Task 19 起第 3 个参数是调用方（socket ctx）的 error 槽；这里只需能构造即可
+        let _client_config = sc.get_client_config(
+            true,
+            None,
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+        );
     }
 }
 

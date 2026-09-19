@@ -151,7 +151,11 @@ pub async fn handle_tls_socket_connection(
             // Note: For client-only contexts (e.g., custom CA trust), cert_chain and private_key may be None
             // Don't panic if they're not set - they're only needed for mTLS
 
-            let mut cfg: ClientConfig = (*sc.get_client_config(reject_unauthorized, if keylog_enabled { Some(id) } else { None })).clone();
+            let mut cfg: ClientConfig = (*sc.get_client_config(
+                reject_unauthorized,
+                if keylog_enabled { Some(id) } else { None },
+                verification_error_arc.clone(), // 复用本 socket 的 error 槽（R-H10）
+            )).clone();
             cfg.resumption = tokio_rustls::rustls::client::Resumption::store(
                 Arc::new(crate::tls::ProxyClientSessionStore::new(id, crate::runtime::CLIENT_SESSION_STORE.clone()))
             );
@@ -551,7 +555,11 @@ pub async fn handle_unix_tls_socket_connection(
     // 2. Build TlsConnector
     let config = if let Some(sc_id) = secure_context_id {
         if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
-            let mut cfg: ClientConfig = (*sc.get_client_config(reject_unauthorized, if keylog_enabled { Some(id) } else { None })).clone();
+            let mut cfg: ClientConfig = (*sc.get_client_config(
+                reject_unauthorized,
+                if keylog_enabled { Some(id) } else { None },
+                verification_error_arc.clone(), // 复用本 socket 的 error 槽（R-H10）
+            )).clone();
             cfg.resumption = rustls::client::Resumption::store(
                 Arc::new(crate::tls::ProxyClientSessionStore::new(id, crate::runtime::CLIENT_SESSION_STORE.clone()))
             );
@@ -562,11 +570,15 @@ pub async fn handle_unix_tls_socket_connection(
             return;
         }
     } else {
-        // 注意：这里原先建了一个 root_cert_store 却**从没用上** —— 下面的
-        // `LazyVerifier::new()` 内部自己建了个空 store，等于每次连接都白查一次
-        // Keychain（R-H9 的另一半）。这段死代码在本任务删除；
-        // 真正的接线（让 Unix 路径也用上默认根证书）属 Task 19（R-H10/R-H11）。
-        let verifier = crate::tls::LazyVerifier::new(reject_unauthorized);
+        // 与 TCP 路径对齐：用进程级默认根证书缓存 + **本 socket 的** error 槽（R-H10）。
+        // 此前这里走 LazyVerifier::new()，它内部用的是**空** root store —— 默认
+        // reject_unauthorized=true 时必然握手失败，且错误信息写进孤儿槽、读不出来。
+        let verifier = crate::tls::LazyVerifier {
+            reject_unauthorized,
+            // 必须 clone：本函数的 Err 分支之后还要从这个槽里取走错误信息
+            error: verification_error_arc.clone(),
+            root_cert_store: crate::runtime::DEFAULT_ROOT_STORE.clone(),
+        };
         let mut cfg = ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))

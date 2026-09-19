@@ -92,7 +92,10 @@ pub struct SecureContext {
     pub ticket_keys: Arc<Mutex<Option<Vec<u8>>>>,
     // Cached configs (generated on first use)
     pub server_config: Arc<Mutex<Option<Arc<ServerConfig>>>>,
-    pub client_config: Arc<Mutex<Option<Arc<ClientConfig>>>>,
+    // 注：原先这里还有一个 client_config 缓存字段，但它**从未被写入过**
+    // （get_client_config 每次都新建）。而这份 config 依赖每连接的
+    // reject_unauthorized / socket_id，真要做缓存必须按这些参数分键才对 ——
+    // 留着只会诱导后人写出错误缓存。Task 19 删除。
 }
 
 impl SecureContext {
@@ -105,7 +108,6 @@ impl SecureContext {
             ocsp_response: Arc::new(Mutex::new(None)),
             ticket_keys: Arc::new(Mutex::new(None)),
             server_config: Arc::new(Mutex::new(None)),
-            client_config: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -142,21 +144,62 @@ impl SecureContext {
         Some(config_arc)
     }
 
-    pub fn get_client_config(&self, reject_unauthorized: bool, socket_id: Option<u32>) -> Arc<ClientConfig> {
+    /// 构造客户端 TLS 配置。
+    ///
+    /// `verification_error` 是调用方（socket ctx）的 error 槽，**必须由调用方传入**：
+    /// 原先这里新建了一个孤儿 Arc，于是 `net_get_authorization_error()` 永远读不到东西（R-H10）。
+    pub fn get_client_config(
+        &self,
+        reject_unauthorized: bool,
+        socket_id: Option<u32>,
+        verification_error: Arc<Mutex<Option<String>>>,
+    ) -> Arc<ClientConfig> {
         let root_store = self.root_store.lock().unwrap().clone();
-        
-        let verifier = crate::tls::LazyVerifier {
+
+        // builder 会被 with_client_auth_cert 消耗掉、出错时要重建，所以把 verifier 的
+        // 构造抽成闭包（注意 error 槽用 clone，不能再造一个孤儿）。
+        let make_verifier = || crate::tls::LazyVerifier {
             reject_unauthorized,
-            error: Arc::new(Mutex::new(None)),
-            root_cert_store: Arc::new(root_store),
+            error: verification_error.clone(),
+            root_cert_store: Arc::new(root_store.clone()),
         };
 
-        // For client config, we almost never need client certs (mTLS)
-        // Just use no_client_auth for now
-        let mut config = ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_no_client_auth();
+        // mTLS（R-H11）：secure context 里配了 cert/key 就当客户端证书带上。
+        // 失败时回退到 no_client_auth 并记 error —— 客户端证书有问题不该让整条连接都建不起来
+        // （服务端若要求 mTLS，会在握手阶段明确报错）。
+        let cert_chain = self.cert_chain.lock().unwrap().clone();
+        // PrivateKeyDer 不是 Clone，rustls 提供了 clone_key() 专用于此（返回 'static）
+        let private_key = self
+            .private_key
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|k| k.clone_key());
+
+        let mut config = match (cert_chain, private_key) {
+            (Some(chain), Some(key)) if !chain.is_empty() => {
+                let builder = ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(make_verifier()));
+                match builder.with_client_auth_cert(chain, key) {
+                    Ok(cfg) => cfg,
+                    Err(e) => {
+                        log::error!(
+                            "get_client_config: with_client_auth_cert failed: {:?}; falling back to no client auth",
+                            e
+                        );
+                        ClientConfig::builder()
+                            .dangerous()
+                            .with_custom_certificate_verifier(Arc::new(make_verifier()))
+                            .with_no_client_auth()
+                    }
+                }
+            }
+            _ => ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(make_verifier()))
+                .with_no_client_auth(),
+        };
 
         if let Some(id) = socket_id {
             config.key_log = Arc::new(crate::tls::NitroKeyLog { socket_id: Some(id) });
@@ -167,6 +210,5 @@ impl SecureContext {
 
     pub fn invalidate_cache(&self) {
         *self.server_config.lock().unwrap() = None;
-        *self.client_config.lock().unwrap() = None;
     }
 }
