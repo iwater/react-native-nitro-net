@@ -164,3 +164,97 @@ async fn test_listen_handle_does_not_take_ownership_of_caller_fd() {
     rust_c_net::net_destroy_server(id);
     drop(listener);
 }
+
+// -----------------------------------------------------------------------------
+// Task 12：max_connections 必须真正生效（R-H8）
+// -----------------------------------------------------------------------------
+
+use rust_c_net::{
+    net_create_server, net_get_server_local_address, net_init, net_listen, net_resume,
+    net_server_close, net_server_set_max_connections,
+};
+use std::ffi::CStr;
+
+/// 服务端每 accept 一条连接会 emit EVENT_CONNECTION，data 是 client_id
+///（监听就绪时同类型事件的 data 是 "success"）。
+fn accepted_ids(server_id: u32) -> Vec<u32> {
+    common::get_events()
+        .into_iter()
+        .filter(|e| e.id == server_id && e.event_type == common::EVENT_CONNECTION)
+        .filter_map(|e| String::from_utf8(e.data).ok())
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect()
+}
+
+/// 修复前全库只有 `fetch_sub`、没有 `fetch_add`：计数器恒为 0（首条连接关闭后还会下溢到
+/// `u32::MAX`），`current as i32 >= max_conn` 永远为 false —— max_connections 是死代码。
+#[tokio::test]
+async fn test_max_connections_enforced() {
+    let _guard = common::begin_event_test();
+    net_init(common::mock_callback, std::ptr::null_mut());
+
+    let id = net_create_server();
+    net_server_set_max_connections(id, 2);
+    net_listen(id, 0, 128, false, false);
+    assert!(
+        common::wait_for_event(id, common::EVENT_CONNECTION, 2000)
+            .await
+            .is_some(),
+        "服务端未进入监听"
+    );
+
+    let mut addr_buf = [0i8; 256];
+    net_get_server_local_address(id, addr_buf.as_mut_ptr(), addr_buf.len());
+    let addr = unsafe { CStr::from_ptr(addr_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let port: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
+
+    let c1 = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect #1");
+    let _c2 = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect #2");
+
+    // 等两条都被 accept，并把服务端侧 socket 置为 flowing：服务端接受的 socket 默认
+    // is_paused=true，不 resume 的话它的 reader 根本不去读，也就察觉不到对端关闭、
+    // 计数器不会回落（对应 TS 层的 socket.resume()）。
+    let deadline = std::time::Instant::now() + Duration::from_millis(2000);
+    let mut accepted = accepted_ids(id);
+    while accepted.len() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        accepted = accepted_ids(id);
+    }
+    assert_eq!(accepted.len(), 2, "服务端未接受前两条连接");
+    for sid in &accepted {
+        net_resume(*sid);
+    }
+
+    // 第 3 条超限：服务端应立即关闭它（客户端读到 EOF）
+    let mut c3 = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect #3");
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_millis(1500), c3.read(&mut buf))
+        .await
+        .expect("max_connections 未生效：第 3 条连接既没被关闭，也没收到数据")
+        .expect("read 失败");
+    assert_eq!(n, 0, "第 3 条连接应被服务端立刻关闭（EOF）");
+
+    // 关掉第 1 条 → 服务端 reader 读到 EOF 并减计数 → 新连接可被接受（计数对称）
+    drop(c1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut c4 = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect #4");
+    let read_result = tokio::time::timeout(Duration::from_millis(500), c4.read(&mut buf)).await;
+    assert!(
+        read_result.is_err(),
+        "计数未回落：关掉 1 条后新连接仍被拒（读到了 EOF）"
+    );
+
+    drop(c4);
+    net_server_close(id);
+}

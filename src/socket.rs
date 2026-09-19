@@ -341,6 +341,14 @@ pub fn spawn_socket_tasks_with_channels(
         ctx.shutdown_reader_tx = Some(shutdown_reader_tx);
     }
 
+    // 连接计数：任务起来时 +1、reader 退出时 -1（见下方 reader 的 fetch_sub）。
+    // 两者必须严格配对，否则 max_connections 的检查恒读到 0（甚至从 0 下溢到 u32::MAX）
+    // —— 这正是 R-H8。放在这里而不是各 accept 循环里：TCP/TLS/unix/handle 五个 accept
+    // 点一次性覆盖，而且 +1 与 -1 挨着，日后不容易改歪。
+    if let Some(c) = &counter {
+        c.fetch_add(1, Ordering::SeqCst);
+    }
+
     // 1. Writer
     let activity_tx_w = activity_tx.clone();
     let writer_id = id;
@@ -437,9 +445,6 @@ pub fn spawn_socket_tasks_with_channels(
                     match res {
                         Ok(0) => {
                             emit_event(reader_id, NET_EVENT_CLOSE, &[]);
-                            if let Some(c) = &counter_r {
-                                c.fetch_sub(1, Ordering::SeqCst);
-                            }
                             break;
                         }
                         Ok(n) => {
@@ -454,15 +459,18 @@ pub fn spawn_socket_tasks_with_channels(
                             } else {
                                 emit_event(reader_id, NET_EVENT_ERROR, e.to_string().as_bytes());
                             }
-                            if let Some(c) = &counter_r {
-                                c.fetch_sub(1, Ordering::SeqCst);
-                            }
                             break;
                         }
                     }
                 }
                 _ = reader_shutdown_rx.recv() => { break; }
             }
+        }
+
+        // 统一在任务退出时减一：EOF / 读错误 / 被销毁（shutdown 信号）三条路径都必须减，
+        // 否则计数器只增不减，max_connections 会越用越容易误拒新连接（R-H8）。
+        if let Some(c) = &counter_r {
+            c.fetch_sub(1, Ordering::SeqCst);
         }
     });
 
