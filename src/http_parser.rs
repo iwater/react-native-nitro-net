@@ -188,20 +188,26 @@ impl HttpParser {
                 let version = res.version.ok_or("Missing version")?;
                 
                 let is_info = status >= 100 && status < 200 && status != 101;
+                // 204/304 按 RFC 9110 **不带 body**：304 的 Content-Length 描述的是被省略的
+                // 表示、204 也可能带上它，若照字面去等 body，响应永远不会 complete（R-M8）。
+                // HEAD 同样无 body，但解析器不知道请求方法 —— 那部分由 TS 客户端按方法判定。
+                let no_body_status = status == 204 || status == 304;
 
                 if !is_info {
-                    self.is_chunked = parsed_headers
-                        .get("transfer-encoding")
-                        .and_then(|v| v.as_str())
-                        .map(|v| v.to_lowercase().contains("chunked"))
-                        .unwrap_or(false);
-                    if !self.is_chunked {
-                        self.expected_body_len = parsed_headers
-                            .get("content-length")
+                    if !no_body_status {
+                        self.is_chunked = parsed_headers
+                            .get("transfer-encoding")
                             .and_then(|v| v.as_str())
-                            .and_then(|v| v.parse::<usize>().ok());
-                        // For responses, no content-length means read until connection close (indefinite)
-                        // so we keep expected_body_len as None
+                            .map(|v| v.to_lowercase().contains("chunked"))
+                            .unwrap_or(false);
+                        if !self.is_chunked {
+                            self.expected_body_len = parsed_headers
+                                .get("content-length")
+                                .and_then(|v| v.as_str())
+                                .and_then(|v| v.parse::<usize>().ok());
+                            // For responses, no content-length means read until connection close (indefinite)
+                            // so we keep expected_body_len as None
+                        }
                     }
                     self.headers_parsed = true;
                 }
@@ -224,6 +230,10 @@ impl HttpParser {
                 let mut final_msg = message;
                 if is_info {
                     log::debug!("HttpParser: 1xx info response (status={})", status);
+                    final_msg.complete = true;
+                    self.reset();
+                } else if no_body_status {
+                    log::debug!("HttpParser: {} response carries no body, completing at headers", status);
                     final_msg.complete = true;
                     self.reset();
                 } else if self.expected_body_len == Some(0) && !self.is_chunked {

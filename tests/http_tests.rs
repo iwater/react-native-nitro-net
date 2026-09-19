@@ -347,3 +347,90 @@ fn test_ffi_duplicate_set_cookie_json_array() {
 
     net_http_parser_destroy(id);
 }
+
+// ---------------------------------------------------------------------------
+// R-M8：无 body 语义（HEAD / 204 / 304）
+// ---------------------------------------------------------------------------
+
+/// 304 会带 `Content-Length`（描述的是被省略的表示），以前解析器照字面去等这么多字节的
+/// body → 永远不 complete，客户端请求悬挂（R-M8）。
+#[test]
+fn test_304_completes_at_headers_despite_content_length() {
+    let mut parser = HttpParser::new(ParserMode::Response);
+    let data = b"HTTP/1.1 304 Not Modified\r\nContent-Length: 1234\r\nETag: \"abc\"\r\n\r\n";
+
+    let msg = parser.feed(data).unwrap().expect("should emit headers message");
+    assert_eq!(msg.status, Some(304));
+    assert!(
+        msg.complete,
+        "304 必须只凭响应头就 complete，不能等 1234 字节的 body"
+    );
+    assert!(msg.body.is_empty());
+}
+
+/// 204 通常**没有** `Content-Length`，此时解析器原本把"无长度"理解为"读到连接关闭"——
+/// 同样会一直等下去。
+#[test]
+fn test_204_completes_at_headers_without_content_length() {
+    let mut parser = HttpParser::new(ParserMode::Response);
+    let data = b"HTTP/1.1 204 No Content\r\n\r\n";
+
+    let msg = parser.feed(data).unwrap().expect("should emit headers message");
+    assert_eq!(msg.status, Some(204));
+    assert!(msg.complete, "204 必须只凭响应头就 complete");
+}
+
+/// 204/304 上出现 `Transfer-Encoding` 也不该被当成"还有 chunked body 要读"。
+#[test]
+fn test_204_with_transfer_encoding_completes_at_headers() {
+    let mut parser = HttpParser::new(ParserMode::Response);
+    let data = b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    let msg = parser.feed(data).unwrap().expect("should emit headers message");
+    assert!(msg.complete, "204 即便带 chunked 也必须在响应头处结束");
+}
+
+/// 304 完成后解析器必须已复位：同一个连接上紧接着的下一个响应还能正常解析。
+#[test]
+fn test_parser_resets_after_no_body_response() {
+    let mut parser = HttpParser::new(ParserMode::Response);
+
+    let first = parser
+        .feed(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n\r\n")
+        .unwrap()
+        .expect("304 headers");
+    assert!(first.complete);
+
+    // 紧接着的下一个响应（复用同一条连接）必须被当成**新的**响应头解析
+    let second = parser
+        .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+        .unwrap()
+        .expect("200 headers");
+    assert_eq!(second.status, Some(200));
+    assert!(second.is_headers);
+    assert!(!second.complete, "200 有 2 字节 body，此刻还不能 complete");
+
+    let body = parser.feed(&[]).unwrap().expect("200 body");
+    assert!(body.complete);
+    assert_eq!(body.body, b"hi", "304 之后的响应体不能被当成 304 的 body");
+}
+
+/// 回归守卫：普通的 `200` + `Content-Length` **不能**被顺手改成"响应头即完成"，
+/// 否则会丢掉真正的 body。
+#[test]
+fn test_normal_200_with_content_length_still_waits_for_body() {
+    let mut parser = HttpParser::new(ParserMode::Response);
+    let data = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+
+    let headers = parser.feed(data).unwrap().expect("headers");
+    assert_eq!(headers.status, Some(200));
+    assert!(
+        !headers.complete,
+        "200 + Content-Length 必须继续等 body，不能被无 body 语义误伤"
+    );
+
+    let body = parser.feed(&[]).unwrap().expect("body");
+    assert!(body.complete);
+    assert_eq!(body.body, b"hello");
+}
+
