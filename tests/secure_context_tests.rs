@@ -164,3 +164,40 @@ fn test_secure_context_pfx() {
     net_secure_context_set_pfx(sc_id, pfx_data.as_ptr(), pfx_data.len(), pass_cstr.as_ptr());
     // Verification of logging or side effects
 }
+
+/// ASN.1 合法、但算法 OID 是 DSA（1.2.840.10040.4.1）的 PKCS#8 私钥。
+///
+/// `rustls_pemfile::pkcs8_private_keys` 只做 base64 解码与 PEM 标签检查，不做算法校验，
+/// 因此这段内容能通过解析；但 `any_supported_type` 找不到支持的签名实现 → Err。
+/// 修复前这里走到 `.unwrap()` → panic（且发生在 `extern "C"` 边界内，无法展开）→ abort 进程。
+const UNSUPPORTED_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MBACAQAwCQYHKoZIzjgEAQQA
+-----END PRIVATE KEY-----";
+
+#[test]
+fn test_secure_context_unsupported_key_type_no_panic() {
+    init_test_env();
+
+    let sc_id = net_secure_context_create();
+    assert!(sc_id > 0);
+
+    let cert_cstr = CString::new(LOCALHOST_CERT).unwrap();
+    let key_cstr = CString::new(UNSUPPORTED_KEY_PEM).unwrap();
+
+    // 不得 panic；应记录 error 日志后优雅返回
+    net_secure_context_set_cert_key(sc_id, cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+
+    // 优雅降级：不安装 resolver，也不留下半套证书状态
+    let sc = SECURE_CONTEXT_MAP
+        .get(&sc_id)
+        .expect("secure context not found");
+    assert!(
+        sc.resolver.lock().unwrap().is_none(),
+        "unsupported key must not install a resolver"
+    );
+    assert!(
+        sc.cert_chain.lock().unwrap().is_none(),
+        "unsupported key must not leave a half-applied cert chain"
+    );
+}

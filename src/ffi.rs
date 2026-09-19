@@ -159,6 +159,11 @@ pub extern "C" fn net_connect(id: u32, host: *const c_char, port: c_int) {
     if host.is_null() { return; }
     let host_str = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
 
+    if !(0..=65535).contains(&port) {
+        emit_event(id, NET_EVENT_ERROR, format!("Invalid port: {}", port).as_bytes());
+        return;
+    }
+
     get_runtime().spawn(async move {
         handle_socket_connection(id, host_str, port as u16).await;
     });
@@ -168,6 +173,11 @@ pub extern "C" fn net_connect(id: u32, host: *const c_char, port: c_int) {
 pub extern "C" fn net_connect_tls(id: u32, host: *const c_char, port: c_int, server_name: *const c_char, reject_unauthorized: c_int) {
     if host.is_null() { return; }
     let host_str = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
+
+    if !(0..=65535).contains(&port) {
+        emit_event(id, NET_EVENT_ERROR, format!("Invalid port: {}", port).as_bytes());
+        return;
+    }
 
     let sni_str = if !server_name.is_null() {
         unsafe { CStr::from_ptr(server_name).to_string_lossy().into_owned() }
@@ -196,6 +206,11 @@ pub extern "C" fn net_connect_tls_with_context(
 ) {
     if host.is_null() { return; }
     let host_str = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
+
+    if !(0..=65535).contains(&port) {
+        emit_event(id, NET_EVENT_ERROR, format!("Invalid port: {}", port).as_bytes());
+        return;
+    }
 
     let sni_str = if !server_name.is_null() {
         unsafe { CStr::from_ptr(server_name).to_string_lossy().into_owned() }
@@ -300,6 +315,8 @@ pub extern "C" fn net_secure_context_set_cert_key(sc_id: u32, cert_pem: *const c
     }
 
     // Try decryption if passphrase is provided and no keys found yet
+    // 注：本块内 passphrase_str 不会被重新赋值，因此下面的 unwrap 由第 318 行的
+    // is_some() 守卫保证安全（不是可达 panic 点）。
     if keys.is_empty() && passphrase_str.is_some() {
         use pkcs8::EncryptedPrivateKeyInfo;
 
@@ -335,7 +352,15 @@ pub extern "C" fn net_secure_context_set_cert_key(sc_id: u32, cert_pem: *const c
         // Create resolver with the first cert
         let mut resolver_guard = sc.resolver.lock().unwrap();
         if resolver_guard.is_none() {
-            let signing_key = rustls::crypto::ring::sign::any_supported_type(&primary_key).unwrap();
+            // ring 不支持的私钥类型（如 DSA/RSA-PSS）必须优雅拒绝：
+            // 这里的 panic 发生在 extern "C" 边界内，无法展开，会直接 abort 进程（R-H7）。
+            let signing_key = match rustls::crypto::ring::sign::any_supported_type(&primary_key) {
+                Ok(k) => k,
+                Err(e) => {
+                    error!("Unsupported private key type for context {}: {:?}", sc_id, e);
+                    return;
+                }
+            };
             let certified_key = CertifiedKey::new(cert_chain.clone(), signing_key);
             *resolver_guard = Some(Arc::new(crate::tls::DynamicCertResolver::new(Some(certified_key))));
         }
@@ -581,6 +606,12 @@ pub extern "C" fn net_create_server() -> u32 {
 #[no_mangle]
 pub extern "C" fn net_listen(id: u32, port: c_int, backlog: c_int, ipv6_only: bool, reuse_port: bool) {
     debug!("net_listen: id={}, port={}, ipv6_only={}, reuse_port={}", id, port, ipv6_only, reuse_port);
+
+    if !(0..=65535).contains(&port) {
+        emit_event(id, NET_EVENT_ERROR, format!("Invalid port: {}", port).as_bytes());
+        return;
+    }
+
     get_runtime().spawn(async move {
         handle_server_listen(id, port as u16, backlog, ipv6_only, reuse_port, None).await;
     });
@@ -589,6 +620,11 @@ pub extern "C" fn net_listen(id: u32, port: c_int, backlog: c_int, ipv6_only: bo
 #[no_mangle]
 pub extern "C" fn net_listen_tls(id: u32, port: c_int, backlog: c_int, ipv6_only: bool, reuse_port: bool, secure_context_id: u32) {
     debug!("net_listen_tls: id={}, port={}, ipv6_only={}, reuse_port={}, secure_context_id={}", id, port, ipv6_only, reuse_port, secure_context_id);
+
+    if !(0..=65535).contains(&port) {
+        emit_event(id, NET_EVENT_ERROR, format!("Invalid port: {}", port).as_bytes());
+        return;
+    }
 
     if !SECURE_CONTEXT_MAP.contains_key(&secure_context_id) {
          error!("net_listen_tls: Secure context {} not found", secure_context_id);
@@ -837,6 +873,7 @@ pub extern "C" fn net_get_peer_certificate_json(id: u32, buf: *mut c_char, len: 
                         issuer,
                         valid_from,
                         valid_to,
+                        // 指纹串是 hex ASCII（每字节 0-9a-f），按 2 字节切分后每块必然是合法 UTF-8
                         fingerprint: fingerprint.as_bytes().chunks(2)
                             .map(|c| std::str::from_utf8(c).unwrap())
                             .collect::<Vec<_>>().join(":"),

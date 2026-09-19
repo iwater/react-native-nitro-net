@@ -194,3 +194,25 @@ async fn test_net_write_full_channel_does_not_block_or_panic() {
 
     server_handle.abort();
 }
+
+/// 端口越界必须被拒绝并报 ERROR，而不是 `port as u16` 静默截断
+/// （70000 → 4464：会连到完全无关的端口，且调用方无从得知）。
+#[test]
+fn test_net_connect_invalid_port_rejected() {
+    let _guard = common::begin_event_test();
+    net_init(common::mock_callback, std::ptr::null_mut());
+
+    let id = net_create_socket();
+    let host = CString::new("127.0.0.1").unwrap();
+
+    net_connect(id, host.as_ptr(), 70000);
+
+    let ev = common::get_event(id, common::EVENT_ERROR)
+        .expect("越界端口必须立即报 ERROR，而不是被截断后去连别的端口");
+    let msg = String::from_utf8_lossy(&ev.data).into_owned();
+    assert!(
+        msg.contains("Invalid port"),
+        "错误信息应说明端口非法，实际为: {}",
+        msg
+    );
+}
