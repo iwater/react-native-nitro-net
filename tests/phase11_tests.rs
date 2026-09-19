@@ -28,7 +28,7 @@ async fn test_tls_keylogging() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
 
     // 3. Start TLS Server
     let server_id = net_create_server();
@@ -81,7 +81,7 @@ async fn test_tls_ocsp_stapling() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
 
     // 3. Set OCSP Response
     let dummy_ocsp = vec![0x30, 0x01, 0x02, 0x03]; // Simplified dummy OCSP

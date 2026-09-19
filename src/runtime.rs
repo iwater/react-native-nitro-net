@@ -4,7 +4,7 @@
 //! state maps for sockets, servers, and secure contexts.
 
 use std::os::raw::c_int;
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
@@ -69,9 +69,6 @@ lazy_static! {
     /// Atomic counter for generating unique IDs
     pub static ref NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
-    /// Flag to track if a session was used from the store for the current handshake
-    pub static ref LAST_SESSION_REUSE_ATTEMPTED: AtomicBool = AtomicBool::new(false);
-    
     /// Global callback for event notifications to C layer
     pub static ref GLOBAL_CALLBACK: Mutex<Option<(CallbackPtr, SendPtr)>> = Mutex::new(None);
 

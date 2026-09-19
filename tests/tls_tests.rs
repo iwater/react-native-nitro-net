@@ -13,14 +13,14 @@ use std::time::Duration;
 
 mod common;
 use common::{
-    init_test_env, mock_callback, start_echo_server, wait_for_event, clear_events,
+    init_test_env, mock_callback, start_echo_server, wait_for_event,
     EVENT_ERROR,
 };
 
 #[tokio::test]
 async fn test_tls_handshake_failure_on_plain_server() {
     init_test_env();
-    clear_events();
+    let _guard = common::begin_event_test();
 
     // 1. Initialize environment
     net_init(mock_callback, ptr::null_mut());
@@ -53,7 +53,7 @@ async fn test_tls_handshake_failure_on_plain_server() {
 #[tokio::test]
 async fn test_tls_metadata_inspection() {
     init_test_env();
-    clear_events();
+    let _guard = common::begin_event_test();
 
     // 1. Initialize
     net_init(mock_callback, ptr::null_mut());
@@ -64,7 +64,7 @@ async fn test_tls_metadata_inspection() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
     assert!(sc_id > 0, "Failed to create secure context");
 
     // 3. Start TLS Server
@@ -129,7 +129,7 @@ async fn test_tls_metadata_inspection() {
 #[tokio::test]
 async fn test_tls_certificate_parsing() {
     init_test_env();
-    clear_events();
+    let _guard = common::begin_event_test();
 
     // 1. Initialize
     net_init(mock_callback, ptr::null_mut());
@@ -140,7 +140,7 @@ async fn test_tls_certificate_parsing() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
 
     // 3. Start TLS Server
     let server_id = net_create_server();
@@ -189,7 +189,7 @@ async fn test_tls_certificate_parsing() {
 #[tokio::test]
 async fn test_tls_session_resumption() {
     init_test_env();
-    clear_events();
+    let _guard = common::begin_event_test();
 
     // 1. Initialize
     net_init(mock_callback, ptr::null_mut());
@@ -200,7 +200,7 @@ async fn test_tls_session_resumption() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
 
     // 3. Start TLS Server
     let server_id = net_create_server();
@@ -239,7 +239,7 @@ async fn test_tls_session_resumption() {
 #[tokio::test]
 async fn test_tls_reject_unauthorized() {
     init_test_env();
-    clear_events();
+    let _guard = common::begin_event_test();
 
     // 1. Initialize
     net_init(mock_callback, ptr::null_mut());
@@ -250,7 +250,7 @@ async fn test_tls_reject_unauthorized() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
     assert!(sc_id > 0, "Failed to create secure context");
 
     // 3. Start TLS Server
@@ -306,7 +306,7 @@ fn test_get_ciphers() {
 #[tokio::test]
 async fn test_export_keying_material() {
     init_test_env();
-    clear_events();
+    let _guard = common::begin_event_test();
 
     // 1. Initialize
     net_init(mock_callback, ptr::null_mut());
@@ -317,7 +317,7 @@ async fn test_export_keying_material() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
     assert!(sc_id > 0, "Failed to create secure context");
 
     // 3. Start TLS Server
@@ -398,7 +398,7 @@ async fn test_export_keying_material() {
 #[tokio::test]
 async fn test_enable_trace() {
     init_test_env();
-    clear_events();
+    let _guard = common::begin_event_test();
 
     // 1. Initialize
     net_init(mock_callback, ptr::null_mut());

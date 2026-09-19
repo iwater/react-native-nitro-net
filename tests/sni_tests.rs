@@ -95,13 +95,13 @@ async fn test_sni_dynamic_resolution() {
     // 2. Create Secure Context with default cert (localhost)
     let cert_cstr = CString::new(LOCALHOST_CERT).unwrap();
     let key_cstr = CString::new(TEST_KEY).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
     assert!(sc_id > 0, "Failed to create secure context");
 
     // 3. Add SNI context for test.local
     let hostname = CString::new("test.local").unwrap();
     let sni_cert_cstr = CString::new(TEST_LOCAL_CERT).unwrap();
-    net_secure_context_add_context(sc_id, hostname.as_ptr(), sni_cert_cstr.as_ptr(), key_cstr.as_ptr());
+    net_secure_context_add_context(sc_id, hostname.as_ptr(), sni_cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
 
     // 4. Start TLS Server
     let server_id = net_create_server();
@@ -155,7 +155,7 @@ async fn test_sni_fallback_to_default() {
 
     let cert_cstr = CString::new(LOCALHOST_CERT).unwrap();
     let key_cstr = CString::new(TEST_KEY).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
 
     let server_id = net_create_server();
     net_listen_tls(server_id, 0, 128, false, false, sc_id);

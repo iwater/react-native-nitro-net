@@ -22,6 +22,9 @@ void net_init_with_config(NetCallback callback, void *context,
 uint32_t net_http_parser_create(int mode);
 int net_http_parser_feed(uint32_t id, const uint8_t *data, size_t len,
                          char *buf, size_t buf_len);
+// Body 不内嵌在 net_http_parser_feed 返回的 metadata JSON 内，需单独取：
+// 传 buf=NULL/len=0 只查询长度；取到后 body 即被消费。
+uintptr_t net_http_parser_get_body(uint32_t id, uint8_t *buf, uintptr_t len);
 void net_http_parser_destroy(uint32_t id);
 
 // Socket (minimal for tests)

@@ -80,7 +80,7 @@ async fn test_unix_tls_connection() {
     // 1. Create Secure Context
     let cert_cstr = CString::new(TEST_CERT).unwrap();
     let key_cstr = CString::new(TEST_KEY).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr());
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
 
     // 2. Start Unix TLS Server (Manual for test purposes)
     use tokio::net::UnixListener;
@@ -132,6 +132,10 @@ async fn test_unix_tls_connection() {
     let _ = std::fs::remove_file(&socket_path);
 }
 
+/// 依赖公网（连 google.com:443），实测 10 次跑挂 2 次，因此默认不跑：
+/// `cargo test --test phase13_tests -- --ignored` 手动执行。
+/// 本地等价覆盖见 `test_unix_tls_connection`（同样断言 ephemeral_key_info / shared_sigalgs）。
+#[ignore = "requires public internet (google.com:443)"]
 #[tokio::test]
 async fn test_advanced_inspection_tcp() {
     init_test_env();

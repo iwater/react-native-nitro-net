@@ -24,7 +24,7 @@ fn test_create_socket_unique_ids() {
 #[test]
 fn test_event_recording() {
     common::init_test_env();
-    common::clear_events();
+    let _guard = common::begin_event_test();
 
     // 模拟接收事件 - 使用唯一 ID 避免与其他测试冲突
     let test_id = 100001;
@@ -46,7 +46,7 @@ fn test_event_recording() {
 #[test]
 fn test_get_event() {
     common::init_test_env();
-    common::clear_events();
+    let _guard = common::begin_event_test();
 
     // 使用唯一 ID 避免与其他测试冲突
     let test_id_1 = 100002;
@@ -117,7 +117,7 @@ async fn test_drop_server_closes_connection() {
 #[tokio::test]
 async fn test_wait_for_event_timeout() {
     common::init_test_env();
-    common::clear_events();
+    let _guard = common::begin_event_test();
 
     // 不触发任何事件，等待应该超时
     let event = common::wait_for_event(999, common::EVENT_CONNECT, 100).await;
@@ -128,7 +128,7 @@ async fn test_wait_for_event_timeout() {
 #[tokio::test]
 async fn test_wait_for_event_success() {
     common::init_test_env();
-    common::clear_events();
+    let _guard = common::begin_event_test();
 
     // 在另一个任务中延迟触发事件
     tokio::spawn(async {

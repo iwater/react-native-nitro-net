@@ -361,14 +361,23 @@ int test_1xx_intermediate() {
   }
 
   result = net_http_parser_feed(parser, NULL, 0, buf, sizeof(buf));
-  if (result <= 0 || strstr(buf, "[72,101,108,108,111]") == NULL) {
+  if (result <= 0 || strstr(buf, "\"complete\":true") == NULL) {
     printf("DEBUG 1xx Step 3: result=%d, buf=%s\n", result, buf);
+    net_http_parser_destroy(parser);
+    return 0;
+  }
+
+  // Body 不再内嵌在 metadata JSON 里，需经 net_http_parser_get_body 单独取
+  uint8_t body[64];
+  uintptr_t body_len = net_http_parser_get_body(parser, body, sizeof(body));
+  int body_ok = (body_len == 5 && memcmp(body, "Hello", 5) == 0);
+  if (!body_ok) {
+    printf("DEBUG 1xx Step 3 body: len=%lu\n", (unsigned long)body_len);
   }
 
   net_http_parser_destroy(parser);
-  // Check for byte array [72,101,108,108,111] which is "Hello" in ASCII
-  return (result > 0 && strstr(buf, "[72,101,108,108,111]") != NULL &&
-          strstr(buf, "\"complete\":true") != NULL);
+  // "Hello" in ASCII
+  return (result > 0 && strstr(buf, "\"complete\":true") != NULL && body_ok);
 }
 
 /**

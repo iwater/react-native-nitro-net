@@ -124,7 +124,7 @@ fn test_secure_context_invalidation() {
     // Adding context should invalidate cache
     let host_cstr = CString::new("example.com").unwrap();
     
-    net_secure_context_add_context(sc_id, host_cstr.as_ptr(), cert_cstr.as_ptr(), key_cstr.as_ptr());
+    net_secure_context_add_context(sc_id, host_cstr.as_ptr(), cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
     
     {
         let sc = SECURE_CONTEXT_MAP.get(&sc_id).unwrap();

@@ -37,6 +37,26 @@ pub struct ReceivedEvent {
 lazy_static! {
     /// 全局事件存储
     pub static ref RECEIVED_EVENTS: Mutex<Vec<ReceivedEvent>> = Mutex::new(Vec::new());
+
+    /// 事件日志串行锁
+    ///
+    /// `RECEIVED_EVENTS` 是进程级全局状态，而同进程内的测试默认并行执行：
+    /// 一个测试的 `clear_events()` 会抹掉另一个测试刚记录的事件
+    /// （`socket_tests::test_event_recording` 曾因此随机失败）。
+    /// 凡是读/清事件日志的测试，都必须整段持有这把锁。
+    static ref EVENT_LOG_LOCK: Mutex<()> = Mutex::new(());
+}
+
+/// 读/清事件日志的测试的统一起手式：取独占锁并清空日志。
+///
+/// 返回值必须绑定到具名变量（`let _guard = ...`）并活到测试结束；
+/// 写成 `let _ = ...` 会立刻释放锁，等于没加锁。
+#[allow(dead_code)] // 只有部分测试目标会用到
+pub fn begin_event_test() -> std::sync::MutexGuard<'static, ()> {
+    // 忽略 poisoning：某个测试 panic 不应连带让同进程内的其他测试一起失败
+    let guard = EVENT_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_events();
+    guard
 }
 
 static INIT: Once = Once::new();

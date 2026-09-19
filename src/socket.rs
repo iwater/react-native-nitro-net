@@ -211,14 +211,20 @@ pub async fn handle_tls_socket_connection(
     };
 
     // 3. Handshake
-    crate::runtime::LAST_SESSION_REUSE_ATTEMPTED.store(false, Ordering::SeqCst);
+    // 复用标志按 socket 清零；全局标志会被并发握手互相覆盖（见计划 R-M1）
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        *ctx.is_session_reused.lock().unwrap() = false;
+    }
     debug!("Starting TLS handshake for socket {} with domain {:?}", id, domain);
     
     match connector.connect(domain, tcp_stream).await {
         Ok(tls_stream) => {
             let (_, session) = tls_stream.get_ref();
-            // In rustls 0.21, we use our store hit flag as a proxy for resumption
-            let is_session_reused = crate::runtime::LAST_SESSION_REUSE_ATTEMPTED.load(std::sync::atomic::Ordering::SeqCst);
+            // 复用标志由 ProxyClientSessionStore 在握手过程中直接写回本 socket
+            let is_session_reused = SOCKET_MAP
+                .get(&id)
+                .map(|ctx| *ctx.is_session_reused.lock().unwrap())
+                .unwrap_or(false);
             debug!("TLS handshake successful for socket {}, resumed={}", id, is_session_reused);
             
             // Extract TLS metadata
@@ -240,7 +246,7 @@ pub async fn handle_tls_socket_connection(
                 *ctx.cipher.lock().unwrap() = Some(cipher);
                 *ctx.alpn.lock().unwrap() = alpn;
                 *ctx.peer_cert.lock().unwrap() = peer_cert;
-                *ctx.is_session_reused.lock().unwrap() = is_session_reused;
+                // is_session_reused 已由 ProxyClientSessionStore 直接写回本 socket，此处不再覆盖
                 *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
                 *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
                 // Store shared stream for export_keying_material
@@ -567,6 +573,10 @@ pub async fn handle_unix_tls_socket_connection(
     };
 
     // 3. Handshake
+    // 复用标志按 socket 清零；全局标志会被并发握手互相覆盖（见计划 R-M1）
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        *ctx.is_session_reused.lock().unwrap() = false;
+    }
     match connector.connect(p_domain, unix_stream).await {
         Ok(tls_stream) => {
             debug!("Unix TLS Handshake successful");
@@ -589,9 +599,7 @@ pub async fn handle_unix_tls_socket_connection(
                 *ctx.alpn.lock().unwrap() = alpn;
                 *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
                 *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
-
-                let is_session_reused = crate::runtime::LAST_SESSION_REUSE_ATTEMPTED.load(std::sync::atomic::Ordering::SeqCst);
-                *ctx.is_session_reused.lock().unwrap() = is_session_reused;
+                // is_session_reused 已由 ProxyClientSessionStore 直接写回本 socket，此处不再覆盖
 
                 // Store shared stream for export_keying_material
                 *ctx.shared_tls_stream.lock().unwrap() = Some(crate::context::TlsStreamRef::ClientUnix(shared_stream.clone()));

@@ -194,6 +194,16 @@ impl ProxyClientSessionStore {
             inner,
         }
     }
+
+    /// 命中缓存 → 写回本 socket 的复用标志
+    ///
+    /// 不能用全局标志：并发握手下会被其他 socket 覆盖，
+    /// 导致 `net_is_session_reused` 返回错误值（见计划 R-M1）。
+    fn mark_session_reused(&self) {
+        if let Some(ctx) = crate::runtime::SOCKET_MAP.get(&self.socket_id) {
+            *ctx.is_session_reused.lock().unwrap() = true;
+        }
+    }
 }
 
 impl ClientSessionStore for ProxyClientSessionStore {
@@ -224,7 +234,7 @@ impl ClientSessionStore for ProxyClientSessionStore {
         debug!("ProxyClientSessionStore: tls12_session lookup for {:?}", server_name);
         let res = self.inner.tls12_session(server_name);
         if res.is_some() {
-            crate::runtime::LAST_SESSION_REUSE_ATTEMPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.mark_session_reused();
         }
         res
     }
@@ -252,7 +262,7 @@ impl ClientSessionStore for ProxyClientSessionStore {
         debug!("ProxyClientSessionStore: take_tls13_ticket for {:?}", server_name);
         let res = self.inner.take_tls13_ticket(&server_name.to_owned());
         if res.is_some() {
-            crate::runtime::LAST_SESSION_REUSE_ATTEMPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.mark_session_reused();
         }
         res
     }
