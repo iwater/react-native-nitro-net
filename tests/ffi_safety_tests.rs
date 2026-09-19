@@ -34,7 +34,7 @@ fn test_zero_length_data() {
 #[test]
 fn test_callback_empty_data() {
     common::init_test_env();
-    common::clear_events();
+    let _guard = common::begin_event_test();
     
     // 模拟空数据事件
     let test_id = 200001;
@@ -49,7 +49,7 @@ fn test_callback_empty_data() {
 #[test]
 fn test_non_null_with_zero_length() {
     common::init_test_env();
-    common::clear_events();
+    let _guard = common::begin_event_test();
     
     // 非空指针但长度为 0 是安全的
     let test_id = 200002;
@@ -66,7 +66,7 @@ fn test_non_null_with_zero_length() {
 #[test]
 fn test_valid_data_handling() {
     common::init_test_env();
-    common::clear_events();
+    let _guard = common::begin_event_test();
     
     let test_id = 200003;
     let test_data = b"Hello, FFI!";
