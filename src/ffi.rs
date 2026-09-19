@@ -28,7 +28,7 @@ use crate::socket::{
 use crate::server::{handle_server_listen};
 use crate::http_parser::{HttpParser, HttpParserState, ParserMode};
 use crate::types::{
-    CallbackPtr, NetConfig, SendPtr, NET_EVENT_ERROR,
+    CallbackPtr, NetConfig, SendPtr, NET_EVENT_BUSY, NET_EVENT_ERROR,
 };
 
 // Platform-specific imports
@@ -507,8 +507,16 @@ pub extern "C" fn net_write(id: u32, data: *const u8, len: usize) {
         } else {
             unsafe { std::slice::from_raw_parts(data, len).to_vec() }
         };
-        if tx.blocking_send(SocketCommand::Data(data_vec)).is_err() {
-            debug!("net_write: channel closed for id={}", id);
+        match tx.try_send(SocketCommand::Data(data_vec)) {
+            Ok(_) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                // 通道满：拒绝本次写入并通知上层。绝不阻塞调用线程（JS 线程），
+                // 也避免在 runtime 线程上 blocking_send panic。（R-H2）
+                emit_event(id, NET_EVENT_BUSY, &[]);
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                debug!("net_write: channel closed for id={}", id);
+            }
         }
     }
 }

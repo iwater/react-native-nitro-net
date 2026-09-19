@@ -24,6 +24,7 @@ pub const NET_EVENT_LOOKUP: c_int = 8;
 pub const NET_EVENT_SESSION: c_int = 9;
 pub const NET_EVENT_KEYLOG: c_int = 10;
 pub const NET_EVENT_OCSP: c_int = 11;
+pub const NET_EVENT_BUSY: c_int = 12; // 写通道满，通知上层停止写入（背压）
 
 // -----------------------------------------------------------------------------
 // Thread-Safe Pointer Wrapper

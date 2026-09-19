@@ -31,6 +31,8 @@ constexpr static const int NET_EVENT_KEYLOG = 10;
 
 constexpr static const int NET_EVENT_OCSP = 11;
 
+constexpr static const int NET_EVENT_BUSY = 12;
+
 /// C callback function pointer type for event notifications
 using CallbackPtr = void(*)(uint32_t id,
                             int event_type,

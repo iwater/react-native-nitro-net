@@ -140,3 +140,57 @@ async fn test_wait_for_event_success() {
     assert!(event.is_some(), "Should receive event");
     assert_eq!(event.unwrap().id, 42);
 }
+
+// -----------------------------------------------------------------------------
+// net_write 背压：写通道满时不得阻塞/panic 调用线程（R-H2 / C-H5）
+// -----------------------------------------------------------------------------
+
+use rust_c_net::types::NET_EVENT_BUSY;
+use rust_c_net::{net_connect, net_create_socket, net_init, net_write};
+use std::ffi::CString;
+use std::time::Instant;
+
+/// 写通道容量是 32（`src/socket.rs:280`）。灌入远超容量的写：
+///
+/// - 修复前：`tx.blocking_send` 在 tokio runtime 上下文里 panic
+///   （"Cannot block the current thread from within a runtime"）；
+///   若换成在非 runtime 线程上调用，则是无限期阻塞 JS 线程。
+/// - 修复后：`try_send` 失败即发 BUSY 事件（背压信号）并立即返回。
+#[tokio::test]
+async fn test_net_write_full_channel_does_not_block_or_panic() {
+    let _guard = common::begin_event_test();
+    net_init(common::mock_callback, std::ptr::null_mut());
+
+    let (port, server_handle) = common::start_echo_server().await;
+
+    let id = net_create_socket();
+    let host = CString::new("127.0.0.1").unwrap();
+    net_connect(id, host.as_ptr(), port as i32);
+
+    // 等 CONNECT，确认 ctx.tx 已建立。注意 current_thread runtime 下
+    // spawn 的任务只在 await 点推进，因此下面密集写入期间 writer 任务
+    // 不会消费通道 —— 通道必然被灌满，BUSY 必然出现（不依赖时序竞速）。
+    let connected = common::wait_for_event(id, common::EVENT_CONNECT, 2000).await;
+    assert!(connected.is_some(), "failed to connect to loopback echo server");
+
+    let payload = vec![0x41u8; 64 * 1024];
+    let writes = 1000;
+    let start = Instant::now();
+    for _ in 0..writes {
+        net_write(id, payload.as_ptr(), payload.len());
+    }
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "{} 次 net_write 耗时 {:?}：写路径阻塞了调用线程",
+        writes,
+        elapsed
+    );
+    assert!(
+        common::get_event(id, NET_EVENT_BUSY).is_some(),
+        "通道已满却没有 BUSY 事件：背压信号缺失"
+    );
+
+    server_handle.abort();
+}
