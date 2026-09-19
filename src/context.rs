@@ -27,6 +27,10 @@ pub enum SocketCommand {
 pub struct SocketContext {
     pub tx: Option<mpsc::Sender<SocketCommand>>,
     pub shutdown_tx: Option<mpsc::Sender<()>>,
+    /// reader 任务专用的关闭信号。writer 已占用 `shutdown_tx`（mpsc 容量 1，只能有一个
+    /// receiver），因此 reader 需要自己这对通道；否则 `net_destroy_socket` 之后 reader
+    /// 仍会卡在 `read()` 上、持有 fd 不释放（R-H5）。
+    pub shutdown_reader_tx: Option<mpsc::Sender<()>>,
     pub pause_tx: Option<watch::Sender<bool>>,
     pub timeout_tx: Option<watch::Sender<u64>>,
     pub activity_tx: Option<mpsc::Sender<()>>,

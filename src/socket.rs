@@ -332,6 +332,15 @@ pub fn spawn_socket_tasks_with_channels(
     debug!("Spawning socket tasks for id={}", id);
     let (mut reader, mut writer) = stream.into_split();
 
+    // reader 需要独立的关闭信号（writer 已占用 shutdown_rx，mpsc 容量 1 只能一个 receiver）。
+    // 在这里创建并存入 ctx：既不给本函数加参数，也不必改动所有调用点。
+    // 若 ctx 已不存在（socket 在 setup 期间就被销毁），tx 会在语句结束时被 drop，
+    // reader 的 recv() 随即返回 None 并退出 —— 不会挂在那里泄漏 fd。
+    let (shutdown_reader_tx, shutdown_reader_rx) = mpsc::channel::<()>(1);
+    if let Some(mut ctx) = SOCKET_MAP.get_mut(&id) {
+        ctx.shutdown_reader_tx = Some(shutdown_reader_tx);
+    }
+
     // 1. Writer
     let activity_tx_w = activity_tx.clone();
     let writer_id = id;
@@ -401,6 +410,7 @@ pub fn spawn_socket_tasks_with_channels(
     let activity_tx_r = activity_tx.clone();
     let counter_r = counter.clone();
     let reader_id = id;
+    let mut reader_shutdown_rx = shutdown_reader_rx;
     get_runtime().spawn(async move {
         debug!("Socket {} reader task started", reader_id);
         pause_rx.mark_changed();
@@ -408,36 +418,47 @@ pub fn spawn_socket_tasks_with_channels(
         loop {
             let current_paused = *pause_rx.borrow();
             if current_paused {
-                if pause_rx.changed().await.is_err() {
-                    break;
+                // 暂停期间同样要被销毁唤醒，否则 destroy 后本任务会永久挂起、fd 不释放（R-H5）
+                tokio::select! {
+                    changed = pause_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    _ = reader_shutdown_rx.recv() => { break; }
                 }
                 continue;
             }
-            match reader.read(&mut buf).await {
-                Ok(0) => {
-                    emit_event(reader_id, NET_EVENT_CLOSE, &[]);
-                    if let Some(c) = &counter_r {
-                        c.fetch_sub(1, Ordering::SeqCst);
+            tokio::select! {
+                res = reader.read(&mut buf) => {
+                    match res {
+                        Ok(0) => {
+                            emit_event(reader_id, NET_EVENT_CLOSE, &[]);
+                            if let Some(c) = &counter_r {
+                                c.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            let _ = activity_tx_r.send(()).await;
+                            emit_event(reader_id, NET_EVENT_DATA, &buf[..n]);
+                        }
+                        Err(e) => {
+                            // For TLS, UnexpectedEof implies the connection was closed without a close_notify
+                            // which is common for many HTTPS servers. We treat it as a standard close.
+                            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                                emit_event(reader_id, NET_EVENT_CLOSE, &[]);
+                            } else {
+                                emit_event(reader_id, NET_EVENT_ERROR, e.to_string().as_bytes());
+                            }
+                            if let Some(c) = &counter_r {
+                                c.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            break;
+                        }
                     }
-                    break;
                 }
-                Ok(n) => {
-                    let _ = activity_tx_r.send(()).await;
-                    emit_event(reader_id, NET_EVENT_DATA, &buf[..n]);
-                }
-                Err(e) => {
-                    // For TLS, UnexpectedEof implies the connection was closed without a close_notify
-                    // which is common for many HTTPS servers. We treat it as a standard close.
-                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                        emit_event(reader_id, NET_EVENT_CLOSE, &[]);
-                    } else {
-                        emit_event(reader_id, NET_EVENT_ERROR, e.to_string().as_bytes());
-                    }
-                    if let Some(c) = &counter_r {
-                        c.fetch_sub(1, Ordering::SeqCst);
-                    }
-                    break;
-                }
+                _ = reader_shutdown_rx.recv() => { break; }
             }
         }
     });

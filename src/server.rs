@@ -280,6 +280,7 @@ pub async fn handle_server_listen(
                                                 let ctx = SocketContext {
                                                     tx: Some(tx),
                                                     shutdown_tx: Some(shutdown_tx),
+                                                    shutdown_reader_tx: None,
                                                     pause_tx: Some(pause_tx),
                                                     timeout_tx: Some(timeout_tx),
                                                     activity_tx: Some(activity_tx.clone()),
@@ -337,6 +338,7 @@ pub async fn handle_server_listen(
                                  let ctx = SocketContext {
                                      tx: Some(tx),
                                      shutdown_tx: Some(shutdown_tx),
+                                     shutdown_reader_tx: None,
                                      pause_tx: Some(pause_tx),
                                      timeout_tx: Some(timeout_tx),
                                      activity_tx: Some(activity_tx.clone()),
@@ -454,6 +456,7 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32, sec
                                 let socket_ctx = SocketContext {
                                     tx: Some(tx),
                                     shutdown_tx: Some(shutdown_tx),
+                                    shutdown_reader_tx: None,
                                     pause_tx: Some(pause_tx),
                                     timeout_tx: Some(timeout_tx),
                                     activity_tx: Some(activity_tx.clone()),
@@ -665,6 +668,7 @@ pub async fn handle_server_listen_handle(id: u32, fd: std::os::unix::io::RawFd, 
                                 let ctx = SocketContext {
                                     tx: Some(tx),
                                     shutdown_tx: Some(shutdown_tx),
+                                    shutdown_reader_tx: None,
                                     pause_tx: Some(pause_tx),
                                     timeout_tx: Some(timeout_tx),
                                     activity_tx: Some(activity_tx.clone()),

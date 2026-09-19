@@ -129,6 +129,7 @@ pub extern "C" fn net_create_socket() -> u32 {
     let ctx = SocketContext {
         tx: None,
         shutdown_tx: None,
+        shutdown_reader_tx: None,
         pause_tx: None,
         timeout_tx: None,
         activity_tx: None,
@@ -569,6 +570,10 @@ pub extern "C" fn net_destroy_socket(id: u32) {
         if let Some(tx) = ctx.shutdown_tx {
             let _ = tx.try_send(());
         }
+        // reader 也要唤醒：否则它会继续阻塞在 read() 上、持有 fd 不释放（R-H5）
+        if let Some(tx) = ctx.shutdown_reader_tx {
+            let _ = tx.try_send(());
+        }
         debug!("Socket {} destroyed (with cleanup)", id);
     } else {
         debug!("Socket {} not found for destroy", id);
@@ -1000,6 +1005,7 @@ pub extern "C" fn net_connect_unix(id: u32, path: *const c_char) {
     let ctx = SocketContext {
         tx: None,
         shutdown_tx: None,
+        shutdown_reader_tx: None,
         pause_tx: None,
         timeout_tx: None,
         activity_tx: None,
@@ -1057,6 +1063,7 @@ pub extern "C" fn net_connect_unix_tls(
     let ctx = SocketContext {
         tx: None,
         shutdown_tx: None,
+        shutdown_reader_tx: None,
         pause_tx: None,
         timeout_tx: None,
         activity_tx: None,
@@ -1115,6 +1122,7 @@ pub extern "C" fn net_connect_unix_tls_with_context(
     let ctx = SocketContext {
         tx: None,
         shutdown_tx: None,
+        shutdown_reader_tx: None,
         pause_tx: None,
         timeout_tx: None,
         activity_tx: None,
