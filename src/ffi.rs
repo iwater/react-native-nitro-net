@@ -350,20 +350,29 @@ pub extern "C" fn net_secure_context_set_cert_key(sc_id: u32, cert_pem: *const c
     if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
         let primary_key = keys.remove(0);
         
-        // Create resolver with the first cert
+        // ring 不支持的私钥类型（如 DSA/RSA-PSS）必须优雅拒绝：
+        // 这里的 panic 发生在 extern "C" 边界内，无法展开，会直接 abort 进程（R-H7）。
+        let signing_key = match rustls::crypto::ring::sign::any_supported_type(&primary_key) {
+            Ok(k) => k,
+            Err(e) => {
+                error!("Unsupported private key type for context {}: {:?}", sc_id, e);
+                return;
+            }
+        };
+        let certified_key = CertifiedKey::new(cert_chain.clone(), signing_key);
+
         let mut resolver_guard = sc.resolver.lock().unwrap();
-        if resolver_guard.is_none() {
-            // ring 不支持的私钥类型（如 DSA/RSA-PSS）必须优雅拒绝：
-            // 这里的 panic 发生在 extern "C" 边界内，无法展开，会直接 abort 进程（R-H7）。
-            let signing_key = match rustls::crypto::ring::sign::any_supported_type(&primary_key) {
-                Ok(k) => k,
-                Err(e) => {
-                    error!("Unsupported private key type for context {}: {:?}", sc_id, e);
-                    return;
-                }
-            };
-            let certified_key = CertifiedKey::new(cert_chain.clone(), signing_key);
-            *resolver_guard = Some(Arc::new(crate::tls::DynamicCertResolver::new(Some(certified_key))));
+        // 首次配置：建 resolver 并塞入默认证书。
+        // 二次配置（证书热更新，R-M3）：resolver 已存在时也要更新其默认证书 —— 原先这里整个
+        // 跳过，于是 `cert_chain`/`private_key` 字段换成了新证书、握手实际用的却仍是旧 resolver
+        // 里的旧证书，"看起来换了、实际没换"（SNI 逐 hostname 的证书不受影响，只换默认证书）。
+        match resolver_guard.as_ref().map(Arc::clone) {
+            None => {
+                *resolver_guard = Some(Arc::new(crate::tls::DynamicCertResolver::new(Some(certified_key))));
+            }
+            Some(resolver) => {
+                resolver.set_default_cert(certified_key);
+            }
         }
         drop(resolver_guard);
 

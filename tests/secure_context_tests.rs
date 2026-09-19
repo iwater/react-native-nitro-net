@@ -56,6 +56,28 @@ Yuj5Wn8Q6ChTN5hj90Hqemv4AhBpuzMe8c8JjCDrj0CAMXC7Os9U0dfdphCwzLz7
 RRCrVoDSEjzqDxfejQ==
 -----END CERTIFICATE-----";
 
+/// 第二张自签证书（CN=test.local），与 `LOCALHOST_CERT` 共用同一把 `TEST_KEY`。
+/// 仅 DN 与签名不同，因此 DER 字节不同 —— 用来验证证书热更新确实换掉了默认证书（R-M3）。
+const TEST_LOCAL_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIDCzCCAfOgAwIBAgIUcLhNddcSqSxljvEIaFD76OpWn3wwDQYJKoZIhvcNAQEL
+BQAwFTETMBEGA1UEAwwKdGVzdC5sb2NhbDAeFw0yNTEyMjcxODI0MjNaFw0yNjEy
+MjcxODI0MjNaMBUxEzARBgNVBAMMCnRlc3QubG9jYWwwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQCRLXaNwyYFxD7aXkKeCykfP5eFnndDGOecY0g7YjyO
+RLyzXQPGlfpakRGGQjFVBHJgZv2bDO54R0/ZpLw23x9jFq0Fn6WI2f5Epn/ERDnA
+YyYye3WFJ3Q/HsjbOwnu96lx1zNN2Ehigqb8ET5iBj74V5dimMkjjxrGdRACark3
+ekyfVlB5OKf5usKuFQPmyfVtprNtaIKGcWKi4I5TxRV+MUJGwf+qo+s7KJLGVH7O
+DHQCn+QV7SmKbYxrMIRmBou0+R8yroYVRtqcz1G53N4VOVJkycjBcrv8b+Do9v9B
+zt/hII4A9WQTXN8HlVmcSpK2j68QqH4aD5bu7mq1lHL3AgMBAAGjUzBRMB0GA1Ud
+DgQWBBSWAzz4zYvx73+hJo9mcr64A88G+TAfBgNVHSMEGDAWgBSWAzz4zYvx73+h
+Jo9mcr64A88G+TAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQBd
+WGA3U6LBP/DWCvM/TPxVm3kuWNY2TzY+XuzSI0dDcXOqcU/l1E1UkkEQFE+Z0zCK
+6GQZWnXGDGl7YFSEM14YDcUnsxA/Iy1RqeDrcmRjAnMzvVQpWnrortwDTESxVT/c
+ixAdxKbBt/02a9S+WyDw9rEL4gvXHDns7JLNDYjt7itPy/nL0Yc7Ru/GhTWqktTr
+okxo/MFi28lonngbVMAU0sKbs3+6vH2ABN7iCuKFg7GM7rLBml2t/oqRHfw4vyT2
+kyhBTj6txH2/kob/Sh0m51erQqe++g9XrKi9ukrO3cTigLMQdANIkMsKZ+8H1o+d
+A+in90Nt7Pl/5G6DWMML
+-----END CERTIFICATE-----";
+
 #[test]
 fn test_secure_context_manual_creation() {
     init_test_env();
@@ -204,5 +226,66 @@ fn test_secure_context_unsupported_key_type_no_panic() {
     assert!(
         sc.cert_chain.lock().unwrap().is_none(),
         "unsupported key must not leave a half-applied cert chain"
+    );
+}
+
+/// 读当前 resolver 的默认证书 DER（没有 resolver / 默认证书时 panic）。
+fn resolver_default_cert_der(sc_id: u32) -> Vec<u8> {
+    let sc = SECURE_CONTEXT_MAP
+        .get(&sc_id)
+        .expect("secure context not found");
+    let resolver = sc
+        .resolver
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("resolver 未创建");
+    let guard = resolver.default_cert.read().unwrap();
+    let certified_key = guard.as_ref().expect("resolver 没有默认证书");
+    certified_key.cert[0].as_ref().to_vec()
+}
+
+/// R-M3：第二次 `net_secure_context_set_cert_key` 必须真正换掉默认证书。
+///
+/// 修复前 resolver 已存在就整个跳过：`cert_chain`/`private_key` 字段被换成新证书，
+/// 但握手实际仍用旧 resolver 里的旧证书 —— 证书热更新不生效，且状态自相矛盾。
+#[test]
+fn test_secure_context_set_cert_key_hot_reload_updates_resolver() {
+    init_test_env();
+
+    let sc_id = net_secure_context_create();
+    assert!(sc_id > 0);
+
+    let cert_a = CString::new(LOCALHOST_CERT).unwrap();
+    let cert_b = CString::new(TEST_LOCAL_CERT).unwrap();
+    let key = CString::new(TEST_KEY).unwrap();
+
+    net_secure_context_set_cert_key(sc_id, cert_a.as_ptr(), key.as_ptr(), ptr::null());
+    let der_a = resolver_default_cert_der(sc_id);
+    assert!(
+        String::from_utf8_lossy(&der_a).contains("localhost"),
+        "第一张证书应已装为默认证书"
+    );
+
+    // 第二次设置：resolver 已存在 → 必须走 set_default_cert，而不是跳过
+    net_secure_context_set_cert_key(sc_id, cert_b.as_ptr(), key.as_ptr(), ptr::null());
+    let der_b = resolver_default_cert_der(sc_id);
+
+    assert_ne!(
+        der_a, der_b,
+        "第二次 set_cert_key 后 resolver 默认证书没变 —— 证书热更新没生效（R-M3）"
+    );
+    assert!(
+        String::from_utf8_lossy(&der_b).contains("test.local"),
+        "默认证书应换成第二张（CN=test.local）"
+    );
+
+    // server config 缓存已被 set_cert_key 失效；重建后 resolver 仍持有第二张证书
+    let sc = SECURE_CONTEXT_MAP.get(&sc_id).unwrap();
+    sc.get_server_config().expect("rebuild server config");
+    assert_eq!(
+        der_b,
+        resolver_default_cert_der(sc_id),
+        "重建 server config 后默认证书不应回退到第一张"
     );
 }
