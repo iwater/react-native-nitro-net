@@ -13,7 +13,10 @@ fn test_http_parser_request_basic() {
     assert_eq!(msg.method, Some("GET".to_string()));
     assert_eq!(msg.path, Some("/index.html".to_string()));
     assert_eq!(msg.version, 1);
-    assert_eq!(msg.headers.as_ref().unwrap().get("host").unwrap(), "localhost");
+    assert_eq!(
+        msg.headers.as_ref().unwrap().get("host").unwrap().as_str(),
+        Some("localhost")
+    );
     assert!(msg.body.is_empty());
 }
 
@@ -76,7 +79,10 @@ fn test_http_parser_response_basic() {
     assert!(msg.is_headers);
     assert_eq!(msg.status, Some(200));
     assert_eq!(msg.version, 1);
-    assert_eq!(msg.headers.as_ref().unwrap().get("content-type").unwrap(), "text/plain");
+    assert_eq!(
+        msg.headers.as_ref().unwrap().get("content-type").unwrap().as_str(),
+        Some("text/plain")
+    );
     
     // Second feed - should return body
     let res2 = parser.feed(&[]).unwrap();
@@ -252,6 +258,92 @@ fn test_ffi_parser_error_propagated_and_recovers() {
         "unexpected metadata after recovery: {}",
         meta2
     );
+
+    net_http_parser_destroy(id);
+}
+
+// ---------------------------------------------------------------------------
+// R-M8：同名 header 不能互相覆盖
+// ---------------------------------------------------------------------------
+
+/// 响应里两个 `Set-Cookie` 以前只剩最后一个（`HashMap::insert` 覆盖）——
+/// cookie 静默丢失，且丢的可能是认证/会话 cookie。
+#[test]
+fn test_duplicate_set_cookie_preserved_as_array() {
+    let mut parser = HttpParser::new(ParserMode::Response);
+    let data = b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/\r\nContent-Length: 0\r\n\r\n";
+
+    let msg = parser.feed(data).unwrap().expect("should emit headers message");
+    let cookies = msg
+        .headers
+        .as_ref()
+        .unwrap()
+        .get("set-cookie")
+        .expect("set-cookie missing");
+
+    let arr = cookies.as_array().expect("重复的 set-cookie 应存成数组");
+    assert_eq!(arr.len(), 2, "两个 Set-Cookie 都应保留");
+    assert_eq!(arr[0].as_str().unwrap(), "a=1; Path=/");
+    assert_eq!(arr[1].as_str().unwrap(), "b=2; Path=/", "顺序应保留");
+}
+
+/// 单个 `Set-Cookie` 仍是字符串（对齐 Node：单值不裹成数组）。
+#[test]
+fn test_single_set_cookie_stays_string() {
+    let mut parser = HttpParser::new(ParserMode::Response);
+    let data = b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nContent-Length: 0\r\n\r\n";
+
+    let msg = parser.feed(data).unwrap().unwrap();
+    assert_eq!(
+        msg.headers
+            .as_ref()
+            .unwrap()
+            .get("set-cookie")
+            .unwrap()
+            .as_str(),
+        Some("a=1")
+    );
+}
+
+/// 其余同名 header 按 RFC 7230 用 `", "` 拼接（而不是覆盖）。
+#[test]
+fn test_duplicate_non_cookie_header_comma_joined() {
+    let mut parser = HttpParser::new(ParserMode::Request);
+    let data = b"GET / HTTP/1.1\r\nAccept: text/html\r\nAccept: application/json\r\nX-Dup: a\r\nX-Dup: b\r\n\r\n";
+
+    let msg = parser.feed(data).unwrap().unwrap();
+    let headers = msg.headers.as_ref().unwrap();
+    assert_eq!(
+        headers.get("accept").unwrap().as_str(),
+        Some("text/html, application/json")
+    );
+    assert_eq!(headers.get("x-dup").unwrap().as_str(), Some("a, b"));
+    // 仍是单值（字符串），不是数组
+    assert!(headers.get("accept").unwrap().is_string());
+}
+
+/// FFI/JSON 层同样保留重复 header —— TS 直接消费这段 JSON（`Record<string, string | string[]>`）。
+#[test]
+fn test_ffi_duplicate_set_cookie_json_array() {
+    // mode != 0 → Response
+    let id = net_http_parser_create(1);
+    assert!(id > 0);
+
+    let data = b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 0\r\n\r\n";
+    let mut buf = [0 as c_char; 4096];
+
+    let res = net_http_parser_feed(id, data.as_ptr(), data.len(), buf.as_mut_ptr(), buf.len());
+    assert!(res > 0, "feed should emit a message (got {})", res);
+
+    let json_str = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap() };
+    let parsed: serde_json::Value = serde_json::from_str(json_str).unwrap();
+
+    let cookies = parsed["headers"]["set-cookie"]
+        .as_array()
+        .expect("set-cookie 应是 JSON 数组");
+    assert_eq!(cookies.len(), 2);
+    assert_eq!(cookies[0], "a=1");
+    assert_eq!(cookies[1], "b=2");
 
     net_http_parser_destroy(id);
 }

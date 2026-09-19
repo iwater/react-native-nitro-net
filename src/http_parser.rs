@@ -1,5 +1,7 @@
 use httparse;
 use serde::Serialize;
+use serde_json::Value;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 const MAX_READ_CHUNK: usize = 256 * 1024;
@@ -16,6 +18,42 @@ const MAX_HEADER_BUF: usize = 64 * 1024;
 pub enum ParserMode {
     Request,
     Response,
+}
+
+/// 插入一个 header，保留同名重复项。
+///
+/// 以前这里是 `HashMap::insert`，同名 header 后者覆盖前者 —— 多个 `Set-Cookie`
+/// 只剩最后一个（R-M8）。规则对齐 Node 的 `IncomingMessage.headers` 语义：
+///
+/// - `set-cookie` 重复时存成数组（每个值一项，顺序保留）；
+/// - 其余 header 按 RFC 7230 用 `", "` 拼接成单个字符串（这类字段本身就是逗号分隔列表）。
+///
+/// 已知边界（既有行为，本次不扩大范围）：重复的 `content-length` 拼接后解析不出数字，
+/// 请求侧因而被当成"无 body"；修复前是"后者覆盖前者"。两者都不足以防住 CL 走私，
+/// 真要收紧需要在解析层显式拒绝重复的 content-length。
+fn insert_header(map: &mut HashMap<String, Value>, name: String, value: String) {
+    match map.entry(name) {
+        Entry::Vacant(e) => {
+            e.insert(Value::String(value));
+        }
+        Entry::Occupied(mut e) => {
+            let is_cookie = e.key() == "set-cookie";
+            let existing = e.get_mut();
+            if is_cookie {
+                match existing {
+                    Value::Array(arr) => arr.push(Value::String(value)),
+                    Value::String(s) => {
+                        let first = std::mem::take(s);
+                        *existing = Value::Array(vec![Value::String(first), Value::String(value)]);
+                    }
+                    _ => {}
+                }
+            } else if let Value::String(s) = existing {
+                s.push_str(", ");
+                s.push_str(&value);
+            }
+        }
+    }
 }
 
 pub struct HttpParser {
@@ -76,13 +114,18 @@ impl HttpParser {
                 for header in req.headers {
                     let name = header.name.to_lowercase();
                     let value = String::from_utf8_lossy(header.value).to_string();
-                    parsed_headers.insert(name, value);
+                    insert_header(&mut parsed_headers, name, value);
                 }
 
-                self.is_chunked = parsed_headers.get("transfer-encoding").map(|v| v.to_lowercase().contains("chunked")).unwrap_or(false);
+                self.is_chunked = parsed_headers
+                    .get("transfer-encoding")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.to_lowercase().contains("chunked"))
+                    .unwrap_or(false);
                 if !self.is_chunked {
                     self.expected_body_len = parsed_headers
                         .get("content-length")
+                        .and_then(|v| v.as_str())
                         .and_then(|v| v.parse::<usize>().ok());
                     // For requests, no content-length means no body
                     if self.expected_body_len.is_none() {
@@ -138,7 +181,7 @@ impl HttpParser {
                 for header in res.headers {
                     let name = header.name.to_lowercase();
                     let value = String::from_utf8_lossy(header.value).to_string();
-                    parsed_headers.insert(name, value);
+                    insert_header(&mut parsed_headers, name, value);
                 }
 
                 let status = res.code.ok_or("Missing status code")?;
@@ -147,10 +190,15 @@ impl HttpParser {
                 let is_info = status >= 100 && status < 200 && status != 101;
 
                 if !is_info {
-                    self.is_chunked = parsed_headers.get("transfer-encoding").map(|v| v.to_lowercase().contains("chunked")).unwrap_or(false);
+                    self.is_chunked = parsed_headers
+                        .get("transfer-encoding")
+                        .and_then(|v| v.as_str())
+                        .map(|v| v.to_lowercase().contains("chunked"))
+                        .unwrap_or(false);
                     if !self.is_chunked {
                         self.expected_body_len = parsed_headers
                             .get("content-length")
+                            .and_then(|v| v.as_str())
                             .and_then(|v| v.parse::<usize>().ok());
                         // For responses, no content-length means read until connection close (indefinite)
                         // so we keep expected_body_len as None
@@ -278,7 +326,8 @@ impl HttpParser {
                         let offset = n.0;
                         let mut trailers_map = HashMap::new();
                         for h in trailers_span.iter().take_while(|h| !h.name.is_empty()) {
-                            trailers_map.insert(
+                            insert_header(
+                                &mut trailers_map,
                                 h.name.to_lowercase(),
                                 String::from_utf8_lossy(h.value).to_string(),
                             );
@@ -367,8 +416,10 @@ pub struct ParsedMessage {
     pub path: Option<String>,
     pub status: Option<u16>,
     pub version: i32,
-    pub headers: Option<HashMap<String, String>>,
-    pub trailers: Option<HashMap<String, String>>,
+    /// 单值 header 为 `Value::String`；重复的 `set-cookie` 为 `Value::Array`（其他按 RFC 7230 逗号拼接）。
+    pub headers: Option<HashMap<String, Value>>,
+    /// trailers 与 headers 走同一套重复处理规则（见 `insert_header`）。
+    pub trailers: Option<HashMap<String, Value>>,
     #[serde(skip)]
     pub body: Vec<u8>,
     pub complete: bool,
