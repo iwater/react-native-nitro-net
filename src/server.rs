@@ -19,7 +19,7 @@ use crate::runtime::{
     emit_event, get_runtime, NEXT_ID, SECURE_CONTEXT_MAP, SERVER_MAP, SOCKET_MAP,
     TLS_HANDSHAKE_TIMEOUT,
 };
-use crate::socket::spawn_socket_tasks_with_channels;
+use crate::socket::{format_node_error, spawn_socket_tasks_with_channels};
 use crate::stream::NetStream;
 use crate::types::{NET_EVENT_CLOSE, NET_EVENT_CONNECTION, NET_EVENT_ERROR};
 
@@ -27,154 +27,113 @@ use crate::types::{NET_EVENT_CLOSE, NET_EVENT_CONNECTION, NET_EVENT_ERROR};
 pub async fn handle_server_listen(
     id: u32,
     port: u16,
+    host: Option<String>,
     backlog: i32,
     ipv6_only: bool,
-    _reuse_port: bool,
+    reuse_port: bool,
     secure_context_id: Option<u32>,
 ) {
-    let addr = if ipv6_only {
-        format!("[::]:{}", port)
-    } else {
-        format!("0.0.0.0:{}", port)
+    // 监听地址解析：host 未指定时保持原默认（ipv6_only → v6 通配，否则 v4 通配）；
+    // 指定时按 Node 语义（net.Server.listen(port, host)）解析并绑定该地址——
+    // IP 字面量直通，主机名经 DNS 取首个结果（与 Node 的 dns.lookup 一致）。
+    // 原先这里无条件绑通配地址：JS 传入的 host 在 nitro 接口处没有参数可传，
+    // listen(0, '127.0.0.1') 实际监听了所有接口，address() 也恒报 '0.0.0.0'。
+    let bind_ip: std::net::IpAddr = match host.as_deref() {
+        Some(h) => match tokio::net::lookup_host((h, port)).await {
+            Ok(mut addrs) => match addrs.next() {
+                Some(a) => a.ip(),
+                None => {
+                    emit_event(id, NET_EVENT_ERROR, "DNS resolution returned no addresses".as_bytes());
+                    return;
+                }
+            },
+            Err(e) => {
+                error!("Server {} listen address resolution failed for {}: {}", id, h, e);
+                emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
+                return;
+            }
+        },
+        None if ipv6_only => std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        None => std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
     };
+    let addr = std::net::SocketAddr::new(bind_ip, port);
+    let addr_str = addr.to_string();
 
-    let result = if ipv6_only {
-        // Use socket2 to set only_v6
-        let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None);
-        match socket {
-            Ok(sock) => {
+    // socket 域按实际绑定地址的协议族选择（原先只看 ipv6_only，
+    // host 为 v6 字面量时会错误地建 IPv4 socket 再 bind 失败）。
+    let domain = if addr.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let result = match socket2::Socket::new(domain, socket2::Type::STREAM, None) {
+        Ok(sock) => {
+            if ipv6_only && addr.is_ipv6() {
                 if let Err(e) = sock.set_only_v6(true) {
                     debug!("Failed to set IPV6_V6ONLY: {}", e);
                 }
-                if let Err(e) = sock.set_reuse_address(true) {
-                    debug!("Failed to set SO_REUSEADDR: {}", e);
+            }
+            if let Err(e) = sock.set_reuse_address(true) {
+                debug!("Failed to set SO_REUSEADDR: {}", e);
+            }
+            #[cfg(unix)]
+            {
+                // SO_REUSEPORT 遵循调用方传入的 reuse_port（Node 的 reusePort 默认
+                // false）。原先无条件设为 true：macOS 上 SO_REUSEPORT 允许多个监听者
+                // 绑定同一 addr:port，表现为「同端口二次 listen 成功」，而 Node 报
+                // EADDRINUSE。SO_REUSEADDR（上面，保持无条件）已覆盖 TIME_WAIT 快速
+                // 重启的诉求，不需要 SO_REUSEPORT。
+                if let Err(e) = sock.set_reuse_port(reuse_port) {
+                    debug!("Failed to set SO_REUSEPORT: {}", e);
                 }
-                #[cfg(unix)]
-                {
-                    // Always enable SO_REUSEPORT on Unix to ensure we can restart server quickly
-                    // ignoring the reuse_port flag which defaults to false in TS
-                    if let Err(e) = sock.set_reuse_port(true) {
-                        debug!("Failed to set SO_REUSEPORT: {}", e);
-                    }
-                }
-                let addr: std::net::SocketAddr = addr.parse().unwrap();
-                debug!("Server {} binding to {} (SO_REUSEADDR=true)", id, addr);
-                match sock.bind(&addr.into()) {
-                    Ok(_) => {
-                        debug!("Server {} bind successful", id);
-                        match sock.listen(backlog) {
-                            Ok(_) => {
-                                debug!("Server {} listen successful", id);
-                                sock.set_nonblocking(true).ok();
-                                let listener: std::net::TcpListener = sock.into();
-                                TcpListener::from_std(listener)
-                            }
-                            Err(e) => {
-                                error!("Server {} listen failed: {}", id, e);
-                                Err(e)
-                            }
+            }
+            debug!("Server {} binding to {} (SO_REUSEADDR=true)", id, addr);
+            match sock.bind(&addr.into()) {
+                Ok(_) => {
+                    debug!("Server {} bind successful", id);
+                    match sock.listen(backlog) {
+                        Ok(_) => {
+                            debug!("Server {} listen successful", id);
+                            sock.set_nonblocking(true).ok();
+                            let listener: std::net::TcpListener = sock.into();
+                            TcpListener::from_std(listener)
                         }
-                    }
-                    Err(e) => {
-                        // Quick retry for "address in use"
-                        if e.kind() == std::io::ErrorKind::AddrInUse {
-                            debug!("Server {} bind failed (AddrInUse), retrying...", id);
-                            std::thread::sleep(std::time::Duration::from_millis(100));
-                            match sock.bind(&addr.into()) {
-                                Ok(_) => {
-                                    debug!("Server {} bind retry successful", id);
-                                    match sock.listen(backlog) {
-                                        Ok(_) => {
-                                            sock.set_nonblocking(true).ok();
-                                            let listener: std::net::TcpListener = sock.into();
-                                            TcpListener::from_std(listener)
-                                        }
-                                        Err(e) => Err(e),
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("Server {} bind retry failed: {}", id, e);
-                                    Err(e)
-                                }
-                            }
-                        } else {
-                            error!("Server {} bind failed: {}", id, e);
+                        Err(e) => {
+                            error!("Server {} listen failed: {}", id, e);
                             Err(e)
                         }
                     }
                 }
-            }
-            Err(e) => Err(e),
-        }
-    } else {
-        // For IPv4 or dual stack, use socket2 as well to support backlog and reuse_port
-        let socket = if ipv6_only {
-            socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)
-        } else {
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-        };
-
-        match socket {
-            Ok(sock) => {
-                if let Err(e) = sock.set_reuse_address(true) {
-                    debug!("Failed to set SO_REUSEADDR: {}", e);
-                }
-                #[cfg(unix)]
-                {
-                    // Always enable SO_REUSEPORT on Unix
-                    if let Err(e) = sock.set_reuse_port(true) {
-                        debug!("Failed to set SO_REUSEPORT: {}", e);
-                    }
-                }
-                let addr: std::net::SocketAddr = addr.parse().unwrap();
-                debug!("Server {} binding to {} (SO_REUSEADDR=true)", id, addr);
-                match sock.bind(&addr.into()) {
-                    Ok(_) => {
-                        debug!("Server {} bind successful", id);
-                        match sock.listen(backlog) {
+                Err(e) => {
+                    // Quick retry for "address in use"
+                    if e.kind() == std::io::ErrorKind::AddrInUse {
+                        debug!("Server {} bind failed (AddrInUse), retrying...", id);
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        match sock.bind(&addr.into()) {
                             Ok(_) => {
-                                debug!("Server {} listen successful", id);
-                                sock.set_nonblocking(true).ok();
-                                let listener: std::net::TcpListener = sock.into();
-                                TcpListener::from_std(listener)
+                                debug!("Server {} bind retry successful", id);
+                                match sock.listen(backlog) {
+                                    Ok(_) => {
+                                        sock.set_nonblocking(true).ok();
+                                        let listener: std::net::TcpListener = sock.into();
+                                        TcpListener::from_std(listener)
+                                    }
+                                    Err(e) => Err(e),
+                                }
                             }
                             Err(e) => {
-                                error!("Server {} listen failed: {}", id, e);
+                                error!("Server {} bind retry failed: {}", id, e);
                                 Err(e)
                             }
                         }
-                    }
-                    Err(e) => {
-                        // Quick retry for "address in use"
-                        if e.kind() == std::io::ErrorKind::AddrInUse {
-                            debug!("Server {} bind failed (AddrInUse), retrying...", id);
-                            std::thread::sleep(std::time::Duration::from_millis(100));
-                            match sock.bind(&addr.into()) {
-                                Ok(_) => {
-                                    debug!("Server {} bind retry successful", id);
-                                    match sock.listen(backlog) {
-                                        Ok(_) => {
-                                            sock.set_nonblocking(true).ok();
-                                            let listener: std::net::TcpListener = sock.into();
-                                            TcpListener::from_std(listener)
-                                        }
-                                        Err(e) => Err(e),
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("Server {} bind retry failed: {}", id, e);
-                                    Err(e)
-                                }
-                            }
-                        } else {
-                            error!("Server {} bind failed: {}", id, e);
-                            Err(e)
-                        }
+                    } else {
+                        error!("Server {} bind failed: {}", id, e);
+                        Err(e)
                     }
                 }
             }
-            Err(e) => Err(e),
         }
+        Err(e) => Err(e),
     };
 
     match result {
@@ -182,7 +141,7 @@ pub async fn handle_server_listen(
             let actual_addr = listener
                 .local_addr()
                 .map(|a| a.to_string())
-                .unwrap_or(addr.clone());
+                .unwrap_or(addr_str.clone());
             debug!("Server {} listening on {}", id, actual_addr);
 
             {
@@ -401,7 +360,9 @@ pub async fn handle_server_listen(
         }
         Err(e) => {
             error!("Failed to bind server {}: {}", id, e);
-            let err_msg = e.to_string();
+            // Node 风格消息（`listen EADDRINUSE 127.0.0.1:8000 (os error 48)`），
+            // JS 侧据此挂 error.code / errno / syscall
+            let err_msg = format_node_error("listen", &addr_str, &e);
             emit_event(id, NET_EVENT_ERROR, err_msg.as_bytes());
         }
     }

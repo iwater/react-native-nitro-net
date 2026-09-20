@@ -25,6 +25,45 @@ use crate::types::{
 };
 
 // -----------------------------------------------------------------------------
+// Node.js 风格的错误格式化
+// -----------------------------------------------------------------------------
+
+/// 把 ErrorKind 映射成 Node.js 的 error.code 字符串。
+/// 依据 ErrorKind 而不是 errno 数值：它是跨平台稳定的（macOS 的 ECONNREFUSED=61、
+/// Linux 是 111，但两侧的 ErrorKind::ConnectionRefused 一致），模块在
+/// iOS/Android/macOS 上跑同一份代码，不能硬编码某一家的 errno 表。
+pub fn node_error_code(kind: std::io::ErrorKind) -> Option<&'static str> {
+    use std::io::ErrorKind::*;
+    Some(match kind {
+        ConnectionRefused => "ECONNREFUSED",
+        AddrInUse => "EADDRINUSE",
+        AddrNotAvailable => "EADDRNOTAVAIL",
+        ConnectionReset => "ECONNRESET",
+        ConnectionAborted => "ECONNABORTED",
+        TimedOut => "ETIMEDOUT",
+        HostUnreachable => "EHOSTUNREACH",
+        NetworkUnreachable => "ENETUNREACH",
+        PermissionDenied => "EACCES",
+        NotFound => "ENOENT",
+        BrokenPipe => "EPIPE",
+        _ => return None,
+    })
+}
+
+/// 格式化成 Node.js 风格的错误消息：`<syscall> <CODE> <target> (os error N)`，
+/// 例如 `connect ECONNREFUSED 127.0.0.1:1 (os error 61)`。JS 侧从该格式解析出
+/// code / syscall / errno 挂到 Error 对象上（Node 契约）。kind 无法映射或没有
+/// 原始 errno 时退回 io::Error 的原始 Display（与改动前一致）。
+pub fn format_node_error(syscall: &str, target: &str, e: &std::io::Error) -> String {
+    match (node_error_code(e.kind()), e.raw_os_error()) {
+        (Some(code), Some(errno)) => {
+            format!("{} {} {} (os error {})", syscall, code, target, errno)
+        }
+        _ => e.to_string(),
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Socket Connection Logic
 // -----------------------------------------------------------------------------
 
@@ -49,7 +88,7 @@ pub async fn handle_socket_connection(id: u32, host: String, port: u16) {
             emit_event(id, NET_EVENT_LOOKUP, lookup_data.as_bytes());
 
             // Try all addresses until one succeeds
-            let mut last_error: Option<std::io::Error> = None;
+            let mut last_error: Option<(std::net::SocketAddr, std::io::Error)> = None;
             for addr in addrs {
                 debug!("Trying to connect to {}", addr);
                 match TcpStream::connect(addr).await {
@@ -62,19 +101,20 @@ pub async fn handle_socket_connection(id: u32, host: String, port: u16) {
                     }
                     Err(e) => {
                         debug!("Failed to connect to {}: {}", addr, e);
-                        last_error = Some(e);
+                        last_error = Some((addr, e));
                         // Continue to next address
                     }
                 }
             }
 
             // All addresses failed
-            if let Some(e) = last_error {
+            if let Some((addr, e)) = last_error {
                 error!(
                     "Failed to connect to {}:{} - all addresses exhausted: {}",
                     host, port, e
                 );
-                emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
+                // Node 风格消息（含 code/syscall/target/errno），JS 侧据此挂 error.code 等
+                emit_event(id, NET_EVENT_ERROR, format_node_error("connect", &addr.to_string(), &e).as_bytes());
             }
         }
         Err(e) => {
@@ -121,7 +161,7 @@ pub async fn handle_tls_socket_connection(
                         break;
                     }
                     Err(e) => {
-                        last_error = Some(e);
+                        last_error = Some((addr, e));
                     }
                 }
             }
@@ -130,7 +170,7 @@ pub async fn handle_tls_socket_connection(
                 Some(s) => s,
                 None => {
                     let err_msg = last_error
-                        .map(|e| e.to_string())
+                        .map(|(addr, e)| format_node_error("connect", &addr.to_string(), &e))
                         .unwrap_or_else(|| "No addresses found".to_string());
                     error!("Failed to connect TCP for TLS to {}: {}", host, err_msg);
                     emit_event(id, NET_EVENT_ERROR, err_msg.as_bytes());

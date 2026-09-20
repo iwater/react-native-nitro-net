@@ -36,7 +36,7 @@ void net_destroy_socket(uint32_t id);
 
 // Server (minimal for tests)
 uint32_t net_create_server(void);
-void net_listen(uint32_t id, int port, int backlog, bool ipv6_only,
+void net_listen(uint32_t id, int port, const char *host, int backlog, bool ipv6_only,
                 bool reuse_port);
 void net_server_close(uint32_t id);
 void net_destroy_server(uint32_t id);

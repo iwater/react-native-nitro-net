@@ -119,7 +119,12 @@ void net_socket_reset_and_destroy(uint32_t id);
 
 uint32_t net_create_server();
 
-void net_listen(uint32_t id, int port, int backlog, bool ipv6_only, bool reuse_port);
+void net_listen(uint32_t id,
+                int port,
+                const char *host,
+                int backlog,
+                bool ipv6_only,
+                bool reuse_port);
 
 void net_listen_tls(uint32_t id,
                     int port,

@@ -628,7 +628,7 @@ pub extern "C" fn net_create_server() -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn net_listen(id: u32, port: c_int, backlog: c_int, ipv6_only: bool, reuse_port: bool) {
+pub extern "C" fn net_listen(id: u32, port: c_int, host: *const c_char, backlog: c_int, ipv6_only: bool, reuse_port: bool) {
     debug!("net_listen: id={}, port={}, ipv6_only={}, reuse_port={}", id, port, ipv6_only, reuse_port);
 
     if !(0..=65535).contains(&port) {
@@ -636,8 +636,19 @@ pub extern "C" fn net_listen(id: u32, port: c_int, backlog: c_int, ipv6_only: bo
         return;
     }
 
+    // host 可为 NULL（未指定，绑通配地址）；空串按未指定处理。
+    // Node 语义：net.Server.listen(port, host) 绑定指定地址。
+    let host_opt: Option<String> = if host.is_null() {
+        None
+    } else {
+        match unsafe { std::ffi::CStr::from_ptr(host) }.to_str() {
+            Ok(s) if !s.is_empty() => Some(s.to_owned()),
+            _ => None,
+        }
+    };
+
     get_runtime().spawn(async move {
-        handle_server_listen(id, port as u16, backlog, ipv6_only, reuse_port, None).await;
+        handle_server_listen(id, port as u16, host_opt, backlog, ipv6_only, reuse_port, None).await;
     });
 }
 
@@ -657,7 +668,8 @@ pub extern "C" fn net_listen_tls(id: u32, port: c_int, backlog: c_int, ipv6_only
     }
 
     get_runtime().spawn(async move {
-        handle_server_listen(id, port as u16, backlog, ipv6_only, reuse_port, Some(secure_context_id)).await;
+        // TLS listen 暂未透传 host（nitro 接口 listenTLS 无此参数），保持通配绑定
+        handle_server_listen(id, port as u16, None, backlog, ipv6_only, reuse_port, Some(secure_context_id)).await;
     });
 }
 
