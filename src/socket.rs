@@ -37,7 +37,7 @@ use crate::types::{
 /// 吞吐影响可忽略：read 次数变多，但 syscall 与后续处理主导耗时（实测见
 /// `packages/docs/nitro_net_bugfix_plan.md` 的 Task 30）。16KB 也仍然是
 /// 典型 TCP 窗口与 TLS 记录大小的整数倍，不会把大块读拆成碎片。
-pub const READ_BUFFER_SIZE: usize = 16 * 1024;
+const READ_BUFFER_SIZE: usize = 16 * 1024;
 
 // -----------------------------------------------------------------------------
 // Node.js 风格的错误格式化
