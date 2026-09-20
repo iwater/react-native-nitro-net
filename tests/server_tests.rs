@@ -195,7 +195,7 @@ async fn test_max_connections_enforced() {
 
     let id = net_create_server();
     net_server_set_max_connections(id, 2);
-    net_listen(id, 0, 128, false, false);
+    net_listen(id, 0, std::ptr::null(), 128, false, false);
     assert!(
         common::wait_for_event(id, common::EVENT_CONNECTION, 2000)
             .await
@@ -272,7 +272,7 @@ async fn test_relisten_same_port_after_close() {
 
     // 第一个 server：拿到端口后关掉
     let a = net_create_server();
-    net_listen(a, 0, 128, false, false);
+    net_listen(a, 0, std::ptr::null(), 128, false, false);
     assert!(
         common::wait_for_event(a, common::EVENT_CONNECTION, 2000)
             .await
@@ -297,7 +297,7 @@ async fn test_relisten_same_port_after_close() {
 
     // 第二个 server：同一端口必须能重新监听
     let b = net_create_server();
-    net_listen(b, port as i32, 128, false, false);
+    net_listen(b, port as i32, std::ptr::null(), 128, false, false);
     assert!(
         common::wait_for_event(b, common::EVENT_CONNECTION, 2000)
             .await
