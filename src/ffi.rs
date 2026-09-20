@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::io::Cursor;
 use serde::Serialize;
 
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use rustls_pemfile::{certs, pkcs8_private_keys, rsa_private_keys};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
@@ -27,9 +27,10 @@ use crate::socket::{
 };
 use crate::server::{handle_server_listen};
 use crate::http_parser::{HttpParser, HttpParserState, ParserMode};
-use crate::types::{
-    CallbackPtr, NetConfig, SendPtr, NET_EVENT_BUSY, NET_EVENT_ERROR,
-};
+// 注意：`CallbackPtr` 这个别名在 FFI 签名里**刻意不用**（net_init 的参数是内联展开的
+// `Option<extern "C" fn(...)>`）。原因见 net_init 上的注释：cbindgen 不穿透 type
+// alias，写 `Option<CallbackPtr>` 会往 C++ 头文件里吐一个只有前向声明的 `struct Option`。
+use crate::types::{NetConfig, SendPtr, NET_EVENT_BUSY, NET_EVENT_ERROR};
 
 // Platform-specific imports
 #[cfg(unix)]
@@ -43,7 +44,20 @@ fn ensure_crypto_provider() {
 }
 
 #[no_mangle]
-pub extern "C" fn net_init(callback: CallbackPtr, context: *mut c_void) {
+// callback 声明成 Option 而不是裸的 CallbackPtr：C 侧传 NULL 时，非 Option 的
+// fn 指针是**非空类型**，Rust 会把它当成有效指针存进 GLOBAL_CALLBACK，之后
+// emit_event 一调用就是跳到地址 0（段错误）。用 Option 则 Null 落进 None，
+// 事件静默丢弃而不是崩进程。
+//
+// ⚠️ 这里**必须把 fn 类型内联写开**，不能写 `Option<CallbackPtr>`：cbindgen 不会
+// 穿透 type alias 去识别"Option 里其实是函数指针"，会直接生成
+// `void net_init(Option<CallbackPtr>, ...)` + 一个只有前向声明的
+// `template<typename T> struct Option;` —— C++ 侧拿到不完整类型，编译不过。
+// 内联写开后 cbindgen 认得出来，生成的仍是 `void net_init(CallbackPtr, ...)`。
+pub extern "C" fn net_init(
+    callback: Option<extern "C" fn(u32, c_int, *const u8, usize, *mut c_void)>,
+    context: *mut c_void,
+) {
     ensure_crypto_provider();
 #[cfg(target_os = "android")]
     {
@@ -62,7 +76,10 @@ pub extern "C" fn net_init(callback: CallbackPtr, context: *mut c_void) {
     let _ = env_logger::try_init();
     // Ensure Runtime is initialized (uses default config)
     let _ = get_runtime();
-    *GLOBAL_CALLBACK.lock().unwrap() = Some((callback, SendPtr(context)));
+    *GLOBAL_CALLBACK.lock().unwrap() = callback.map(|cb| (cb, SendPtr(context)));
+    if callback.is_none() {
+        warn!("net_init: callback is NULL — 事件将全部丢弃（不会崩，但也不会有任何事件）");
+    }
     info!("Net initialized with rustls 0.23 (ring crypto provider)");
 }
 
@@ -77,7 +94,7 @@ pub extern "C" fn net_init(callback: CallbackPtr, context: *mut c_void) {
 /// otherwise the configuration will not take effect.
 #[no_mangle]
 pub extern "C" fn net_init_with_config(
-    callback: CallbackPtr,
+    callback: Option<extern "C" fn(u32, c_int, *const u8, usize, *mut c_void)>,
     context: *mut c_void,
     worker_threads: u32,
 ) {
@@ -109,7 +126,10 @@ pub extern "C" fn net_init_with_config(
         info!("Net initialized with config: worker_threads={}", worker_threads);
     }
 
-    *GLOBAL_CALLBACK.lock().unwrap() = Some((callback, SendPtr(context)));
+    *GLOBAL_CALLBACK.lock().unwrap() = callback.map(|cb| (cb, SendPtr(context)));
+    if callback.is_none() {
+        warn!("net_init_with_config: callback is NULL — 事件将全部丢弃");
+    }
 }
 
 /// Set the debug logging mode dynamically
@@ -1465,7 +1485,12 @@ pub extern "C" fn net_socket_export_keying_material(
     buf: *mut u8,
     buf_len: usize,
 ) -> c_int {
-    if label.is_null() || buf.is_null() || buf_len < length {
+    // length 上界：C++ 侧（HybridNetSocketDriver）已经钳过一次，这里是纵深防御——
+    // 直接 FFI 进来、或将来 C++ 侧漏改时，不能让调用方用一条参数换走任意大小的输出。
+    // 64KB 与 C++ 的 kMaxExportLength 保持一致。
+    const MAX_EXPORT_LEN: usize = 64 * 1024;
+    if label.is_null() || buf.is_null() || buf_len < length
+        || length == 0 || length > MAX_EXPORT_LEN {
         return -2; // Invalid arguments
     }
 

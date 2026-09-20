@@ -33,16 +33,9 @@ constexpr static const int NET_EVENT_OCSP = 11;
 
 constexpr static const int NET_EVENT_BUSY = 12;
 
-/// C callback function pointer type for event notifications
-using CallbackPtr = void(*)(uint32_t id,
-                            int event_type,
-                            const uint8_t *data,
-                            uintptr_t len,
-                            void *context);
-
 extern "C" {
 
-void net_init(CallbackPtr callback, void *context);
+void net_init(void (*callback)(uint32_t, int, const uint8_t*, uintptr_t, void*), void *context);
 
 /// Initialize the net library with configuration
 ///
@@ -53,7 +46,9 @@ void net_init(CallbackPtr callback, void *context);
 ///
 /// Note: This function must be called before any other net_* functions,
 /// otherwise the configuration will not take effect.
-void net_init_with_config(CallbackPtr callback, void *context, uint32_t worker_threads);
+void net_init_with_config(void (*callback)(uint32_t, int, const uint8_t*, uintptr_t, void*),
+                          void *context,
+                          uint32_t worker_threads);
 
 /// Set the debug logging mode dynamically
 void net_set_debug(bool debug);

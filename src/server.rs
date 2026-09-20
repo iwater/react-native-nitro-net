@@ -108,7 +108,10 @@ pub async fn handle_server_listen(
                     // Quick retry for "address in use"
                     if e.kind() == std::io::ErrorKind::AddrInUse {
                         debug!("Server {} bind failed (AddrInUse), retrying...", id);
-                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        // 本函数是 async（跑在 tokio worker 上）。std::thread::sleep 会把
+                        // 整条 worker 线程阻塞 100ms —— worker 只有几个，并发 listen
+                        // 撞到 EADDRINUSE 时会把整个 runtime 拖住。改 async 等待。
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         match sock.bind(&addr.into()) {
                             Ok(_) => {
                                 debug!("Server {} bind retry successful", id);

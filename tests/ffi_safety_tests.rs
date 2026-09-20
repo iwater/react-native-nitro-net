@@ -102,7 +102,7 @@ extern "C" fn reentrant_cb(
 
 #[test]
 fn test_emit_event_reentrant_no_deadlock() {
-    rust_c_net::net_init(reentrant_cb, std::ptr::null_mut());
+    rust_c_net::net_init(Some(reentrant_cb), std::ptr::null_mut());
 
     // 在独立线程上 emit：死锁表现为该线程永久阻塞。用 recv_timeout 把
     // "挂死" 变成一条明确的失败信息，避免这条回归测试本身拖死整个测试进程。

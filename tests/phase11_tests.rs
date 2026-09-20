@@ -19,7 +19,7 @@ async fn test_tls_keylogging() {
     clear_events();
 
     // 1. Initialize
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     // 2. Create Secure Context (reusing certs from tls_tests if possible, but let's assume we need them)
     // For simplicity, we can use a dummy cert/key or skip verification
@@ -73,7 +73,7 @@ async fn test_tls_ocsp_stapling() {
     clear_events();
 
     // 1. Initialize
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     // 2. Create Secure Context
     let cert_pem = include_str!("./cert.pem");

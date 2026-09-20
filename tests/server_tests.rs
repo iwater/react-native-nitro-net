@@ -135,7 +135,7 @@ async fn test_listen_handle_does_not_take_ownership_of_caller_fd() {
     use std::os::unix::io::AsRawFd;
 
     let _guard = common::begin_event_test();
-    rust_c_net::net_init(common::mock_callback, std::ptr::null_mut());
+    rust_c_net::net_init(Some(common::mock_callback), std::ptr::null_mut());
 
     // 调用方自己的监听 fd（测试期间保持存活，由本测试负责关闭）
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind caller fd");
@@ -191,7 +191,7 @@ fn accepted_ids(server_id: u32) -> Vec<u32> {
 #[tokio::test]
 async fn test_max_connections_enforced() {
     let _guard = common::begin_event_test();
-    net_init(common::mock_callback, std::ptr::null_mut());
+    net_init(Some(common::mock_callback), std::ptr::null_mut());
 
     let id = net_create_server();
     net_server_set_max_connections(id, 2);
@@ -268,7 +268,7 @@ async fn test_max_connections_enforced() {
 #[tokio::test]
 async fn test_relisten_same_port_after_close() {
     let _guard = common::begin_event_test();
-    net_init(common::mock_callback, std::ptr::null_mut());
+    net_init(Some(common::mock_callback), std::ptr::null_mut());
 
     // 第一个 server：拿到端口后关掉
     let a = net_create_server();

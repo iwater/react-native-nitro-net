@@ -86,8 +86,18 @@ pub fn format_node_error(syscall: &str, target: &str, e: &std::io::Error) -> Str
 pub async fn handle_socket_connection(id: u32, host: String, port: u16) {
     debug!("Connecting to {}:{}", host, port);
 
-    let addr_str = format!("{}:{}", host, port);
-    match tokio::net::lookup_host(&addr_str).await {
+    // 用 **元组** (host, port) 而不是拼好的 "host:port" 字符串。
+    //
+    // 原计划（Task 31 Step 3 ①）要求 IPv6 字面量加方括号（`[::1]:443`），理由是
+    // `::1:443` 会被当成一个单独的 IPv6 地址。实测**不成立**：`ToSocketAddrs for str`
+    // 先试 `SocketAddr::from_str`（失败），再按最后一个 ':' 拆成 (host, port)，
+    // 22 组（::1 / :: / fe80::1 / 2001:db8::1 / ::ffff:1.2.3.4 / 1:: …）× 2 端口
+    // 全部解析正确。而且**加括号反而会坏**：带 zone id 的 `::1%lo0` 加括号后
+    // lookup_host 直接报 "nodename nor servname provided"（不加括号与元组形式都正常）。
+    // 所以正确做法是干脆不拼字符串——元组形式对 v4 / v6 / 主机名 / zone id 全等价
+    // 且无歧义（server.rs 的监听地址解析本来就是这么写的）。
+    // 回归锁定见 tests/ipv6_addr_tests.rs。
+    match tokio::net::lookup_host((host.as_str(), port)).await {
         Ok(addrs) => {
             let addrs: Vec<_> = addrs.collect();
             if addrs.is_empty() {
@@ -160,9 +170,8 @@ pub async fn handle_tls_socket_connection(
         return; // Socket already destroyed
     };
 
-    // 1. Resolve and Connect TCP
-    let addr_str = format!("{}:{}", host, port);
-    let tcp_stream = match tokio::net::lookup_host(&addr_str).await {
+    // 1. Resolve and Connect TCP（元组形式，理由见 handle_socket_connection）
+    let tcp_stream = match tokio::net::lookup_host((host.as_str(), port)).await {
         Ok(addrs) => {
             let mut last_error = None;
             let mut connected_stream = None;

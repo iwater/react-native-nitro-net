@@ -23,7 +23,7 @@ async fn test_tls_handshake_failure_on_plain_server() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize environment
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     // 2. Start a PLAIN TCP echo server (not TLS)
     let (port, _server_handle) = start_echo_server().await;
@@ -56,7 +56,7 @@ async fn test_tls_metadata_inspection() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     // 2. Create Secure Context (using test certs)
     let cert_pem = include_str!("./cert.pem");
@@ -132,7 +132,7 @@ async fn test_tls_certificate_parsing() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     // 2. Create Secure Context
     let cert_pem = include_str!("./cert.pem");
@@ -192,7 +192,7 @@ async fn test_tls_session_resumption() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     // 2. Create Secure Context
     let cert_pem = include_str!("./cert.pem");
@@ -242,7 +242,7 @@ async fn test_tls_reject_unauthorized() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     // 2. Create Secure Context (self-signed cert)
     let cert_pem = include_str!("./cert.pem");
@@ -309,7 +309,7 @@ async fn test_export_keying_material() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     // 2. Create Secure Context
     let cert_pem = include_str!("./cert.pem");
@@ -401,7 +401,7 @@ async fn test_enable_trace() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     // 2. Create socket
     let socket_id = net_create_socket();
@@ -437,7 +437,7 @@ fn test_default_root_store_is_populated() {
 #[tokio::test]
 async fn test_authorization_error_slot_wired_on_secure_context_path() {
     let _guard = common::begin_event_test();
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     // 同一个 secure context 兼作服务端（cert/key）与客户端（root_store 为空）
     let cert = CString::new(include_str!("./cert.pem")).unwrap();

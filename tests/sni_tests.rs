@@ -90,7 +90,7 @@ async fn test_sni_dynamic_resolution() {
     clear_events();
 
     // 1. Initialize
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     // 2. Create Secure Context with default cert (localhost)
     let cert_cstr = CString::new(LOCALHOST_CERT).unwrap();
@@ -151,7 +151,7 @@ async fn test_sni_fallback_to_default() {
     init_test_env();
     clear_events();
 
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     let cert_cstr = CString::new(LOCALHOST_CERT).unwrap();
     let key_cstr = CString::new(TEST_KEY).unwrap();

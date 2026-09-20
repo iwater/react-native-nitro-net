@@ -159,7 +159,7 @@ use std::time::Instant;
 #[tokio::test]
 async fn test_net_write_full_channel_does_not_block_or_panic() {
     let _guard = common::begin_event_test();
-    net_init(common::mock_callback, std::ptr::null_mut());
+    net_init(Some(common::mock_callback), std::ptr::null_mut());
 
     let (port, server_handle) = common::start_echo_server().await;
 
@@ -220,7 +220,7 @@ async fn test_destroy_releases_reader_and_fd() {
     }
 
     let _guard = common::begin_event_test();
-    net_init(common::mock_callback, std::ptr::null_mut());
+    net_init(Some(common::mock_callback), std::ptr::null_mut());
 
     const N: usize = 20;
 
@@ -303,7 +303,7 @@ async fn test_reset_and_destroy_removes_ctx_and_releases_fd() {
     }
 
     let _guard = common::begin_event_test();
-    net_init(common::mock_callback, std::ptr::null_mut());
+    net_init(Some(common::mock_callback), std::ptr::null_mut());
 
     const N: usize = 10;
 
@@ -383,7 +383,7 @@ async fn test_reset_and_destroy_on_tls_socket() {
     use std::ptr;
 
     let _guard = common::begin_event_test();
-    net_init(common::mock_callback, std::ptr::null_mut());
+    net_init(Some(common::mock_callback), std::ptr::null_mut());
 
     // 本地 TLS 服务端（复用 tests/cert.pem、tests/key.pem）
     let cert = CString::new(include_str!("./cert.pem")).unwrap();
@@ -430,7 +430,7 @@ async fn test_reset_and_destroy_on_tls_socket() {
 #[test]
 fn test_net_connect_invalid_port_rejected() {
     let _guard = common::begin_event_test();
-    net_init(common::mock_callback, std::ptr::null_mut());
+    net_init(Some(common::mock_callback), std::ptr::null_mut());
 
     let id = net_create_socket();
     let host = CString::new("127.0.0.1").unwrap();
@@ -542,7 +542,7 @@ async fn test_unix_connect_emits_after_write_channel_ready() {
     use std::sync::atomic::Ordering;
 
     let _guard = common::begin_event_test();
-    net_init(unix_probe_cb, std::ptr::null_mut());
+    net_init(Some(unix_probe_cb), std::ptr::null_mut());
     UNIX_CONNECT_TX_READY.store(0, Ordering::SeqCst);
 
     let path = format!(
@@ -600,7 +600,7 @@ async fn test_session_api_does_not_fabricate_data() {
     use std::ptr;
 
     let _guard = common::begin_event_test();
-    net_init(common::mock_callback, std::ptr::null_mut());
+    net_init(Some(common::mock_callback), std::ptr::null_mut());
 
     // 1) set_session 不得再造出一个"可读"的 session
     let id = net_create_socket();

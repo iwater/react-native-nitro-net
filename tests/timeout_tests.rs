@@ -166,7 +166,7 @@ async fn connect_echo(id: u32) -> tokio::task::JoinHandle<()> {
 async fn test_timeout_fires_once_per_idle_period() {
     let _guard = begin_event_test();
     common::init_test_env();
-    net_init(mock_callback, std::ptr::null_mut());
+    net_init(Some(mock_callback), std::ptr::null_mut());
 
     let id = net_create_socket();
     let srv = connect_echo(id).await;
@@ -198,7 +198,7 @@ async fn test_timeout_fires_once_per_idle_period() {
 async fn test_set_timeout_same_value_rearms_after_firing() {
     let _guard = begin_event_test();
     common::init_test_env();
-    net_init(mock_callback, std::ptr::null_mut());
+    net_init(Some(mock_callback), std::ptr::null_mut());
 
     let id = net_create_socket();
     let srv = connect_echo(id).await;
@@ -221,7 +221,7 @@ async fn test_set_timeout_same_value_rearms_after_firing() {
 async fn test_activity_rearms_timeout_after_firing() {
     let _guard = begin_event_test();
     common::init_test_env();
-    net_init(mock_callback, std::ptr::null_mut());
+    net_init(Some(mock_callback), std::ptr::null_mut());
 
     let id = net_create_socket();
     let srv = connect_echo(id).await;
@@ -267,7 +267,7 @@ async fn test_activity_rearms_timeout_after_firing() {
 async fn test_timeout_watcher_exits_when_peer_closes() {
     let _guard = begin_event_test();
     common::init_test_env();
-    net_init(mock_callback, std::ptr::null_mut());
+    net_init(Some(mock_callback), std::ptr::null_mut());
 
     // 只 accept 然后立刻关闭 → 客户端 reader 很快读到 EOF
     let (port, srv) = common::start_drop_server().await;
@@ -310,7 +310,7 @@ async fn test_timeout_watcher_exits_when_peer_closes() {
 async fn test_tls_handshake_timeout_reports_error() {
     let _guard = begin_event_test();
     common::init_test_env();
-    net_init(mock_callback, std::ptr::null_mut());
+    net_init(Some(mock_callback), std::ptr::null_mut());
 
     // 一个"只 accept、绝不说 TLS"的服务端：只建 TCP 连接，永远不回 ServerHello
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

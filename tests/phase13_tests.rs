@@ -70,7 +70,7 @@ RRCrVoDSEjzqDxfejQ==
 async fn test_unix_tls_connection() {
     init_test_env();
     clear_events();
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     let socket_path = format!("/tmp/rust_c_net_tls_{}_{}.sock", std::process::id(), rand::random::<u32>());
     if std::path::Path::new(&socket_path).exists() {
@@ -140,7 +140,7 @@ async fn test_unix_tls_connection() {
 async fn test_advanced_inspection_tcp() {
     init_test_env();
     clear_events();
-    net_init(mock_callback, ptr::null_mut());
+    net_init(Some(mock_callback), ptr::null_mut());
 
     // 1. Connect to a public server (e.g. google.com)
     let id = net_create_socket();
