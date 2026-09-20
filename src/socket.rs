@@ -25,6 +25,21 @@ use crate::types::{
 };
 
 // -----------------------------------------------------------------------------
+// 读缓冲大小（R-L2）
+// -----------------------------------------------------------------------------
+
+/// 每条连接的读缓冲大小。
+///
+/// 这个值**随连接数线性放大**：它是 reader future 状态的一部分，随任务一起分配在堆上，
+/// 一条连接一份。原先是 64KB —— 一万条连接就是 640MB（且每读一次就把整块 64KB
+/// 都摸一遍，页是实打实提交了的）；降到 16KB 后是 160MB。
+///
+/// 吞吐影响可忽略：read 次数变多，但 syscall 与后续处理主导耗时（实测见
+/// `packages/docs/nitro_net_bugfix_plan.md` 的 Task 30）。16KB 也仍然是
+/// 典型 TCP 窗口与 TLS 记录大小的整数倍，不会把大块读拆成碎片。
+pub const READ_BUFFER_SIZE: usize = 16 * 1024;
+
+// -----------------------------------------------------------------------------
 // Node.js 风格的错误格式化
 // -----------------------------------------------------------------------------
 
@@ -482,7 +497,7 @@ pub fn spawn_socket_tasks_with_channels(
     get_runtime().spawn(async move {
         debug!("Socket {} reader task started", reader_id);
         pause_rx.mark_changed();
-        let mut buf = [0u8; 65536];
+        let mut buf = [0u8; READ_BUFFER_SIZE];
         loop {
             let current_paused = *pause_rx.borrow();
             if current_paused {

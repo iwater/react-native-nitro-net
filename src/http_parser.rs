@@ -3,6 +3,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 
 const MAX_READ_CHUNK: usize = 256 * 1024;
 
@@ -440,7 +441,13 @@ pub struct ParsedMessage {
 pub struct HttpParserState {
     pub parser: HttpParser,
     /// Queue of parsed messages (JSON metadata, Body bytes) waiting to be returned
-    pub pending_messages: Vec<(String, Vec<u8>)>,
+    ///
+    /// FIFO：只从**头部**取（R-L9）。原来是 `Vec` + `remove(0)`，每次取都要把剩余元素
+    /// 整体前移；换成 `VecDeque` 后取头部是 O(1)。
+    /// ⚠️ 收益是**常数级**：这个队列的长度受"一次 feed 能解析出几条消息"限制（pipeline
+    /// 场景最多几十条），`remove(0)` 的 memcpy 也就是几十个指针 —— 改成 VecDeque
+    /// 是为了不再留一个明显写错数据结构的点，不是因为它能提速。
+    pub pending_messages: VecDeque<(String, Vec<u8>)>,
     /// Last body removed from the queue, temporarily held for C++ retrieval
     pub last_body: Option<Vec<u8>>,
 }
@@ -449,7 +456,7 @@ impl HttpParserState {
     pub fn new(mode: ParserMode) -> Self {
         Self {
             parser: HttpParser::new(mode),
-            pending_messages: Vec::new(),
+            pending_messages: VecDeque::new(),
             last_body: None,
         }
     }

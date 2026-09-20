@@ -1369,7 +1369,7 @@ pub extern "C" fn net_http_parser_feed(id: u32, data: *const u8, len: usize, buf
                 Ok(Some(msg)) => {
                     let body = msg.body.clone();
                     if let Ok(json) = serde_json::to_string(&msg) {
-                        state.pending_messages.push((json, body));
+                        state.pending_messages.push_back((json, body));
                     }
                 }
                 Ok(None) => break,
@@ -1377,7 +1377,7 @@ pub extern "C" fn net_http_parser_feed(id: u32, data: *const u8, len: usize, buf
                     // 清掉坏数据，避免下一次 feed 再次撞上同一段缓冲
                     state.parser.buf.clear();
                     // 复用既有 `ERROR:` 前缀约定，C++/TS 无需新协议
-                    state.pending_messages.push((format!("ERROR:{}", e), Vec::new()));
+                    state.pending_messages.push_back((format!("ERROR:{}", e), Vec::new()));
                     break;
                 }
             }
@@ -1385,10 +1385,10 @@ pub extern "C" fn net_http_parser_feed(id: u32, data: *const u8, len: usize, buf
         
         // Return the first pending message
         if !state.pending_messages.is_empty() {
-            let (json, _) = &state.pending_messages[0];
+            let (json, _) = state.pending_messages.front().expect("checked non-empty");
             let s_len = json.len();
             if !buf.is_null() && buf_len >= s_len + 1 {
-                let (json, body) = state.pending_messages.remove(0);
+                let (json, body) = state.pending_messages.pop_front().expect("checked non-empty");
                 state.last_body = Some(body);
                 unsafe {
                     std::ptr::copy_nonoverlapping(json.as_ptr() as *const c_char, buf, s_len);
