@@ -1,6 +1,7 @@
 use rust_c_net::{
     net_init, net_create_socket, net_create_server, net_create_secure_context,
     net_get_ephemeral_key_info, net_get_shared_sigalgs,
+    net_connect_tls, net_listen_tls, net_get_server_local_address,
     net_close
 };
 use std::ffi::CString;
@@ -132,40 +133,78 @@ async fn test_unix_tls_connection() {
     let _ = std::fs::remove_file(&socket_path);
 }
 
-/// 依赖公网（连 google.com:443），实测 10 次跑挂 2 次，因此默认不跑：
-/// `cargo test --test phase13_tests -- --ignored` 手动执行。
-/// 本地等价覆盖见 `test_unix_tls_connection`（同样断言 ephemeral_key_info / shared_sigalgs）。
-#[ignore = "requires public internet (google.com:443)"]
+/// **TCP 路径**的 `ephemeral_key_info` / `shared_sigalgs` 检查。
+///
+/// 以前这条用例连 `google.com:443`，实测 10 次挂 2 次（DNS / 连接超时）而被 `#[ignore]`
+/// —— 后果不是"少跑一条"，而是 **TCP 路径的检查在默认运行里根本没跑**：
+/// 默认只有 `test_unix_tls_connection` 在兜，而那是 unix socket 路径。
+/// 现在改成本地自签 TLS server，不再依赖公网。
+///
+/// 起 server 的模式照抄 `tls_tests.rs::test_tls_metadata_inspection`：
+/// `net_create_server` + `net_listen_tls(port = 0)`，再从
+/// `net_get_server_local_address` 取实际端口。
 #[tokio::test]
 async fn test_advanced_inspection_tcp() {
     init_test_env();
     clear_events();
     net_init(Some(mock_callback), ptr::null_mut());
 
-    // 1. Connect to a public server (e.g. google.com)
+    // 1. 本地自签 TLS server（复用 tests/cert.pem / key.pem fixture）
+    let cert_pem = include_str!("./cert.pem");
+    let key_pem = include_str!("./key.pem");
+    let cert_cstr = CString::new(cert_pem).unwrap();
+    let key_cstr = CString::new(key_pem).unwrap();
+    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    assert!(sc_id > 0, "Failed to create secure context");
+
+    let server_id = net_create_server();
+    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
+
+    let mut addr_buf = [0i8; 256];
+    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
+    let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
+    println!("Local TLS server listening on {}", addr_str);
+
+    // 2. 客户端连本地。自签证书 → reject_unauthorized = 0
     let id = net_create_socket();
-    let host = CString::new("google.com").unwrap();
-    let port = 443;
-    let sni = CString::new("google.com").unwrap();
-    
-    rust_c_net::net_connect_tls(id, host.as_ptr(), port, sni.as_ptr(), 0);
+    let host = CString::new("127.0.0.1").unwrap();
+    let sni = CString::new("localhost").unwrap();
+
+    net_connect_tls(id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
 
     let connect_evt = wait_for_event(id, EVENT_CONNECT, 5000).await;
-    assert!(connect_evt.is_some(), "Failed to connect to google.com");
+    assert!(connect_evt.is_some(), "Failed to connect to local TLS server");
 
-    // 2. Test getters
+    // 3. Test getters
     use std::ffi::CStr;
     let mut buf = [0i8; 256];
     net_get_ephemeral_key_info(id, buf.as_mut_ptr(), buf.len());
     let ephemeral = unsafe { CStr::from_ptr(buf.as_ptr()).to_string_lossy() };
-    println!("Google Ephemeral Key Info: {}", ephemeral);
+    println!("Ephemeral Key Info: {}", ephemeral);
 
     let mut buf2 = [0i8; 1024];
     net_get_shared_sigalgs(id, buf2.as_mut_ptr(), buf2.len());
     let sigalgs = unsafe { CStr::from_ptr(buf2.as_ptr()).to_string_lossy() };
-    println!("Google Shared Sigalgs: {}", sigalgs);
+    println!("Shared Sigalgs: {}", sigalgs);
 
-    assert!(!sigalgs.is_empty());
-    
+    // —— 断言 ——
+    // 公网版原本只断言 `sigalgs` 非空（`ephemeral` 只 println）。这里补上 ephemeral 的
+    // 非空断言：R4 的目的就是让 **TCP 路径**的这两个 getter 在默认运行里真被检查到，
+    // 只钉一个等于另一半仍然没覆盖。都只钉"非空"而不钉具体值：X25519 / 套件名取决于
+    // rustls 的默认 provider，钉死具体字符串会在升级时变成噪声失败。
+    //
+    // 本地实测值（2026-09-21）：ephemeral = "X25519"，sigalgs = "TLS13_AES_256_GCM_SHA384"。
+    //
+    // ⚠️⚠️ **`sigalgs` 这个 getter 的语义是错的，但本用例刻意照原样断言非空**——
+    // `socket.rs:305` 填进去的是 `session.negotiated_cipher_suite()`，也就是**协商出的
+    // 密码套件**，不是共享签名算法（后者 rustls 0.23 没有对等的公开 API）。
+    // 所以这个值必然非空、且与 `net_get_cipher` 同源。R4 只负责把用例搬回本地跑起来，
+    // **不**顺手改语义：改它需要产品决策（改名 / 改文档 / 找替代 API），已登记为遗留项。
+    // 后人看到 `TLS13_AES_256_GCM_SHA384` 别误以为"sigalgs 就该长这样"。
+    assert!(!ephemeral.is_empty(), "Ephemeral key info should not be empty");
+    assert!(!sigalgs.is_empty(), "Shared sigalgs should not be empty");
+
     net_close(id);
 }
