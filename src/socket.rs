@@ -396,6 +396,11 @@ pub fn spawn_socket_tasks(id: u32, stream: NetStream) {
 }
 
 /// Spawns background tasks with pre-created channels (used for server-accepted sockets)
+//
+// 9 个参数（阈值 7）：每类 channel 都是独立的一对 tx/rx，硬拆成 struct 只是把
+// 参数换成字段、调用点照样要全传一遍，可读性没有净收益。这是 FFI 邻接层的
+// 内部函数，不是公共 API —— 单点 allow，不放文件级。
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_socket_tasks_with_channels(
     id: u32,
     stream: NetStream,

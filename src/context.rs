@@ -212,3 +212,11 @@ impl SecureContext {
         *self.server_config.lock().unwrap() = None;
     }
 }
+
+// clippy::new_without_default：有 `pub fn new()` 就该有 `Default`，
+// 否则 `Default::default()` 拿不到这个类型。直接委托给 `new()`，两边不会漂移。
+impl Default for SecureContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}

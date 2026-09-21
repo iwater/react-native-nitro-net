@@ -217,7 +217,7 @@ impl HttpParser {
                 let status = res.code.ok_or("Missing status code")?;
                 let version = res.version.ok_or("Missing version")?;
                 
-                let is_info = status >= 100 && status < 200 && status != 101;
+                let is_info = (100..200).contains(&status) && status != 101;
                 // 204/304 按 RFC 9110 **不带 body**：304 的 Content-Length 描述的是被省略的
                 // 表示、204 也可能带上它，若照字面去等 body，响应永远不会 complete（R-M8）。
                 // HEAD 同样无 body，但解析器不知道请求方法 —— 那部分由 TS 客户端按方法判定。

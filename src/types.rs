@@ -51,15 +51,10 @@ unsafe impl Sync for SendPtr {}
 
 /// Runtime 配置结构
 #[repr(C)]
+// 全字段都是 0 值 → 手写 `impl Default` 会撞 clippy::derivable_impls。
+// 注：0 的语义就是"用默认值（CPU 核心数）"，与 derive 出来的 0 一致。
+#[derive(Default)]
 pub struct NetConfig {
     /// 工作线程数，0 表示使用默认值 (CPU 核心数)
     pub worker_threads: u32,
-}
-
-impl Default for NetConfig {
-    fn default() -> Self {
-        Self {
-            worker_threads: 0, // 0 = 使用默认值
-        }
-    }
 }

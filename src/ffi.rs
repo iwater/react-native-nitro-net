@@ -279,7 +279,7 @@ pub unsafe extern "C" fn net_get_authorization_error(id: u32, buf: *mut c_char, 
         let err_guard = ctx.verification_error.lock().unwrap();
         if let Some(err) = &*err_guard {
             let s_len = err.len();
-            if !buf.is_null() && len >= s_len + 1 {
+            if !buf.is_null() && len > s_len {
                 unsafe {
                     std::ptr::copy_nonoverlapping(err.as_ptr() as *const c_char, buf, s_len);
                     *buf.add(s_len) = 0;
@@ -367,24 +367,26 @@ pub unsafe extern "C" fn net_secure_context_set_cert_key(sc_id: u32, cert_pem: *
             .collect();
     }
 
-    // Try decryption if passphrase is provided and no keys found yet
-    // 注：本块内 passphrase_str 不会被重新赋值，因此下面的 unwrap 由第 318 行的
-    // is_some() 守卫保证安全（不是可达 panic 点）。
-    if keys.is_empty() && passphrase_str.is_some() {
-        use pkcs8::EncryptedPrivateKeyInfo;
+    // Try decryption if passphrase is provided and no keys found yet.
+    // 用 `if let` 绑定而不是 `is_some()` + `unwrap()`：后者要靠"两处判断不会漂移"
+    // 这个隐含前提才成立（clippy::unnecessary_unwrap）。
+    if keys.is_empty() {
+        if let Some(passphrase) = passphrase_str.as_ref() {
+            use pkcs8::EncryptedPrivateKeyInfo;
 
-        let footer = "-----END ENCRYPTED PRIVATE KEY-----";
-        let header = "-----BEGIN ENCRYPTED PRIVATE KEY-----";
-        if let Some(start) = key_str.find(header) {
-            if let Some(end_offset) = key_str[start..].find(footer) {
-                let end = start + end_offset + footer.len();
-                if let Some(pem_block) = key_str.get(start..end) {
-                    let mut cursor = Cursor::new(pem_block.as_bytes());
-                    for item in rustls_pemfile::read_all(&mut cursor).flatten() {
-                        if let rustls_pemfile::Item::Pkcs8Key(data) = item {
-                            if let Ok(encrypted_info) = EncryptedPrivateKeyInfo::try_from(data.secret_pkcs8_der()) {
-                                if let Ok(decrypted_key) = encrypted_info.decrypt(passphrase_str.as_ref().unwrap().as_ref()) {
-                                    keys.push(PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(decrypted_key.as_bytes().to_vec())));
+            let footer = "-----END ENCRYPTED PRIVATE KEY-----";
+            let header = "-----BEGIN ENCRYPTED PRIVATE KEY-----";
+            if let Some(start) = key_str.find(header) {
+                if let Some(end_offset) = key_str[start..].find(footer) {
+                    let end = start + end_offset + footer.len();
+                    if let Some(pem_block) = key_str.get(start..end) {
+                        let mut cursor = Cursor::new(pem_block.as_bytes());
+                        for item in rustls_pemfile::read_all(&mut cursor).flatten() {
+                            if let rustls_pemfile::Item::Pkcs8Key(data) = item {
+                                if let Ok(encrypted_info) = EncryptedPrivateKeyInfo::try_from(data.secret_pkcs8_der()) {
+                                    if let Ok(decrypted_key) = encrypted_info.decrypt(passphrase.as_ref()) {
+                                        keys.push(PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(decrypted_key.as_bytes().to_vec())));
+                                    }
                                 }
                             }
                         }
@@ -843,7 +845,7 @@ pub unsafe extern "C" fn net_get_local_address(id: u32, buf: *mut c_char, len: u
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         let s = &ctx.local_addr;
         let s_len = s.len();
-        if !buf.is_null() && len >= s_len + 1 {
+        if !buf.is_null() && len > s_len {
             unsafe {
                 std::ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, buf, s_len);
                 *buf.add(s_len) = 0;
@@ -863,7 +865,7 @@ pub unsafe extern "C" fn net_get_remote_address(id: u32, buf: *mut c_char, len: 
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         let s = &ctx.remote_addr;
         let s_len = s.len();
-        if !buf.is_null() && len >= s_len + 1 {
+        if !buf.is_null() && len > s_len {
             unsafe {
                 std::ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, buf, s_len);
                 *buf.add(s_len) = 0;
@@ -883,7 +885,7 @@ pub unsafe extern "C" fn net_get_server_local_address(id: u32, buf: *mut c_char,
     if let Some(ctx) = SERVER_MAP.get(&id) {
         let s = &ctx.local_addr;
         let s_len = s.len();
-        if !buf.is_null() && len >= s_len + 1 {
+        if !buf.is_null() && len > s_len {
             unsafe {
                 std::ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, buf, s_len);
                 *buf.add(s_len) = 0;
@@ -904,7 +906,7 @@ pub unsafe extern "C" fn net_get_protocol(id: u32, buf: *mut c_char, len: usize)
         let protocol_guard = ctx.protocol.lock().unwrap();
         if let Some(protocol) = &*protocol_guard {
             let s_len = protocol.len();
-            if !buf.is_null() && len >= s_len + 1 {
+            if !buf.is_null() && len > s_len {
                 unsafe {
                     std::ptr::copy_nonoverlapping(protocol.as_ptr() as *const c_char, buf, s_len);
                     *buf.add(s_len) = 0;
@@ -926,7 +928,7 @@ pub unsafe extern "C" fn net_get_cipher(id: u32, buf: *mut c_char, len: usize) -
         let cipher_guard = ctx.cipher.lock().unwrap();
         if let Some(cipher) = &*cipher_guard {
             let s_len = cipher.len();
-            if !buf.is_null() && len >= s_len + 1 {
+            if !buf.is_null() && len > s_len {
                 unsafe {
                     std::ptr::copy_nonoverlapping(cipher.as_ptr() as *const c_char, buf, s_len);
                     *buf.add(s_len) = 0;
@@ -948,7 +950,7 @@ pub unsafe extern "C" fn net_get_alpn(id: u32, buf: *mut c_char, len: usize) -> 
         let alpn_guard = ctx.alpn.lock().unwrap();
         if let Some(alpn) = &*alpn_guard {
             let s_len = alpn.len();
-            if !buf.is_null() && len >= s_len + 1 {
+            if !buf.is_null() && len > s_len {
                 unsafe {
                     std::ptr::copy_nonoverlapping(alpn.as_ptr() as *const c_char, buf, s_len);
                     *buf.add(s_len) = 0;
@@ -1028,12 +1030,12 @@ pub unsafe extern "C" fn net_get_peer_certificate_json(id: u32, buf: *mut c_char
                         fingerprint256: fingerprint256.as_bytes().chunks(2)
                             .map(|c| std::str::from_utf8(c).unwrap())
                             .collect::<Vec<_>>().join(":"),
-                        serial_number: serial_number,
+                        serial_number,
                     };
 
                     if let Ok(json) = serde_json::to_string(&info) {
                         let s_len = json.len();
-                        if !buf.is_null() && len >= s_len + 1 {
+                        if !buf.is_null() && len > s_len {
                             unsafe {
                                 std::ptr::copy_nonoverlapping(json.as_ptr() as *const c_char, buf, s_len);
                                 *buf.add(s_len) = 0;
@@ -1070,7 +1072,7 @@ pub unsafe extern "C" fn net_get_ciphers(buf: *mut c_char, len: usize) -> usize 
     ];
     let s = ciphers.join(":");
     let s_len = s.len();
-    if !buf.is_null() && len >= s_len + 1 {
+    if !buf.is_null() && len > s_len {
         unsafe {
             std::ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, buf, s_len);
             *buf.add(s_len) = 0;
@@ -1455,7 +1457,7 @@ pub unsafe extern "C" fn net_get_ephemeral_key_info(id: u32, buf: *mut c_char, l
         let key_guard = ctx.ephemeral_key_info.lock().unwrap();
         if let Some(info) = &*key_guard {
             let s_len = info.len();
-            if !buf.is_null() && len >= s_len + 1 {
+            if !buf.is_null() && len > s_len {
                 unsafe {
                     std::ptr::copy_nonoverlapping(info.as_ptr() as *const c_char, buf, s_len);
                     *buf.add(s_len) = 0;
@@ -1477,7 +1479,7 @@ pub unsafe extern "C" fn net_get_shared_sigalgs(id: u32, buf: *mut c_char, len: 
         let sig_guard = ctx.shared_sigalgs.lock().unwrap();
         if let Some(sig) = &*sig_guard {
             let s_len = sig.len();
-            if !buf.is_null() && len >= s_len + 1 {
+            if !buf.is_null() && len > s_len {
                 unsafe {
                     std::ptr::copy_nonoverlapping(sig.as_ptr() as *const c_char, buf, s_len);
                     *buf.add(s_len) = 0;
@@ -1543,7 +1545,7 @@ pub unsafe extern "C" fn net_http_parser_feed(id: u32, data: *const u8, len: usi
         if !state.pending_messages.is_empty() {
             let (json, _) = state.pending_messages.front().expect("checked non-empty");
             let s_len = json.len();
-            if !buf.is_null() && buf_len >= s_len + 1 {
+            if !buf.is_null() && buf_len > s_len {
                 let (json, body) = state.pending_messages.pop_front().expect("checked non-empty");
                 state.last_body = Some(body);
                 unsafe {
@@ -1726,13 +1728,13 @@ pub unsafe extern "C" fn net_get_interfaces(buf: *mut c_char, len: usize) -> usi
                     internal,
                 },
             };
-            map.entry(name).or_insert_with(Vec::new).push(entry);
+            map.entry(name).or_default().push(entry);
         }
     }
 
     if let Ok(json) = serde_json::to_string(&map) {
         let s_len = json.len();
-        if !buf.is_null() && len >= s_len + 1 {
+        if !buf.is_null() && len > s_len {
             unsafe {
                 std::ptr::copy_nonoverlapping(json.as_ptr() as *const c_char, buf, s_len);
                 *buf.add(s_len) = 0;

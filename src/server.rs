@@ -165,7 +165,7 @@ pub async fn handle_server_listen(
                 }
             }
 
-            emit_event(id, NET_EVENT_CONNECTION, format!("success").as_bytes()); // Signal listening started
+            emit_event(id, NET_EVENT_CONNECTION, "success".as_bytes()); // Signal listening started
 
             loop {
                 if let Some(ctx) = SERVER_MAP.get(&id) {
@@ -477,7 +477,7 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32, sec
 
                                                     let shared_stream = crate::stream::SharedServerTlsStream::<tokio::net::UnixStream>::new(tls_stream);
 
-                                                    if let Some(mut ctx) = SOCKET_MAP.get_mut(&client_id) {
+                                                    if let Some(ctx) = SOCKET_MAP.get_mut(&client_id) {
                                                         *ctx.protocol.lock().unwrap() = Some(protocol);
                                                         *ctx.cipher.lock().unwrap() = Some(cipher);
                                                         *ctx.alpn.lock().unwrap() = alpn;

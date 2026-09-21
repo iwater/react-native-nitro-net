@@ -92,7 +92,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for SharedClientTlsStream<IO>
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::other("Poisoned mutex"))?;
         Pin::new(&mut *guard).poll_read(cx, buf)
     }
 }
@@ -103,17 +103,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SharedClientTlsStream<IO
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::other("Poisoned mutex"))?;
         Pin::new(&mut *guard).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::other("Poisoned mutex"))?;
         Pin::new(&mut *guard).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::other("Poisoned mutex"))?;
         Pin::new(&mut *guard).poll_shutdown(cx)
     }
 }
@@ -185,7 +185,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for SharedServerTlsStream<IO>
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::other("Poisoned mutex"))?;
         Pin::new(&mut *guard).poll_read(cx, buf)
     }
 }
@@ -196,17 +196,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SharedServerTlsStream<IO
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::other("Poisoned mutex"))?;
         Pin::new(&mut *guard).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::other("Poisoned mutex"))?;
         Pin::new(&mut *guard).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let mut guard = self.inner.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Poisoned mutex"))?;
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::other("Poisoned mutex"))?;
         Pin::new(&mut *guard).poll_shutdown(cx)
     }
 }
