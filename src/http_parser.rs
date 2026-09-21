@@ -139,7 +139,21 @@ impl HttpParser {
                 let path = req.path.ok_or("Missing path")?.to_string();
                 let version = req.version.ok_or("Missing version")?;
                 let is_connect = method.to_uppercase() == "CONNECT";
-                
+                // RFC 9110 §7.8 的升级请求：**同时**带 `Upgrade` 头和 `Connection: upgrade`。
+                // Node v22.22.2 实测就是这个判定（缺任一个都走普通请求）：
+                //   Upgrade + Connection: Upgrade          → 'upgrade' 事件，head=尾随字节
+                //   Upgrade + Connection: keep-alive       → 普通请求
+                //   只有 Upgrade 头 / 只有 Connection: Upgrade → 普通请求
+                // 比上层 TS 的判定**更严**（TS 只看 `headers['upgrade']`）→ 缺
+                // `Connection: upgrade` 的畸形请求 head 会是空的，但这样才不会误吃
+                // 流水线里的下一条报文。
+                let is_upgrade = parsed_headers.contains_key("upgrade")
+                    && parsed_headers
+                        .get("connection")
+                        .and_then(|v| v.as_str())
+                        .map(|v| v.to_lowercase().contains("upgrade"))
+                        .unwrap_or(false);
+
                 let message = ParsedMessage {
                     method: Some(method),
                     path: Some(path),
@@ -166,16 +180,15 @@ impl HttpParser {
                     // 未消费的字节必须交出去 —— 它在 Node 里就是 `'connect'` 事件的
                     // `head` 参数。不交的话会永远滞留在本 parser 的 `buf` 里：
                     // `feed()` 只 drain 掉请求头那 `amt` 字节，而 `reset()` 不清 buf，
-                    // 于是这批字节既拿不到也**不报错**（静默丢失，R5）。
+                    // 于是这批字节既拿不到也**不报错**（静默丢失，R5/R7）。
                     //
                     // 这里借用既有的 `body` 通道把它带出去（C++/TS 已经在读
                     // `result.body`），于是不需要新增 FFI、不需要动 cbindgen / nitrogen。
-                    // 对 CONNECT 而言"body"与"head"本就是同一批字节。
+                    // 对 CONNECT / 升级请求而言"body"与"head"本就是同一批字节。
                     //
-                    // ⚠️ **只对 CONNECT 做**：普通「无 body」请求后面的字节很可能是
-                    // 流水线里的下一条报文，抽干 buf 会把它吃掉。Upgrade 同理
-                    // （本函数拿不到"上层是否真要走 upgrade"的信息），留待后续。
-                    if is_connect {
+                    // ⚠️ **只对这两种做**：普通「无 body」请求后面的字节很可能是
+                    // 流水线里的下一条报文，抽干 buf 会把它吃掉。
+                    if is_connect || is_upgrade {
                         final_msg.body = self.buf.drain(..).collect();
                     }
                     self.reset();
