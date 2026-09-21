@@ -162,6 +162,22 @@ impl HttpParser {
                 let mut final_msg = message;
                 if self.expected_body_len == Some(0) && !self.is_chunked {
                     final_msg.complete = true;
+                    // CONNECT 之后是**不透明隧道字节流**，不再是 HTTP 报文。切分点之后
+                    // 未消费的字节必须交出去 —— 它在 Node 里就是 `'connect'` 事件的
+                    // `head` 参数。不交的话会永远滞留在本 parser 的 `buf` 里：
+                    // `feed()` 只 drain 掉请求头那 `amt` 字节，而 `reset()` 不清 buf，
+                    // 于是这批字节既拿不到也**不报错**（静默丢失，R5）。
+                    //
+                    // 这里借用既有的 `body` 通道把它带出去（C++/TS 已经在读
+                    // `result.body`），于是不需要新增 FFI、不需要动 cbindgen / nitrogen。
+                    // 对 CONNECT 而言"body"与"head"本就是同一批字节。
+                    //
+                    // ⚠️ **只对 CONNECT 做**：普通「无 body」请求后面的字节很可能是
+                    // 流水线里的下一条报文，抽干 buf 会把它吃掉。Upgrade 同理
+                    // （本函数拿不到"上层是否真要走 upgrade"的信息），留待后续。
+                    if is_connect {
+                        final_msg.body = self.buf.drain(..).collect();
+                    }
                     self.reset();
                 }
 
