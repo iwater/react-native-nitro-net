@@ -90,18 +90,18 @@ async fn test_sni_dynamic_resolution() {
     clear_events();
 
     // 1. Initialize
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()) };
 
     // 2. Create Secure Context with default cert (localhost)
     let cert_cstr = CString::new(LOCALHOST_CERT).unwrap();
     let key_cstr = CString::new(TEST_KEY).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    let sc_id = unsafe { net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()) };
     assert!(sc_id > 0, "Failed to create secure context");
 
     // 3. Add SNI context for test.local
     let hostname = CString::new("test.local").unwrap();
     let sni_cert_cstr = CString::new(TEST_LOCAL_CERT).unwrap();
-    net_secure_context_add_context(sc_id, hostname.as_ptr(), sni_cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    unsafe { net_secure_context_add_context(sc_id, hostname.as_ptr(), sni_cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()); }
 
     // 4. Start TLS Server
     let server_id = net_create_server();
@@ -109,7 +109,7 @@ async fn test_sni_dynamic_resolution() {
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
-    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len()); }
     let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
     let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
 
@@ -117,12 +117,12 @@ async fn test_sni_dynamic_resolution() {
     let client1_id = net_create_socket();
     let host = CString::new("127.0.0.1").unwrap();
     let sni_lh = CString::new("localhost").unwrap();
-    net_connect_tls(client1_id, host.as_ptr(), port as i32, sni_lh.as_ptr(), 0);
+    unsafe { net_connect_tls(client1_id, host.as_ptr(), port as i32, sni_lh.as_ptr(), 0); }
     wait_for_event(client1_id, common::EVENT_CONNECT, 2000).await;
     net_resume(client1_id);
 
     let mut json_buf = [0i8; 8192];
-    net_get_peer_certificate_json(client1_id, json_buf.as_mut_ptr(), json_buf.len());
+    unsafe { net_get_peer_certificate_json(client1_id, json_buf.as_mut_ptr(), json_buf.len()); }
     let json_str1 = unsafe { CStr::from_ptr(json_buf.as_ptr()).to_string_lossy() };
     let info1: serde_json::Value = serde_json::from_str(&json_str1).unwrap();
     let cn1 = info1["subject"]["CN"].as_str().unwrap();
@@ -132,11 +132,11 @@ async fn test_sni_dynamic_resolution() {
     // 6. Connect Client 2 to 'test.local' (should get SNI cert)
     let client2_id = net_create_socket();
     let sni_test = CString::new("test.local").unwrap();
-    net_connect_tls(client2_id, host.as_ptr(), port as i32, sni_test.as_ptr(), 0);
+    unsafe { net_connect_tls(client2_id, host.as_ptr(), port as i32, sni_test.as_ptr(), 0); }
     wait_for_event(client2_id, common::EVENT_CONNECT, 2000).await;
     net_resume(client2_id);
 
-    net_get_peer_certificate_json(client2_id, json_buf.as_mut_ptr(), json_buf.len());
+    unsafe { net_get_peer_certificate_json(client2_id, json_buf.as_mut_ptr(), json_buf.len()); }
     let json_str2 = unsafe { CStr::from_ptr(json_buf.as_ptr()).to_string_lossy() };
     let info2: serde_json::Value = serde_json::from_str(&json_str2).unwrap();
     let cn2 = info2["subject"]["CN"].as_str().unwrap();
@@ -151,18 +151,18 @@ async fn test_sni_fallback_to_default() {
     init_test_env();
     clear_events();
 
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()); }
 
     let cert_cstr = CString::new(LOCALHOST_CERT).unwrap();
     let key_cstr = CString::new(TEST_KEY).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    let sc_id = unsafe { net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()) };
 
     let server_id = net_create_server();
     net_listen_tls(server_id, 0, 128, false, false, sc_id);
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
-    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len()); }
     let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
     let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
 
@@ -170,12 +170,12 @@ async fn test_sni_fallback_to_default() {
     let client_id = net_create_socket();
     let host = CString::new("127.0.0.1").unwrap();
     let sni_unknown = CString::new("unknown.site").unwrap();
-    net_connect_tls(client_id, host.as_ptr(), port as i32, sni_unknown.as_ptr(), 0);
+    unsafe { net_connect_tls(client_id, host.as_ptr(), port as i32, sni_unknown.as_ptr(), 0); }
     wait_for_event(client_id, common::EVENT_CONNECT, 2000).await;
     net_resume(client_id);
 
     let mut json_buf = [0i8; 8192];
-    net_get_peer_certificate_json(client_id, json_buf.as_mut_ptr(), json_buf.len());
+    unsafe { net_get_peer_certificate_json(client_id, json_buf.as_mut_ptr(), json_buf.len()); }
     let json_str = unsafe { CStr::from_ptr(json_buf.as_ptr()).to_string_lossy() };
     let info: serde_json::Value = serde_json::from_str(&json_str).unwrap();
     let cn = info["subject"]["CN"].as_str().unwrap();

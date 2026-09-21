@@ -110,7 +110,7 @@ fn test_ffi_http_parser() {
     let data = b"GET /ffi HTTP/1.1\r\nHost: ffi\r\n\r\n";
     let mut buf = [0 as c_char; 1024];
     
-    let res = net_http_parser_feed(id, data.as_ptr(), data.len(), buf.as_mut_ptr(), buf.len());
+    let res = unsafe { net_http_parser_feed(id, data.as_ptr(), data.len(), buf.as_mut_ptr(), buf.len()) };
     assert!(res > 0);
     
     let json_str = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap() };
@@ -129,13 +129,13 @@ fn test_ffi_http_parser_buffer_too_small() {
     let data = b"GET /too_long_path_for_small_buffer HTTP/1.1\r\n\r\n";
     let mut buf = [0 as c_char; 10]; // Very small buffer
     
-    let res = net_http_parser_feed(id, data.as_ptr(), data.len(), buf.as_mut_ptr(), buf.len());
+    let res = unsafe { net_http_parser_feed(id, data.as_ptr(), data.len(), buf.as_mut_ptr(), buf.len()) };
     // Should return negative required size
     assert!(res < 0 && res != -1 && res != -2 && res != -3);
     
     let required_size = (-res) as usize;
     let mut large_buf = vec![0 as c_char; required_size + 1];
-    let res2 = net_http_parser_feed(id, data.as_ptr(), data.len(), large_buf.as_mut_ptr(), large_buf.len());
+    let res2 = unsafe { net_http_parser_feed(id, data.as_ptr(), data.len(), large_buf.as_mut_ptr(), large_buf.len()) };
     assert!(res2 > 0);
 
     net_http_parser_destroy(id);
@@ -160,7 +160,7 @@ fn test_ffi_http_parser_destroy() {
     // Attempting to feed to a destroyed parser should return -3
     let data = b"GET / HTTP/1.1\r\n\r\n";
     let mut buf = [0 as c_char; 1024];
-    let res = net_http_parser_feed(id, data.as_ptr(), data.len(), buf.as_mut_ptr(), buf.len());
+    let res = unsafe { net_http_parser_feed(id, data.as_ptr(), data.len(), buf.as_mut_ptr(), buf.len()) };
     assert_eq!(res, -3);
 }
 
@@ -231,7 +231,7 @@ fn test_ffi_parser_error_propagated_and_recovers() {
     req.push_str("\r\n");
 
     let mut buf = [0 as c_char; 8192];
-    let res = net_http_parser_feed(id, req.as_ptr(), req.len(), buf.as_mut_ptr(), buf.len());
+    let res = unsafe { net_http_parser_feed(id, req.as_ptr(), req.len(), buf.as_mut_ptr(), buf.len()) };
     assert!(
         res > 0,
         "解析失败应以 metadata 形式返回，而不是被吞掉（got {}）",
@@ -246,7 +246,7 @@ fn test_ffi_parser_error_propagated_and_recovers() {
 
     // 坏数据已被清空：紧接着喂一个正常请求应当能正常解析
     let ok = b"GET /after HTTP/1.1\r\nHost: x\r\n\r\n";
-    let res2 = net_http_parser_feed(id, ok.as_ptr(), ok.len(), buf.as_mut_ptr(), buf.len());
+    let res2 = unsafe { net_http_parser_feed(id, ok.as_ptr(), ok.len(), buf.as_mut_ptr(), buf.len()) };
     assert!(
         res2 > 0,
         "缓冲区应已被清空，正常请求应可继续解析（got {}）",
@@ -332,7 +332,7 @@ fn test_ffi_duplicate_set_cookie_json_array() {
     let data = b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 0\r\n\r\n";
     let mut buf = [0 as c_char; 4096];
 
-    let res = net_http_parser_feed(id, data.as_ptr(), data.len(), buf.as_mut_ptr(), buf.len());
+    let res = unsafe { net_http_parser_feed(id, data.as_ptr(), data.len(), buf.as_mut_ptr(), buf.len()) };
     assert!(res > 0, "feed should emit a message (got {})", res);
 
     let json_str = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap() };

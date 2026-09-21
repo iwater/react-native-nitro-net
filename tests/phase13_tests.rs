@@ -71,7 +71,7 @@ RRCrVoDSEjzqDxfejQ==
 async fn test_unix_tls_connection() {
     init_test_env();
     clear_events();
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()); }
 
     let socket_path = format!("/tmp/rust_c_net_tls_{}_{}.sock", std::process::id(), rand::random::<u32>());
     if std::path::Path::new(&socket_path).exists() {
@@ -81,7 +81,7 @@ async fn test_unix_tls_connection() {
     // 1. Create Secure Context
     let cert_cstr = CString::new(TEST_CERT).unwrap();
     let key_cstr = CString::new(TEST_KEY).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    let sc_id = unsafe { net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()) };
 
     // 2. Start Unix TLS Server (Manual for test purposes)
     use tokio::net::UnixListener;
@@ -108,7 +108,7 @@ async fn test_unix_tls_connection() {
     let client_id = net_create_socket();
     let path_cstr = CString::new(socket_path.clone()).unwrap();
     let host_cstr = CString::new("localhost").unwrap();
-    net_connect_unix_tls(client_id, path_cstr.as_ptr(), host_cstr.as_ptr(), 0);
+    unsafe { net_connect_unix_tls(client_id, path_cstr.as_ptr(), host_cstr.as_ptr(), 0); }
 
     // 4. Verification
     let connect_evt = wait_for_event(client_id, EVENT_CONNECT, 2000).await;
@@ -117,14 +117,14 @@ async fn test_unix_tls_connection() {
     // 5. Advanced Inspection
     use std::ffi::CStr;
     let mut ephemeral_buf = [0i8; 256];
-    let len = net_get_ephemeral_key_info(client_id, ephemeral_buf.as_mut_ptr(), ephemeral_buf.len());
+    let len = unsafe { net_get_ephemeral_key_info(client_id, ephemeral_buf.as_mut_ptr(), ephemeral_buf.len()) };
     let ephemeral_str = unsafe { CStr::from_ptr(ephemeral_buf.as_ptr()).to_string_lossy() };
     println!("Ephemeral Key Info: {}", ephemeral_str);
     // Since it's a local connection with RSA keys (from TEST_KEY), it might not have DH ephemeral?
     // Actually rustls 0.21 prefers ECDHE.
 
     let mut sigalgs_buf = [0i8; 1024];
-    let len2 = net_get_shared_sigalgs(client_id, sigalgs_buf.as_mut_ptr(), sigalgs_buf.len());
+    let len2 = unsafe { net_get_shared_sigalgs(client_id, sigalgs_buf.as_mut_ptr(), sigalgs_buf.len()) };
     let sigalgs_str = unsafe { CStr::from_ptr(sigalgs_buf.as_ptr()).to_string_lossy() };
     println!("Shared Sigalgs: {}", sigalgs_str);
     assert!(!sigalgs_str.is_empty(), "Shared sigalgs should not be empty");
@@ -147,14 +147,14 @@ async fn test_unix_tls_connection() {
 async fn test_advanced_inspection_tcp() {
     init_test_env();
     clear_events();
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()); }
 
     // 1. 本地自签 TLS server（复用 tests/cert.pem / key.pem fixture）
     let cert_pem = include_str!("./cert.pem");
     let key_pem = include_str!("./key.pem");
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    let sc_id = unsafe { net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()) };
     assert!(sc_id > 0, "Failed to create secure context");
 
     let server_id = net_create_server();
@@ -162,7 +162,7 @@ async fn test_advanced_inspection_tcp() {
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
 
     let mut addr_buf = [0i8; 256];
-    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len()); }
     let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
     let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
     println!("Local TLS server listening on {}", addr_str);
@@ -172,7 +172,7 @@ async fn test_advanced_inspection_tcp() {
     let host = CString::new("127.0.0.1").unwrap();
     let sni = CString::new("localhost").unwrap();
 
-    net_connect_tls(id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    unsafe { net_connect_tls(id, host.as_ptr(), port as i32, sni.as_ptr(), 0); }
 
     let connect_evt = wait_for_event(id, EVENT_CONNECT, 5000).await;
     assert!(connect_evt.is_some(), "Failed to connect to local TLS server");
@@ -180,12 +180,12 @@ async fn test_advanced_inspection_tcp() {
     // 3. Test getters
     use std::ffi::CStr;
     let mut buf = [0i8; 256];
-    net_get_ephemeral_key_info(id, buf.as_mut_ptr(), buf.len());
+    unsafe { net_get_ephemeral_key_info(id, buf.as_mut_ptr(), buf.len()); }
     let ephemeral = unsafe { CStr::from_ptr(buf.as_ptr()).to_string_lossy() };
     println!("Ephemeral Key Info: {}", ephemeral);
 
     let mut buf2 = [0i8; 1024];
-    net_get_shared_sigalgs(id, buf2.as_mut_ptr(), buf2.len());
+    unsafe { net_get_shared_sigalgs(id, buf2.as_mut_ptr(), buf2.len()); }
     let sigalgs = unsafe { CStr::from_ptr(buf2.as_ptr()).to_string_lossy() };
     println!("Shared Sigalgs: {}", sigalgs);
 

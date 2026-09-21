@@ -88,7 +88,7 @@ fn test_secure_context_manual_creation() {
     let cert_cstr = CString::new(LOCALHOST_CERT).unwrap();
     let key_cstr = CString::new(TEST_KEY).unwrap();
     
-    net_secure_context_set_cert_key(sc_id, cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    unsafe { net_secure_context_set_cert_key(sc_id, cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()); }
     
     // Check if it's in the map
     {
@@ -123,7 +123,7 @@ fn test_secure_context_add_ca() {
     let sc_id = net_secure_context_create();
     let ca_cstr = CString::new(LOCALHOST_CERT).unwrap(); // Use the same cert as CA
     
-    net_secure_context_add_ca(sc_id, ca_cstr.as_ptr());
+    unsafe { net_secure_context_add_ca(sc_id, ca_cstr.as_ptr()) };
     
     {
         let sc = SECURE_CONTEXT_MAP.get(&sc_id).unwrap();
@@ -140,7 +140,7 @@ fn test_secure_context_invalidation() {
     let cert_cstr = CString::new(LOCALHOST_CERT).unwrap();
     let key_cstr = CString::new(TEST_KEY).unwrap();
     
-    net_secure_context_set_cert_key(sc_id, cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    unsafe { net_secure_context_set_cert_key(sc_id, cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()); }
     
     {
         let sc = SECURE_CONTEXT_MAP.get(&sc_id).unwrap();
@@ -151,7 +151,7 @@ fn test_secure_context_invalidation() {
     // Adding context should invalidate cache
     let host_cstr = CString::new("example.com").unwrap();
     
-    net_secure_context_add_context(sc_id, host_cstr.as_ptr(), cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    unsafe { net_secure_context_add_context(sc_id, host_cstr.as_ptr(), cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()); }
     
     {
         let sc = SECURE_CONTEXT_MAP.get(&sc_id).unwrap();
@@ -175,7 +175,7 @@ MBQGCCqGSIb3DQMHBAiX78yX78yX7wSCA9A=
     let pass_cstr = CString::new("password").unwrap();
     
     // This will likely fail with the simplified key, but we check if the logic path is hit
-    net_secure_context_set_cert_key(sc_id, cert_cstr.as_ptr(), key_cstr.as_ptr(), pass_cstr.as_ptr());
+    unsafe { net_secure_context_set_cert_key(sc_id, cert_cstr.as_ptr(), key_cstr.as_ptr(), pass_cstr.as_ptr()) };
     
     // Since our implementation is currently a basic placeholder for decryption, 
     // we mostly verify it doesn't crash.
@@ -188,7 +188,7 @@ fn test_secure_context_pfx() {
     let pfx_data = [0u8; 10];
     let pass_cstr = CString::new("pass").unwrap();
     
-    net_secure_context_set_pfx(sc_id, pfx_data.as_ptr(), pfx_data.len(), pass_cstr.as_ptr());
+    unsafe { net_secure_context_set_pfx(sc_id, pfx_data.as_ptr(), pfx_data.len(), pass_cstr.as_ptr()); }
     // Verification of logging or side effects
 }
 
@@ -213,7 +213,7 @@ fn test_secure_context_unsupported_key_type_no_panic() {
     let key_cstr = CString::new(UNSUPPORTED_KEY_PEM).unwrap();
 
     // 不得 panic；应记录 error 日志后优雅返回
-    net_secure_context_set_cert_key(sc_id, cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    unsafe { net_secure_context_set_cert_key(sc_id, cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()) };
 
     // 优雅降级：不安装 resolver，也不留下半套证书状态
     let sc = SECURE_CONTEXT_MAP
@@ -260,7 +260,7 @@ fn test_secure_context_set_cert_key_hot_reload_updates_resolver() {
     let cert_b = CString::new(TEST_LOCAL_CERT).unwrap();
     let key = CString::new(TEST_KEY).unwrap();
 
-    net_secure_context_set_cert_key(sc_id, cert_a.as_ptr(), key.as_ptr(), ptr::null());
+    unsafe { net_secure_context_set_cert_key(sc_id, cert_a.as_ptr(), key.as_ptr(), ptr::null()); }
     let der_a = resolver_default_cert_der(sc_id);
     assert!(
         String::from_utf8_lossy(&der_a).contains("localhost"),
@@ -268,7 +268,7 @@ fn test_secure_context_set_cert_key_hot_reload_updates_resolver() {
     );
 
     // 第二次设置：resolver 已存在 → 必须走 set_default_cert，而不是跳过
-    net_secure_context_set_cert_key(sc_id, cert_b.as_ptr(), key.as_ptr(), ptr::null());
+    unsafe { net_secure_context_set_cert_key(sc_id, cert_b.as_ptr(), key.as_ptr(), ptr::null()) };
     let der_b = resolver_default_cert_der(sc_id);
 
     assert_ne!(

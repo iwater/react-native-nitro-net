@@ -26,7 +26,7 @@ use crate::socket::{
     handle_socket_connection, handle_tls_socket_connection,
 };
 use crate::server::{handle_server_listen};
-use crate::http_parser::{HttpParser, HttpParserState, ParserMode};
+use crate::http_parser::{HttpParserState, ParserMode};
 // 注意：`CallbackPtr` 这个别名在 FFI 签名里**刻意不用**（net_init 的参数是内联展开的
 // `Option<extern "C" fn(...)>`）。原因见 net_init 上的注释：cbindgen 不穿透 type
 // alias，写 `Option<CallbackPtr>` 会往 C++ 头文件里吐一个只有前向声明的 `struct Option`。
@@ -54,7 +54,11 @@ fn ensure_crypto_provider() {
 // `void net_init(Option<CallbackPtr>, ...)` + 一个只有前向声明的
 // `template<typename T> struct Option;` —— C++ 侧拿到不完整类型，编译不过。
 // 内联写开后 cbindgen 认得出来，生成的仍是 `void net_init(CallbackPtr, ...)`。
-pub extern "C" fn net_init(
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
+pub unsafe extern "C" fn net_init(
     callback: Option<extern "C" fn(u32, c_int, *const u8, usize, *mut c_void)>,
     context: *mut c_void,
 ) {
@@ -92,8 +96,12 @@ pub extern "C" fn net_init(
 ///
 /// Note: This function must be called before any other net_* functions,
 /// otherwise the configuration will not take effect.
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_init_with_config(
+pub unsafe extern "C" fn net_init_with_config(
     callback: Option<extern "C" fn(u32, c_int, *const u8, usize, *mut c_void)>,
     context: *mut c_void,
     worker_threads: u32,
@@ -175,8 +183,12 @@ pub extern "C" fn net_create_socket() -> u32 {
     id
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_connect(id: u32, host: *const c_char, port: c_int) {
+pub unsafe extern "C" fn net_connect(id: u32, host: *const c_char, port: c_int) {
     if host.is_null() { return; }
     let host_str = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
 
@@ -190,8 +202,12 @@ pub extern "C" fn net_connect(id: u32, host: *const c_char, port: c_int) {
     });
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_connect_tls(id: u32, host: *const c_char, port: c_int, server_name: *const c_char, reject_unauthorized: c_int) {
+pub unsafe extern "C" fn net_connect_tls(id: u32, host: *const c_char, port: c_int, server_name: *const c_char, reject_unauthorized: c_int) {
     if host.is_null() { return; }
     let host_str = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
 
@@ -216,8 +232,12 @@ pub extern "C" fn net_connect_tls(id: u32, host: *const c_char, port: c_int, ser
     });
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_connect_tls_with_context(
+pub unsafe extern "C" fn net_connect_tls_with_context(
     id: u32,
     host: *const c_char,
     port: c_int,
@@ -249,8 +269,12 @@ pub extern "C" fn net_connect_tls_with_context(
     });
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_get_authorization_error(id: u32, buf: *mut c_char, len: usize) -> usize {
+pub unsafe extern "C" fn net_get_authorization_error(id: u32, buf: *mut c_char, len: usize) -> usize {
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         let err_guard = ctx.verification_error.lock().unwrap();
         if let Some(err) = &*err_guard {
@@ -275,8 +299,12 @@ pub extern "C" fn net_secure_context_create() -> u32 {
     id
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_secure_context_add_ca(sc_id: u32, ca_pem: *const c_char) {
+pub unsafe extern "C" fn net_secure_context_add_ca(sc_id: u32, ca_pem: *const c_char) {
     if ca_pem.is_null() { return; }
     let ca_str = unsafe { CStr::from_ptr(ca_pem).to_string_lossy() };
     let mut reader = Cursor::new(ca_str.as_bytes());
@@ -300,8 +328,12 @@ pub extern "C" fn net_secure_context_add_ca(sc_id: u32, ca_pem: *const c_char) {
     }
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_secure_context_set_cert_key(sc_id: u32, cert_pem: *const c_char, key_pem: *const c_char, passphrase: *const c_char) {
+pub unsafe extern "C" fn net_secure_context_set_cert_key(sc_id: u32, cert_pem: *const c_char, key_pem: *const c_char, passphrase: *const c_char) {
     if cert_pem.is_null() || key_pem.is_null() { return; }
     let cert_str = unsafe { CStr::from_ptr(cert_pem).to_string_lossy() };
     let key_str = unsafe { CStr::from_ptr(key_pem).to_string_lossy() };
@@ -404,8 +436,12 @@ pub extern "C" fn net_secure_context_set_cert_key(sc_id: u32, cert_pem: *const c
     }
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_secure_context_set_ocsp_response(sc_id: u32, data: *const u8, len: usize) {
+pub unsafe extern "C" fn net_secure_context_set_ocsp_response(sc_id: u32, data: *const u8, len: usize) {
     if data.is_null() || len == 0 { return; }
     let ocsp_data = unsafe { std::slice::from_raw_parts(data, len).to_vec() };
     if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
@@ -415,8 +451,12 @@ pub extern "C" fn net_secure_context_set_ocsp_response(sc_id: u32, data: *const 
     }
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_secure_context_set_pfx(_sc_id: u32, pfx_data: *const u8, len: usize, passphrase: *const c_char) {
+pub unsafe extern "C" fn net_secure_context_set_pfx(_sc_id: u32, pfx_data: *const u8, len: usize, passphrase: *const c_char) {
     if pfx_data.is_null() || len == 0 { return; }
     let _data = unsafe { std::slice::from_raw_parts(pfx_data, len) };
     let _passphrase_str = if !passphrase.is_null() {
@@ -441,15 +481,23 @@ pub extern "C" fn net_socket_enable_keylog(id: u32) {
     }
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_server_get_ticket_keys(_sc_id: u32, _buf: *mut u8, _len: usize) -> usize {
+pub unsafe extern "C" fn net_server_get_ticket_keys(_sc_id: u32, _buf: *mut u8, _len: usize) -> usize {
     // Placeholder: rustls 0.21 ticket key management is not straightforward via byte array
     // Node.js typically returns 48 bytes (16 name, 16 hmac, 16 aes).
     0
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_server_set_ticket_keys(sc_id: u32, keys: *const u8, len: usize) {
+pub unsafe extern "C" fn net_server_set_ticket_keys(sc_id: u32, keys: *const u8, len: usize) {
     if keys.is_null() || len < 32 { return; }
     // Placeholder for implementation in ServerConfig builder
     if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
@@ -459,15 +507,23 @@ pub extern "C" fn net_server_set_ticket_keys(sc_id: u32, keys: *const u8, len: u
     }
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_create_secure_context(cert_pem: *const c_char, key_pem: *const c_char, passphrase: *const c_char) -> u32 {
+pub unsafe extern "C" fn net_create_secure_context(cert_pem: *const c_char, key_pem: *const c_char, passphrase: *const c_char) -> u32 {
     let id = net_secure_context_create();
     net_secure_context_set_cert_key(id, cert_pem, key_pem, passphrase);
     id
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_secure_context_add_context(
+pub unsafe extern "C" fn net_secure_context_add_context(
     sc_id: u32,
     hostname: *const c_char,
     cert_pem: *const c_char,
@@ -541,8 +597,12 @@ pub extern "C" fn net_secure_context_add_context(
     }
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_write(id: u32, data: *const u8, len: usize) {
+pub unsafe extern "C" fn net_write(id: u32, data: *const u8, len: usize) {
     if data.is_null() && len > 0 {
         error!("net_write: null data pointer with non-zero length for id={}", id);
         return;
@@ -647,8 +707,12 @@ pub extern "C" fn net_create_server() -> u32 {
     id
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_listen(id: u32, port: c_int, host: *const c_char, backlog: c_int, ipv6_only: bool, reuse_port: bool) {
+pub unsafe extern "C" fn net_listen(id: u32, port: c_int, host: *const c_char, backlog: c_int, ipv6_only: bool, reuse_port: bool) {
     debug!("net_listen: id={}, port={}, ipv6_only={}, reuse_port={}", id, port, ipv6_only, reuse_port);
 
     if !(0..=65535).contains(&port) {
@@ -770,8 +834,12 @@ pub extern "C" fn net_set_keepalive(id: u32, enable: bool, delay_ms: u64) {
     }
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_get_local_address(id: u32, buf: *mut c_char, len: usize) -> usize {
+pub unsafe extern "C" fn net_get_local_address(id: u32, buf: *mut c_char, len: usize) -> usize {
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         let s = &ctx.local_addr;
         let s_len = s.len();
@@ -786,8 +854,12 @@ pub extern "C" fn net_get_local_address(id: u32, buf: *mut c_char, len: usize) -
     0
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_get_remote_address(id: u32, buf: *mut c_char, len: usize) -> usize {
+pub unsafe extern "C" fn net_get_remote_address(id: u32, buf: *mut c_char, len: usize) -> usize {
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         let s = &ctx.remote_addr;
         let s_len = s.len();
@@ -802,8 +874,12 @@ pub extern "C" fn net_get_remote_address(id: u32, buf: *mut c_char, len: usize) 
     0
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_get_server_local_address(id: u32, buf: *mut c_char, len: usize) -> usize {
+pub unsafe extern "C" fn net_get_server_local_address(id: u32, buf: *mut c_char, len: usize) -> usize {
     if let Some(ctx) = SERVER_MAP.get(&id) {
         let s = &ctx.local_addr;
         let s_len = s.len();
@@ -818,8 +894,12 @@ pub extern "C" fn net_get_server_local_address(id: u32, buf: *mut c_char, len: u
     0
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_get_protocol(id: u32, buf: *mut c_char, len: usize) -> usize {
+pub unsafe extern "C" fn net_get_protocol(id: u32, buf: *mut c_char, len: usize) -> usize {
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         let protocol_guard = ctx.protocol.lock().unwrap();
         if let Some(protocol) = &*protocol_guard {
@@ -836,8 +916,12 @@ pub extern "C" fn net_get_protocol(id: u32, buf: *mut c_char, len: usize) -> usi
     0
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_get_cipher(id: u32, buf: *mut c_char, len: usize) -> usize {
+pub unsafe extern "C" fn net_get_cipher(id: u32, buf: *mut c_char, len: usize) -> usize {
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         let cipher_guard = ctx.cipher.lock().unwrap();
         if let Some(cipher) = &*cipher_guard {
@@ -854,8 +938,12 @@ pub extern "C" fn net_get_cipher(id: u32, buf: *mut c_char, len: usize) -> usize
     0
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_get_alpn(id: u32, buf: *mut c_char, len: usize) -> usize {
+pub unsafe extern "C" fn net_get_alpn(id: u32, buf: *mut c_char, len: usize) -> usize {
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         let alpn_guard = ctx.alpn.lock().unwrap();
         if let Some(alpn) = &*alpn_guard {
@@ -906,8 +994,12 @@ fn parse_name(name: &X509Name) -> HashMap<String, String> {
     map
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_get_peer_certificate_json(id: u32, buf: *mut c_char, len: usize) -> usize {
+pub unsafe extern "C" fn net_get_peer_certificate_json(id: u32, buf: *mut c_char, len: usize) -> usize {
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         let cert_guard = ctx.peer_cert.lock().unwrap();
         if let Some(der) = &*cert_guard {
@@ -959,8 +1051,12 @@ pub extern "C" fn net_get_peer_certificate_json(id: u32, buf: *mut c_char, len: 
     0
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_get_ciphers(buf: *mut c_char, len: usize) -> usize {
+pub unsafe extern "C" fn net_get_ciphers(buf: *mut c_char, len: usize) -> usize {
     let ciphers = [
         "TLS_AES_128_GCM_SHA256",
         "TLS_AES_256_GCM_SHA384",
@@ -1047,8 +1143,12 @@ pub extern "C" fn net_shutdown(id: u32) {
     }
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_connect_unix(id: u32, path: *const c_char) {
+pub unsafe extern "C" fn net_connect_unix(id: u32, path: *const c_char) {
     if path.is_null() {
         error!("net_connect_unix: null path pointer for id={}", id);
         emit_event(id, NET_EVENT_ERROR, b"null path pointer");
@@ -1095,8 +1195,12 @@ pub extern "C" fn net_connect_unix(id: u32, path: *const c_char) {
     }
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_connect_unix_tls(
+pub unsafe extern "C" fn net_connect_unix_tls(
     id: u32,
     path: *const c_char,
     server_name: *const c_char,
@@ -1153,8 +1257,12 @@ pub extern "C" fn net_connect_unix_tls(
     }
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_connect_unix_tls_with_context(
+pub unsafe extern "C" fn net_connect_unix_tls_with_context(
     id: u32,
     path: *const c_char,
     server_name: *const c_char,
@@ -1212,8 +1320,12 @@ pub extern "C" fn net_connect_unix_tls_with_context(
     }
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_listen_unix(id: u32, path: *const c_char, backlog: c_int) {
+pub unsafe extern "C" fn net_listen_unix(id: u32, path: *const c_char, backlog: c_int) {
     if path.is_null() {
         error!("net_listen_unix: null path pointer for id={}", id);
         emit_event(id, NET_EVENT_ERROR, b"null path pointer");
@@ -1246,8 +1358,12 @@ pub extern "C" fn net_listen_unix(id: u32, path: *const c_char, backlog: c_int) 
         emit_event(id, NET_EVENT_ERROR, b"Unix sockets not supported");
     }
 }
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_listen_tls_unix(id: u32, path: *const c_char, backlog: c_int, secure_context_id: u32) {
+pub unsafe extern "C" fn net_listen_tls_unix(id: u32, path: *const c_char, backlog: c_int, secure_context_id: u32) {
     let path_str = if path.is_null() {
         String::new()
     } else {
@@ -1289,8 +1405,12 @@ pub extern "C" fn net_is_session_reused(id: u32) -> bool {
 /// 可复用的 session Buffer。没有真实数据时返回 0，**不再返回伪造的 dummy**
 /// （假实现比没有更糟，见 R-M2）。要复用会话请依赖 rustls 自己的会话缓存
 /// （`runtime::CLIENT_SESSION_STORE`）：同一 host 的后续连接会自动命中。
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_get_session(id: u32, buf: *mut u8, len: usize) -> usize {
+pub unsafe extern "C" fn net_get_session(id: u32, buf: *mut u8, len: usize) -> usize {
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         let session_guard = ctx.last_session.lock().unwrap();
         if let Some(session) = &*session_guard {
@@ -1312,8 +1432,12 @@ pub extern "C" fn net_get_session(id: u32, buf: *mut u8, len: usize) -> usize {
 /// `Tls12ClientSessionValue` / `Tls13ClientSessionValue`，没有从原始字节构造的公开 API
 /// （恢复所需的 PSK secret 也不经序列化暴露），因此无法把外部 Buffer 注入会话缓存。
 /// 与其像以前那样先存进 `last_session` 再假装生效（"能调但无效"），不如显式 no-op + 告警。
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_set_session(id: u32, ticket: *const u8, len: usize) {
+pub unsafe extern "C" fn net_set_session(id: u32, ticket: *const u8, len: usize) {
     if ticket.is_null() || len == 0 { return; }
     error!(
         "net_set_session: unsupported by rustls 0.23 (cannot inject a session from raw bytes); ignoring {} bytes for id={}",
@@ -1321,8 +1445,12 @@ pub extern "C" fn net_set_session(id: u32, ticket: *const u8, len: usize) {
     );
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_get_ephemeral_key_info(id: u32, buf: *mut c_char, len: usize) -> usize {
+pub unsafe extern "C" fn net_get_ephemeral_key_info(id: u32, buf: *mut c_char, len: usize) -> usize {
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         let key_guard = ctx.ephemeral_key_info.lock().unwrap();
         if let Some(info) = &*key_guard {
@@ -1339,8 +1467,12 @@ pub extern "C" fn net_get_ephemeral_key_info(id: u32, buf: *mut c_char, len: usi
     0
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_get_shared_sigalgs(id: u32, buf: *mut c_char, len: usize) -> usize {
+pub unsafe extern "C" fn net_get_shared_sigalgs(id: u32, buf: *mut c_char, len: usize) -> usize {
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         let sig_guard = ctx.shared_sigalgs.lock().unwrap();
         if let Some(sig) = &*sig_guard {
@@ -1365,8 +1497,12 @@ pub extern "C" fn net_http_parser_create(mode: c_int) -> u32 {
     id
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_http_parser_feed(id: u32, data: *const u8, len: usize, buf: *mut c_char, buf_len: usize) -> c_int {
+pub unsafe extern "C" fn net_http_parser_feed(id: u32, data: *const u8, len: usize, buf: *mut c_char, buf_len: usize) -> c_int {
     let data_slice = if !data.is_null() && len > 0 {
         unsafe { std::slice::from_raw_parts(data, len) }
     } else {
@@ -1425,8 +1561,12 @@ pub extern "C" fn net_http_parser_feed(id: u32, data: *const u8, len: usize, buf
     -3 // Parser not found
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_http_parser_get_body(id: u32, buf: *mut u8, len: usize) -> usize {
+pub unsafe extern "C" fn net_http_parser_get_body(id: u32, buf: *mut u8, len: usize) -> usize {
     if let Some(state_mutex) = HTTP_PARSER_MAP.get(&id) {
         let mut state = state_mutex.lock().unwrap();
         if let Some(body) = &state.last_body {
@@ -1475,8 +1615,12 @@ pub extern "C" fn net_socket_enable_trace(id: u32) {
 /// * Positive value: number of bytes written
 /// * 0: socket not found or not a TLS socket
 /// * -1: Export not available (connection still pending or not TLS)
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_socket_export_keying_material(
+pub unsafe extern "C" fn net_socket_export_keying_material(
     id: u32,
     length: usize,
     label: *const c_char,
@@ -1545,8 +1689,12 @@ pub extern "C" fn net_socket_export_keying_material(
     0 // Socket not found
 }
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
-pub extern "C" fn net_get_interfaces(buf: *mut c_char, len: usize) -> usize {
+pub unsafe extern "C" fn net_get_interfaces(buf: *mut c_char, len: usize) -> usize {
     #[derive(serde::Serialize)]
     struct InterfaceEntry {
         address: String,

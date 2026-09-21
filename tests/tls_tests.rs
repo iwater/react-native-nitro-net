@@ -23,7 +23,7 @@ async fn test_tls_handshake_failure_on_plain_server() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize environment
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()) };
 
     // 2. Start a PLAIN TCP echo server (not TLS)
     let (port, _server_handle) = start_echo_server().await;
@@ -36,7 +36,7 @@ async fn test_tls_handshake_failure_on_plain_server() {
     let host = CString::new("127.0.0.1").unwrap();
     let sni = CString::new("localhost").unwrap(); // SNI
 
-    net_connect_tls(socket_id, host.as_ptr(), port as i32, sni.as_ptr(), 1);
+    unsafe { net_connect_tls(socket_id, host.as_ptr(), port as i32, sni.as_ptr(), 1) };
 
     // 5. Expect an ERROR event (TLS handshake error)
     // The server will echo the "Client Hello" back, which is NOT a valid Server Hello, so client reports error.
@@ -56,7 +56,7 @@ async fn test_tls_metadata_inspection() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()) };
 
     // 2. Create Secure Context (using test certs)
     let cert_pem = include_str!("./cert.pem");
@@ -64,7 +64,7 @@ async fn test_tls_metadata_inspection() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    let sc_id = unsafe { net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()) };
     assert!(sc_id > 0, "Failed to create secure context");
 
     // 3. Start TLS Server
@@ -75,7 +75,7 @@ async fn test_tls_metadata_inspection() {
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
-    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len()); }
     let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
     let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
     println!("Server listening on port {}", port);
@@ -86,7 +86,7 @@ async fn test_tls_metadata_inspection() {
     let sni = CString::new("localhost").unwrap();
     
     // reject_unauthorized = false because it's a self-signed cert
-    net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    unsafe { net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0) };
 
     // 5. Wait for connection
     let connect_event = wait_for_event(client_id, common::EVENT_CONNECT, 2000).await;
@@ -97,9 +97,9 @@ async fn test_tls_metadata_inspection() {
     let mut cipher_buf = [0i8; 256];
     let mut alpn_buf = [0i8; 64];
 
-    net_get_protocol(client_id, proto_buf.as_mut_ptr(), proto_buf.len());
-    net_get_cipher(client_id, cipher_buf.as_mut_ptr(), cipher_buf.len());
-    net_get_alpn(client_id, alpn_buf.as_mut_ptr(), alpn_buf.len());
+    unsafe { net_get_protocol(client_id, proto_buf.as_mut_ptr(), proto_buf.len()); }
+    unsafe { net_get_cipher(client_id, cipher_buf.as_mut_ptr(), cipher_buf.len()); }
+    unsafe { net_get_alpn(client_id, alpn_buf.as_mut_ptr(), alpn_buf.len()); }
 
     let proto = unsafe { CStr::from_ptr(proto_buf.as_ptr()).to_string_lossy() };
     let cipher = unsafe { CStr::from_ptr(cipher_buf.as_ptr()).to_string_lossy() };
@@ -115,7 +115,7 @@ async fn test_tls_metadata_inspection() {
 
     // 7. Check authorization error (should be set since we used self-signed cert)
     let mut auth_err_buf = [0i8; 1024];
-    let auth_err_len = net_get_authorization_error(client_id, auth_err_buf.as_mut_ptr(), auth_err_buf.len());
+    let auth_err_len = unsafe { net_get_authorization_error(client_id, auth_err_buf.as_mut_ptr(), auth_err_buf.len()) };
     let auth_err = unsafe { CStr::from_ptr(auth_err_buf.as_ptr()).to_string_lossy() };
     
     println!("Authorization error length: {}", auth_err_len);
@@ -132,7 +132,7 @@ async fn test_tls_certificate_parsing() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()) };
 
     // 2. Create Secure Context
     let cert_pem = include_str!("./cert.pem");
@@ -140,7 +140,7 @@ async fn test_tls_certificate_parsing() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    let sc_id = unsafe { net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()) };
 
     // 3. Start TLS Server
     let server_id = net_create_server();
@@ -148,7 +148,7 @@ async fn test_tls_certificate_parsing() {
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
-    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len()); }
     let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
     let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
 
@@ -156,12 +156,12 @@ async fn test_tls_certificate_parsing() {
     let client_id = net_create_socket();
     let host = CString::new("127.0.0.1").unwrap();
     let sni = CString::new("localhost").unwrap();
-    net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    unsafe { net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0); }
     wait_for_event(client_id, common::EVENT_CONNECT, 2000).await;
 
     // 5. Get Certificate JSON
     let mut json_buf = [0i8; 8192];
-    let len = net_get_peer_certificate_json(client_id, json_buf.as_mut_ptr(), json_buf.len());
+    let len = unsafe { net_get_peer_certificate_json(client_id, json_buf.as_mut_ptr(), json_buf.len()) };
     assert!(len > 0, "Certificate JSON should not be empty");
 
     let json_str = unsafe { CStr::from_ptr(json_buf.as_ptr()).to_string_lossy() };
@@ -192,7 +192,7 @@ async fn test_tls_session_resumption() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()) };
 
     // 2. Create Secure Context
     let cert_pem = include_str!("./cert.pem");
@@ -200,7 +200,7 @@ async fn test_tls_session_resumption() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    let sc_id = unsafe { net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()) };
 
     // 3. Start TLS Server
     let server_id = net_create_server();
@@ -208,7 +208,7 @@ async fn test_tls_session_resumption() {
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
-    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len()); }
     let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
     let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
 
@@ -216,7 +216,7 @@ async fn test_tls_session_resumption() {
     let client1_id = net_create_socket();
     let host = CString::new("127.0.0.1").unwrap();
     let sni = CString::new("localhost").unwrap();
-    net_connect_tls(client1_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    unsafe { net_connect_tls(client1_id, host.as_ptr(), port as i32, sni.as_ptr(), 0); }
     wait_for_event(client1_id, common::EVENT_CONNECT, 2000).await;
     net_resume(client1_id);
 
@@ -228,7 +228,7 @@ async fn test_tls_session_resumption() {
     
     // 6. Second Connection (Should be RESUMED)
     let client2_id = net_create_socket();
-    net_connect_tls(client2_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    unsafe { net_connect_tls(client2_id, host.as_ptr(), port as i32, sni.as_ptr(), 0); }
     wait_for_event(client2_id, common::EVENT_CONNECT, 2000).await;
     net_resume(client2_id);
 
@@ -242,7 +242,7 @@ async fn test_tls_reject_unauthorized() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()) };
 
     // 2. Create Secure Context (self-signed cert)
     let cert_pem = include_str!("./cert.pem");
@@ -250,7 +250,7 @@ async fn test_tls_reject_unauthorized() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    let sc_id = unsafe { net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()) };
     assert!(sc_id > 0, "Failed to create secure context");
 
     // 3. Start TLS Server
@@ -260,7 +260,7 @@ async fn test_tls_reject_unauthorized() {
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
-    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len()); }
     let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
     let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
     println!("Server listening on port {}", port);
@@ -271,7 +271,7 @@ async fn test_tls_reject_unauthorized() {
     let sni = CString::new("localhost").unwrap();
     
     // reject_unauthorized = true - should reject self-signed cert
-    net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 1);
+    unsafe { net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 1) };
 
     // 5. Expect ERROR event, not CONNECT
     let error_event = wait_for_event(client_id, common::EVENT_ERROR, 2000).await;
@@ -295,7 +295,7 @@ async fn test_tls_reject_unauthorized() {
 fn test_get_ciphers() {
     init_test_env();
     let mut buf = [0i8; 1024];
-    let len = net_get_ciphers(buf.as_mut_ptr(), buf.len());
+    let len = unsafe { net_get_ciphers(buf.as_mut_ptr(), buf.len()) };
     assert!(len > 0);
     
     use std::ffi::CStr;
@@ -309,7 +309,7 @@ async fn test_export_keying_material() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()) };
 
     // 2. Create Secure Context
     let cert_pem = include_str!("./cert.pem");
@@ -317,7 +317,7 @@ async fn test_export_keying_material() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    let sc_id = unsafe { net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()) };
     assert!(sc_id > 0, "Failed to create secure context");
 
     // 3. Start TLS Server
@@ -326,7 +326,7 @@ async fn test_export_keying_material() {
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
-    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len()); }
     let addr_str = unsafe { CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
     let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
 
@@ -334,7 +334,7 @@ async fn test_export_keying_material() {
     let client_id = net_create_socket();
     let host = CString::new("127.0.0.1").unwrap();
     let sni = CString::new("localhost").unwrap();
-    net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    unsafe { net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0); }
     wait_for_event(client_id, common::EVENT_CONNECT, 2000).await;
 
     // 5. Test export_keying_material using spawn_blocking
@@ -344,7 +344,7 @@ async fn test_export_keying_material() {
     
     let (result, exported) = tokio::task::spawn_blocking(move || {
         let mut output_buf = vec![0u8; 64];
-        let result = net_socket_export_keying_material(
+        let result = unsafe { net_socket_export_keying_material(
             client_id,
             length,
             label.as_ptr(),
@@ -352,7 +352,7 @@ async fn test_export_keying_material() {
             0,
             output_buf.as_mut_ptr(),
             output_buf.len(),
-        );
+        ) };
         (result, output_buf)
     }).await.unwrap();
     
@@ -375,7 +375,7 @@ async fn test_export_keying_material() {
     
     let (result2, exported2) = tokio::task::spawn_blocking(move || {
         let mut output_buf2 = vec![0u8; 64];
-        let result2 = net_socket_export_keying_material(
+        let result2 = unsafe { net_socket_export_keying_material(
             client_id,
             length,
             label2.as_ptr(),
@@ -383,7 +383,7 @@ async fn test_export_keying_material() {
             context.len(),
             output_buf2.as_mut_ptr(),
             output_buf2.len(),
-        );
+        ) };
         (result2, output_buf2)
     }).await.unwrap();
     
@@ -401,7 +401,7 @@ async fn test_enable_trace() {
     let _guard = common::begin_event_test();
 
     // 1. Initialize
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()) };
 
     // 2. Create socket
     let socket_id = net_create_socket();
@@ -430,20 +430,20 @@ fn test_default_root_store_is_populated() {
 
 /// R-H10：SecureContext 路径的 verifier 必须把验证失败写进**本 socket** 的 error 槽。
 /// 原先 `get_client_config` 内部 `Arc::new(Mutex::new(None))` 建的是孤儿 Arc，
-/// 于是 `net_get_authorization_error()` 永远读不到东西。
+/// 于是 `unsafe { net_get_authorization_error() }` 永远读不到东西。
 ///
 /// 构造：secure context 没加任何 CA（root_store 为空）+ reject_unauthorized=1 →
 /// LazyVerifier 会记下 "No root certificates available for verification"。
 #[tokio::test]
 async fn test_authorization_error_slot_wired_on_secure_context_path() {
     let _guard = common::begin_event_test();
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()); }
 
     // 同一个 secure context 兼作服务端（cert/key）与客户端（root_store 为空）
     let cert = CString::new(include_str!("./cert.pem")).unwrap();
     let key = CString::new(include_str!("./key.pem")).unwrap();
     let sc_id =
-        rust_c_net::net_create_secure_context(cert.as_ptr(), key.as_ptr(), ptr::null());
+        unsafe { rust_c_net::net_create_secure_context(cert.as_ptr(), key.as_ptr(), ptr::null()) };
     assert!(sc_id > 0, "secure context 创建失败");
 
     let server_id = net_create_server();
@@ -456,7 +456,7 @@ async fn test_authorization_error_slot_wired_on_secure_context_path() {
     );
 
     let mut addr_buf = [0i8; 256];
-    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len()); }
     let addr = unsafe { CStr::from_ptr(addr_buf.as_ptr()) }
         .to_string_lossy()
         .into_owned();
@@ -465,21 +465,21 @@ async fn test_authorization_error_slot_wired_on_secure_context_path() {
     let host = CString::new("127.0.0.1").unwrap();
     let sni = CString::new("localhost").unwrap();
     let client_id = net_create_socket();
-    rust_c_net::net_connect_tls_with_context(
+    unsafe { rust_c_net::net_connect_tls_with_context(
         client_id,
         host.as_ptr(),
         port as i32,
         sni.as_ptr(),
         1, // reject_unauthorized：root_store 为空 → 必然失败
         sc_id,
-    );
+    ) };
 
     let err_evt = wait_for_event(client_id, EVENT_ERROR, 3000).await;
     assert!(err_evt.is_some(), "应当收到 ERROR 事件");
 
     // 关键断言：失败原因必须能从**本 socket** 的 error 槽读出来
     let mut buf = [0i8; 1024];
-    let n = rust_c_net::net_get_authorization_error(client_id, buf.as_mut_ptr(), buf.len());
+    let n = unsafe { rust_c_net::net_get_authorization_error(client_id, buf.as_mut_ptr(), buf.len()) };
     assert!(
         n > 0,
         "net_get_authorization_error 读不到东西：verifier 的 error 槽没接上调用方的（R-H10）"

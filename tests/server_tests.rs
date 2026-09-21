@@ -135,7 +135,7 @@ async fn test_listen_handle_does_not_take_ownership_of_caller_fd() {
     use std::os::unix::io::AsRawFd;
 
     let _guard = common::begin_event_test();
-    rust_c_net::net_init(Some(common::mock_callback), std::ptr::null_mut());
+    unsafe { rust_c_net::net_init(Some(common::mock_callback), std::ptr::null_mut()) };
 
     // 调用方自己的监听 fd（测试期间保持存活，由本测试负责关闭）
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind caller fd");
@@ -191,11 +191,11 @@ fn accepted_ids(server_id: u32) -> Vec<u32> {
 #[tokio::test]
 async fn test_max_connections_enforced() {
     let _guard = common::begin_event_test();
-    net_init(Some(common::mock_callback), std::ptr::null_mut());
+    unsafe { net_init(Some(common::mock_callback), std::ptr::null_mut()); }
 
     let id = net_create_server();
     net_server_set_max_connections(id, 2);
-    net_listen(id, 0, std::ptr::null(), 128, false, false);
+    unsafe { net_listen(id, 0, std::ptr::null(), 128, false, false); }
     assert!(
         common::wait_for_event(id, common::EVENT_CONNECTION, 2000)
             .await
@@ -204,7 +204,7 @@ async fn test_max_connections_enforced() {
     );
 
     let mut addr_buf = [0i8; 256];
-    net_get_server_local_address(id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { net_get_server_local_address(id, addr_buf.as_mut_ptr(), addr_buf.len()); }
     let addr = unsafe { CStr::from_ptr(addr_buf.as_ptr()) }
         .to_string_lossy()
         .into_owned();
@@ -268,11 +268,11 @@ async fn test_max_connections_enforced() {
 #[tokio::test]
 async fn test_relisten_same_port_after_close() {
     let _guard = common::begin_event_test();
-    net_init(Some(common::mock_callback), std::ptr::null_mut());
+    unsafe { net_init(Some(common::mock_callback), std::ptr::null_mut()); }
 
     // 第一个 server：拿到端口后关掉
     let a = net_create_server();
-    net_listen(a, 0, std::ptr::null(), 128, false, false);
+    unsafe { net_listen(a, 0, std::ptr::null(), 128, false, false); }
     assert!(
         common::wait_for_event(a, common::EVENT_CONNECTION, 2000)
             .await
@@ -281,7 +281,7 @@ async fn test_relisten_same_port_after_close() {
     );
 
     let mut addr_buf = [0i8; 256];
-    net_get_server_local_address(a, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { net_get_server_local_address(a, addr_buf.as_mut_ptr(), addr_buf.len()); }
     let addr = unsafe { CStr::from_ptr(addr_buf.as_ptr()) }
         .to_string_lossy()
         .into_owned();
@@ -297,7 +297,7 @@ async fn test_relisten_same_port_after_close() {
 
     // 第二个 server：同一端口必须能重新监听
     let b = net_create_server();
-    net_listen(b, port as i32, std::ptr::null(), 128, false, false);
+    unsafe { net_listen(b, port as i32, std::ptr::null(), 128, false, false); }
     assert!(
         common::wait_for_event(b, common::EVENT_CONNECTION, 2000)
             .await

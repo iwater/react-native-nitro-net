@@ -148,7 +148,7 @@ async fn wait_for_timeout_count(id: u32, n: usize, timeout_ms: u64) -> bool {
 async fn connect_echo(id: u32) -> tokio::task::JoinHandle<()> {
     let (port, handle) = start_echo_server().await;
     let host = CString::new("127.0.0.1").unwrap();
-    net_connect(id, host.as_ptr(), port as i32);
+    unsafe { net_connect(id, host.as_ptr(), port as i32); }
     assert!(
         common::wait_for_event(id, EVENT_CONNECT, 2000).await.is_some(),
         "connect to echo server failed"
@@ -166,7 +166,7 @@ async fn connect_echo(id: u32) -> tokio::task::JoinHandle<()> {
 async fn test_timeout_fires_once_per_idle_period() {
     let _guard = begin_event_test();
     common::init_test_env();
-    net_init(Some(mock_callback), std::ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), std::ptr::null_mut()); }
 
     let id = net_create_socket();
     let srv = connect_echo(id).await;
@@ -198,7 +198,7 @@ async fn test_timeout_fires_once_per_idle_period() {
 async fn test_set_timeout_same_value_rearms_after_firing() {
     let _guard = begin_event_test();
     common::init_test_env();
-    net_init(Some(mock_callback), std::ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), std::ptr::null_mut()); }
 
     let id = net_create_socket();
     let srv = connect_echo(id).await;
@@ -221,7 +221,7 @@ async fn test_set_timeout_same_value_rearms_after_firing() {
 async fn test_activity_rearms_timeout_after_firing() {
     let _guard = begin_event_test();
     common::init_test_env();
-    net_init(Some(mock_callback), std::ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), std::ptr::null_mut()); }
 
     let id = net_create_socket();
     let srv = connect_echo(id).await;
@@ -231,7 +231,7 @@ async fn test_activity_rearms_timeout_after_firing() {
 
     // 写出去的数据会被 echo 回来 → DATA 事件即"活动"
     let payload = b"ping";
-    net_write(id, payload.as_ptr(), payload.len());
+    unsafe { net_write(id, payload.as_ptr(), payload.len()); }
     assert!(
         common::wait_for_event(id, EVENT_DATA, 2000).await.is_some(),
         "应收到 echo 回来的数据（活动信号）"
@@ -267,14 +267,14 @@ async fn test_activity_rearms_timeout_after_firing() {
 async fn test_timeout_watcher_exits_when_peer_closes() {
     let _guard = begin_event_test();
     common::init_test_env();
-    net_init(Some(mock_callback), std::ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), std::ptr::null_mut()); }
 
     // 只 accept 然后立刻关闭 → 客户端 reader 很快读到 EOF
     let (port, srv) = common::start_drop_server().await;
 
     let id = net_create_socket();
     let host = CString::new("127.0.0.1").unwrap();
-    net_connect(id, host.as_ptr(), port as i32);
+    unsafe { net_connect(id, host.as_ptr(), port as i32); }
     assert!(
         common::wait_for_event(id, EVENT_CONNECT, 2000).await.is_some(),
         "应能连上（TCP 层）"
@@ -310,7 +310,7 @@ async fn test_timeout_watcher_exits_when_peer_closes() {
 async fn test_tls_handshake_timeout_reports_error() {
     let _guard = begin_event_test();
     common::init_test_env();
-    net_init(Some(mock_callback), std::ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), std::ptr::null_mut()); }
 
     // 一个"只 accept、绝不说 TLS"的服务端：只建 TCP 连接，永远不回 ServerHello
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -330,7 +330,7 @@ async fn test_tls_handshake_timeout_reports_error() {
     let id = net_create_socket();
     let host = CString::new("127.0.0.1").unwrap();
     let sni = CString::new("127.0.0.1").unwrap();
-    net_connect_tls(id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    unsafe { net_connect_tls(id, host.as_ptr(), port as i32, sni.as_ptr(), 0); }
 
     let start = Instant::now();
     let event = common::wait_for_event(id, EVENT_ERROR, 15_000).await;

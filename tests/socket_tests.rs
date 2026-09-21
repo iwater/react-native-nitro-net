@@ -159,13 +159,13 @@ use std::time::Instant;
 #[tokio::test]
 async fn test_net_write_full_channel_does_not_block_or_panic() {
     let _guard = common::begin_event_test();
-    net_init(Some(common::mock_callback), std::ptr::null_mut());
+    unsafe { net_init(Some(common::mock_callback), std::ptr::null_mut()); }
 
     let (port, server_handle) = common::start_echo_server().await;
 
     let id = net_create_socket();
     let host = CString::new("127.0.0.1").unwrap();
-    net_connect(id, host.as_ptr(), port as i32);
+    unsafe { net_connect(id, host.as_ptr(), port as i32); }
 
     // 等 CONNECT，确认 ctx.tx 已建立。注意 current_thread runtime 下
     // spawn 的任务只在 await 点推进，因此下面密集写入期间 writer 任务
@@ -177,7 +177,7 @@ async fn test_net_write_full_channel_does_not_block_or_panic() {
     let writes = 1000;
     let start = Instant::now();
     for _ in 0..writes {
-        net_write(id, payload.as_ptr(), payload.len());
+        unsafe { net_write(id, payload.as_ptr(), payload.len()); }
     }
     let elapsed = start.elapsed();
 
@@ -220,7 +220,7 @@ async fn test_destroy_releases_reader_and_fd() {
     }
 
     let _guard = common::begin_event_test();
-    net_init(Some(common::mock_callback), std::ptr::null_mut());
+    unsafe { net_init(Some(common::mock_callback), std::ptr::null_mut()); }
 
     const N: usize = 20;
 
@@ -252,7 +252,7 @@ async fn test_destroy_releases_reader_and_fd() {
     let mut ids = Vec::new();
     for _ in 0..N {
         let id = net_create_socket();
-        net_connect(id, host.as_ptr(), port as i32);
+        unsafe { net_connect(id, host.as_ptr(), port as i32); }
         assert!(
             common::wait_for_event(id, common::EVENT_CONNECT, 2000)
                 .await
@@ -303,7 +303,7 @@ async fn test_reset_and_destroy_removes_ctx_and_releases_fd() {
     }
 
     let _guard = common::begin_event_test();
-    net_init(Some(common::mock_callback), std::ptr::null_mut());
+    unsafe { net_init(Some(common::mock_callback), std::ptr::null_mut()); }
 
     const N: usize = 10;
 
@@ -334,7 +334,7 @@ async fn test_reset_and_destroy_removes_ctx_and_releases_fd() {
     let mut ids = Vec::new();
     for _ in 0..N {
         let id = net_create_socket();
-        net_connect(id, host.as_ptr(), port as i32);
+        unsafe { net_connect(id, host.as_ptr(), port as i32); }
         assert!(
             common::wait_for_event(id, common::EVENT_CONNECT, 2000)
                 .await
@@ -383,12 +383,12 @@ async fn test_reset_and_destroy_on_tls_socket() {
     use std::ptr;
 
     let _guard = common::begin_event_test();
-    net_init(Some(common::mock_callback), std::ptr::null_mut());
+    unsafe { net_init(Some(common::mock_callback), std::ptr::null_mut()); }
 
     // 本地 TLS 服务端（复用 tests/cert.pem、tests/key.pem）
     let cert = CString::new(include_str!("./cert.pem")).unwrap();
     let key = CString::new(include_str!("./key.pem")).unwrap();
-    let sc_id = net_create_secure_context(cert.as_ptr(), key.as_ptr(), ptr::null());
+    let sc_id = unsafe { net_create_secure_context(cert.as_ptr(), key.as_ptr(), ptr::null()) };
     assert!(sc_id > 0, "secure context 创建失败");
 
     let server_id = net_create_server();
@@ -401,7 +401,7 @@ async fn test_reset_and_destroy_on_tls_socket() {
     );
 
     let mut addr_buf = [0i8; 256];
-    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len()); }
     let addr = unsafe { CStr::from_ptr(addr_buf.as_ptr()) }
         .to_string_lossy()
         .into_owned();
@@ -410,7 +410,7 @@ async fn test_reset_and_destroy_on_tls_socket() {
     let host = CString::new("127.0.0.1").unwrap();
     let sni = CString::new("localhost").unwrap();
     let id = net_create_socket();
-    net_connect_tls(id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    unsafe { net_connect_tls(id, host.as_ptr(), port as i32, sni.as_ptr(), 0); }
     assert!(
         common::wait_for_event(id, common::EVENT_CONNECT, 3000)
             .await
@@ -430,12 +430,12 @@ async fn test_reset_and_destroy_on_tls_socket() {
 #[test]
 fn test_net_connect_invalid_port_rejected() {
     let _guard = common::begin_event_test();
-    net_init(Some(common::mock_callback), std::ptr::null_mut());
+    unsafe { net_init(Some(common::mock_callback), std::ptr::null_mut()); }
 
     let id = net_create_socket();
     let host = CString::new("127.0.0.1").unwrap();
 
-    net_connect(id, host.as_ptr(), 70000);
+    unsafe { net_connect(id, host.as_ptr(), 70000); }
 
     let ev = common::get_event(id, common::EVENT_ERROR)
         .expect("越界端口必须立即报 ERROR，而不是被截断后去连别的端口");
@@ -475,12 +475,12 @@ fn test_getter_two_call_contract() {
 
     // 1) 只查长度，不写内存
     let mut buf = [SENTINEL; 16];
-    let n = net_get_protocol(id, std::ptr::null_mut(), 0);
+    let n = unsafe { net_get_protocol(id, std::ptr::null_mut(), 0) };
     assert_eq!(n, 7, "长度查询必须返回真实长度");
     assert!(buf.iter().all(|&b| b == SENTINEL), "null 缓冲区不得被写入");
 
     // 2) 差 1 字节：不写（C++ 若在此按返回长度构造 string 就会读到未初始化栈内存）
-    let n = net_get_protocol(id, buf.as_mut_ptr() as *mut c_char, 7);
+    let n = unsafe { net_get_protocol(id, buf.as_mut_ptr() as *mut c_char, 7) };
     assert_eq!(n, 7);
     assert!(
         buf.iter().all(|&b| b == SENTINEL),
@@ -488,19 +488,19 @@ fn test_getter_two_call_contract() {
     );
 
     // 3) 足够大：写入内容 + NUL 终止符
-    let n = net_get_protocol(id, buf.as_mut_ptr() as *mut c_char, 8);
+    let n = unsafe { net_get_protocol(id, buf.as_mut_ptr() as *mut c_char, 8) };
     assert_eq!(n, 7, "返回长度不含 NUL 终止符");
     assert_eq!(&buf[..8], b"TLSv1.3\0");
 
     // 4) 二进制 getter：len >= s_len 即可，无 NUL
     let mut sbuf = [SENTINEL; 4];
-    let n = net_get_session(id, std::ptr::null_mut(), 0);
+    let n = unsafe { net_get_session(id, std::ptr::null_mut(), 0) };
     assert_eq!(n, 4);
     assert!(
         sbuf.iter().all(|&b| b == SENTINEL),
         "session 长度查询不得写入缓冲区"
     );
-    let n = net_get_session(id, sbuf.as_mut_ptr(), sbuf.len());
+    let n = unsafe { net_get_session(id, sbuf.as_mut_ptr(), sbuf.len()) };
     assert_eq!(n, 4);
     assert_eq!(sbuf, [1, 2, 3, 4], "session 是二进制，无 NUL 终止符");
 }
@@ -542,7 +542,7 @@ async fn test_unix_connect_emits_after_write_channel_ready() {
     use std::sync::atomic::Ordering;
 
     let _guard = common::begin_event_test();
-    net_init(Some(unix_probe_cb), std::ptr::null_mut());
+    unsafe { net_init(Some(unix_probe_cb), std::ptr::null_mut()); }
     UNIX_CONNECT_TX_READY.store(0, Ordering::SeqCst);
 
     let path = format!(
@@ -554,7 +554,7 @@ async fn test_unix_connect_emits_after_write_channel_ready() {
 
     let server_id = rust_c_net::net_create_server();
     let path_cstr = CString::new(path.clone()).unwrap();
-    rust_c_net::net_listen_unix(server_id, path_cstr.as_ptr(), 128);
+    unsafe { rust_c_net::net_listen_unix(server_id, path_cstr.as_ptr(), 128) };
     assert!(
         common::wait_for_event(server_id, common::EVENT_CONNECTION, 2000)
             .await
@@ -564,7 +564,7 @@ async fn test_unix_connect_emits_after_write_channel_ready() {
 
     let client_id = net_create_socket();
     let client_path = CString::new(path.clone()).unwrap();
-    rust_c_net::net_connect_unix(client_id, client_path.as_ptr());
+    unsafe { rust_c_net::net_connect_unix(client_id, client_path.as_ptr()) };
 
     assert!(
         common::wait_for_event(client_id, common::EVENT_CONNECT, 2000)
@@ -600,14 +600,14 @@ async fn test_session_api_does_not_fabricate_data() {
     use std::ptr;
 
     let _guard = common::begin_event_test();
-    net_init(Some(common::mock_callback), std::ptr::null_mut());
+    unsafe { net_init(Some(common::mock_callback), std::ptr::null_mut()); }
 
     // 1) set_session 不得再造出一个"可读"的 session
     let id = net_create_socket();
     let payload = [1u8, 2, 3, 4, 5, 6];
-    rust_c_net::net_set_session(id, payload.as_ptr(), payload.len());
+    unsafe { rust_c_net::net_set_session(id, payload.as_ptr(), payload.len()) };
     assert_eq!(
-        net_get_session(id, std::ptr::null_mut(), 0),
+        unsafe { net_get_session(id, std::ptr::null_mut(), 0) },
         0,
         "net_set_session 不应再伪造 session（假实现比没有更糟，R-M2）"
     );
@@ -616,7 +616,7 @@ async fn test_session_api_does_not_fabricate_data() {
     //    会往 last_session 写 4 字节假数据）
     let cert = CString::new(include_str!("./cert.pem")).unwrap();
     let key = CString::new(include_str!("./key.pem")).unwrap();
-    let sc_id = net_create_secure_context(cert.as_ptr(), key.as_ptr(), ptr::null());
+    let sc_id = unsafe { net_create_secure_context(cert.as_ptr(), key.as_ptr(), ptr::null()) };
     let server_id = net_create_server();
     net_listen_tls(server_id, 0, 128, false, false, sc_id);
     assert!(
@@ -627,7 +627,7 @@ async fn test_session_api_does_not_fabricate_data() {
     );
 
     let mut addr_buf = [0i8; 256];
-    net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len()); }
     let addr = unsafe { CStr::from_ptr(addr_buf.as_ptr()) }
         .to_string_lossy()
         .into_owned();
@@ -636,7 +636,7 @@ async fn test_session_api_does_not_fabricate_data() {
     let host = CString::new("127.0.0.1").unwrap();
     let sni = CString::new("localhost").unwrap();
     let client_id = net_create_socket();
-    net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    unsafe { net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0); }
     assert!(
         common::wait_for_event(client_id, common::EVENT_CONNECT, 3000)
             .await
@@ -648,7 +648,7 @@ async fn test_session_api_does_not_fabricate_data() {
     // 修复前 dummy 正是在这条路径上被写进去的
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
-        net_get_session(client_id, std::ptr::null_mut(), 0),
+        unsafe { net_get_session(client_id, std::ptr::null_mut(), 0) },
         0,
         "TLS 握手后不得出现 dummy session"
     );

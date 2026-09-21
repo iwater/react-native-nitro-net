@@ -19,7 +19,7 @@ async fn test_tls_keylogging() {
     clear_events();
 
     // 1. Initialize
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()) };
 
     // 2. Create Secure Context (reusing certs from tls_tests if possible, but let's assume we need them)
     // For simplicity, we can use a dummy cert/key or skip verification
@@ -28,7 +28,7 @@ async fn test_tls_keylogging() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    let sc_id = unsafe { net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()) };
 
     // 3. Start TLS Server
     let server_id = net_create_server();
@@ -36,7 +36,7 @@ async fn test_tls_keylogging() {
     wait_for_event(server_id, EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
-    rust_c_net::net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { rust_c_net::net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len()) };
     let addr_str = unsafe { std::ffi::CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
     let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
 
@@ -46,7 +46,7 @@ async fn test_tls_keylogging() {
 
     let host = CString::new("127.0.0.1").unwrap();
     let sni = CString::new("localhost").unwrap();
-    net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    unsafe { net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0); }
 
     // 5. Wait for connection
     let connect_event = wait_for_event(client_id, EVENT_CONNECT, 2000).await;
@@ -73,7 +73,7 @@ async fn test_tls_ocsp_stapling() {
     clear_events();
 
     // 1. Initialize
-    net_init(Some(mock_callback), ptr::null_mut());
+    unsafe { net_init(Some(mock_callback), ptr::null_mut()) };
 
     // 2. Create Secure Context
     let cert_pem = include_str!("./cert.pem");
@@ -81,11 +81,11 @@ async fn test_tls_ocsp_stapling() {
     
     let cert_cstr = CString::new(cert_pem).unwrap();
     let key_cstr = CString::new(key_pem).unwrap();
-    let sc_id = net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null());
+    let sc_id = unsafe { net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()) };
 
     // 3. Set OCSP Response
     let dummy_ocsp = vec![0x30, 0x01, 0x02, 0x03]; // Simplified dummy OCSP
-    net_secure_context_set_ocsp_response(sc_id, dummy_ocsp.as_ptr(), dummy_ocsp.len());
+    unsafe { net_secure_context_set_ocsp_response(sc_id, dummy_ocsp.as_ptr(), dummy_ocsp.len()) };
 
     // 4. Start TLS Server
     let server_id = net_create_server();
@@ -93,7 +93,7 @@ async fn test_tls_ocsp_stapling() {
     wait_for_event(server_id, EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
-    rust_c_net::net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len());
+    unsafe { rust_c_net::net_get_server_local_address(server_id, addr_buf.as_mut_ptr(), addr_buf.len()) };
     let addr_str = unsafe { std::ffi::CStr::from_ptr(addr_buf.as_ptr()).to_string_lossy() };
     let port: u16 = addr_str.split(':').last().unwrap().parse().unwrap();
 
@@ -101,7 +101,7 @@ async fn test_tls_ocsp_stapling() {
     let client_id = net_create_socket();
     let host = CString::new("127.0.0.1").unwrap();
     let sni = CString::new("localhost").unwrap();
-    net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0);
+    unsafe { net_connect_tls(client_id, host.as_ptr(), port as i32, sni.as_ptr(), 0); }
 
     // 6. Wait for connection
     let connect_event = wait_for_event(client_id, EVENT_CONNECT, 2000).await;
