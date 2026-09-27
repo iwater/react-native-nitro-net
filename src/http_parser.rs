@@ -11,10 +11,25 @@ const MAX_READ_CHUNK: usize = 256 * 1024;
 /// 否则 `env_end + 2 + chunk_len + 2` 会回绕绕过长度检查，导致 slice 越界 panic。
 const MAX_CHUNK_LEN: usize = 64 * 1024 * 1024;
 
-/// header 段（尚未解析完成前）的缓冲上限。对端可以一直不发结尾空行，
-/// 若不设上限，坏数据会留在 buf 里反复失败并无界增长（R-H4）。
-/// body 阶段不设限：body 会被逐 chunk drain，chunked 路径由 Task 1 的校验保护。
-const MAX_HEADER_BUF: usize = 64 * 1024;
+/// head 段（尚未解析完成前）的大小上限，对齐 node 的 `http.maxHeaderSize`。
+///
+/// ⚠️ **计的是整个 head**（请求行 + 全部 header + 结尾空行），不是单个 header，
+/// 也不是 header 的**个数**。node v22.12.0 实测：
+///   · 单行 header 取值 16370B（head 16377B）→ 200；16380B（head 16387B）→ 拒
+///   · 17 个 header 共 16203B → 200；18 个共 17214B → 拒
+///   · **2002 个**极小 header（共 16035B）→ **200** ⇒ node 没有个数上限，
+///     「上限是 2000 个」那个印象是错的（2000 是 `server.maxHeadersCount` 那个
+///     user-land 的截断阈值，不是解析器的拒绝阈值）
+///   · 超长 path（请求行 16427B）→ 拒 ⇒ **请求行也算在 head 里**
+///
+/// ⚠️ 判定必须用 **head 长度**而不是 `buf.len()`：同一个 read chunk 里可能同时含
+/// head 与 body，用 `buf.len()` 会把大 body 的 POST 误判成 header 超限。
+/// 实测：200KB body 单次 write 能通过旧的 64KB 检查，只是因为读取分片恰好没超过
+/// 64KB —— 把阈值换成 16384 就会误伤。
+const MAX_HEADER_SIZE: usize = 16 * 1024;
+
+/// head 的结束标记。第一个出现的位置就是 head 的末尾（body 不可能排在它前面）。
+const HEAD_TERMINATOR: &[u8] = b"\r\n\r\n";
 
 pub enum ParserMode {
     Request,
@@ -78,6 +93,23 @@ impl HttpParser {
         }
     }
 
+    /// 当前缓冲里**属于 head 的字节数**：找到 `\r\n\r\n` 就截止到它（含），
+    /// 否则整段缓冲都还算 head（结尾空行尚未到达）。
+    ///
+    /// 用这个而不是 `buf.len()`，是为了在「head 与 body 同处一个 chunk」时
+    /// 不把 body 算进 head 大小（见 `MAX_HEADER_SIZE` 的注释）。
+    /// 第一个 `\r\n\r\n` 一定就是 head 的末尾 —— body 排在它之后。
+    fn head_len(&self) -> usize {
+        match self
+            .buf
+            .windows(HEAD_TERMINATOR.len())
+            .position(|w| w == HEAD_TERMINATOR)
+        {
+            Some(i) => i + HEAD_TERMINATOR.len(),
+            None => self.buf.len(),
+        }
+    }
+
     pub fn feed(&mut self, data: &[u8]) -> Result<Option<ParsedMessage>, String> {
         let has_new_data = !data.is_empty();
         let has_existing_data = !self.buf.is_empty();
@@ -86,13 +118,20 @@ impl HttpParser {
             log::debug!("HttpParser: feed called with {} bytes, total buf len: {}, headers_parsed: {}", data.len(), self.buf.len(), self.headers_parsed);
         }
         
-        // headers 未解析完成前限制缓冲大小：对端只要一直不发结尾空行
-        // 就能把内存撑爆，并让后续 feed 反复在坏数据上失败。
-        if !self.headers_parsed && self.buf.len() > MAX_HEADER_BUF {
-            return Err(format!(
-                "Header section exceeds {}KB limit",
-                MAX_HEADER_BUF / 1024
-            ));
+        // head 未解析完成前限制它的大小：对端只要一直不发结尾空行，坏数据就会留在
+        // buf 里反复失败并无界增长（R-H4）；而发得太大时 node 也会按
+        // `http.maxHeaderSize` 拒掉（`HPE_HEADER_OVERFLOW` ⇒ 431）。
+        // body 阶段不设限：body 会被逐 chunk drain，chunked 路径由 Task 1 的校验保护。
+        if !self.headers_parsed {
+            let head_len = self.head_len();
+            if head_len > MAX_HEADER_SIZE {
+                // 错误码对齐 node 的 http_parser（`HPE_HEADER_OVERFLOW`）：上层据此回
+                // **431** 而不是 400。冒号后是人类可读说明，上层只取码。
+                return Err(format!(
+                    "HPE_HEADER_OVERFLOW: head section is {} bytes, exceeds {} bytes",
+                    head_len, MAX_HEADER_SIZE
+                ));
+            }
         }
 
         if !self.headers_parsed {

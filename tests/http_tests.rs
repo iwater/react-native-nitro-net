@@ -198,7 +198,8 @@ fn test_chunked_extension_accepted() {
     assert!(msg.complete);
 }
 
-/// header 段还没结束就撑到 64KB 以上：必须报错，而不是让 buf 无界增长（R-H4）。
+/// head 段超过 `http.maxHeaderSize`（16384，对齐 node）必须报错，
+/// 而不是让 buf 无界增长（R-H4）；错误要带 node 的错误码，上层据此回 431。
 #[test]
 fn test_header_section_size_cap() {
     let mut p = HttpParser::new(ParserMode::Request);
@@ -209,9 +210,64 @@ fn test_header_section_size_cap() {
 
     let err = match p.feed(&data) {
         Err(e) => e,
-        Ok(_) => panic!("超过 64KB 的 header 段必须报错，却返回了 Ok"),
+        Ok(_) => panic!("超过 maxHeaderSize 的 head 段必须报错，却返回了 Ok"),
     };
-    assert!(err.contains("64KB"), "错误信息应说明 header 段超限，got {}", err);
+    assert!(
+        err.starts_with("HPE_HEADER_OVERFLOW"),
+        "错误应带 node 的错误码（上层据此回 431 而不是 400），got {}",
+        err
+    );
+}
+
+/// 阈值两侧各测一次：**未**超限的 head 必须能正常解析（不能误杀）。
+///
+/// 两侧的构造长度由断言自证，避免手算阈值时算错方向。
+#[test]
+fn test_header_section_size_cap_boundary() {
+    let build = |n: usize| {
+        let mut req = String::from("GET / HTTP/1.1\r\nHost: a\r\n");
+        for i in 0..n {
+            req.push_str(&format!("X-F{}: {}\r\n", i, "v".repeat(1000)));
+        }
+        req.push_str("\r\n");
+        req
+    };
+
+    let under = build(15);
+    assert!(under.len() < 16 * 1024, "under 应小于上限，实际 {}", under.len());
+    let mut p = HttpParser::new(ParserMode::Request);
+    let r = p.feed(under.as_bytes());
+    assert!(r.is_ok(), "未超限的 head 不该报错，got {:?}", r.err());
+    let msg = r.unwrap().expect("未超限的 head 应当解析完成");
+    assert_eq!(msg.method.as_deref(), Some("GET"));
+
+    let over = build(17);
+    assert!(over.len() > 16 * 1024, "over 应大于上限，实际 {}", over.len());
+    let mut p2 = HttpParser::new(ParserMode::Request);
+    match p2.feed(over.as_bytes()) {
+        Err(e) => assert!(e.starts_with("HPE_HEADER_OVERFLOW"), "got {}", e),
+        Ok(_) => panic!("超限的 head 必须报错，却返回了 Ok"),
+    }
+}
+
+/// head 与 body 在**同一个 feed** 里：head 很小、body 很大 ⇒ 不能误判成 head 超限。
+///
+/// 这是把阈值从 64KB 降到 16384 时最容易踩的坑：若按 `buf.len()` 判，一个
+/// 「小 header + 大 body」的 POST 会直接撞上上限（实测 200KB body 单次 write
+/// 在旧阈值下只是**恰好**没超，换成 16384 就会误伤）。
+#[test]
+fn test_large_body_does_not_trip_header_cap() {
+    let head = b"POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 200000\r\n\r\n";
+    let mut data = Vec::from(&head[..]);
+    data.extend_from_slice(&vec![b'x'; 200_000]);
+    assert!(data.len() > 16 * 1024, "构造的总长应当远超上限，实际 {}", data.len());
+
+    let mut p = HttpParser::new(ParserMode::Request);
+    let r = p.feed(&data);
+    assert!(r.is_ok(), "大 body 不能被当成 head 超限，got {:?}", r.err());
+    let msg = r.unwrap().expect("head 应当解析完成");
+    assert_eq!(msg.method.as_deref(), Some("POST"));
+    assert!(msg.is_headers, "返回的应当是 headers 段");
 }
 
 /// 解析错误必须经 FFI 以 `ERROR:` 前缀透出，且坏数据被清空、后续数据仍可解析。
