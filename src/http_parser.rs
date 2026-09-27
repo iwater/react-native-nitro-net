@@ -31,6 +31,86 @@ const MAX_HEADER_SIZE: usize = 16 * 1024;
 /// head 的结束标记。第一个出现的位置就是 head 的末尾（body 不可能排在它前面）。
 const HEAD_TERMINATOR: &[u8] = b"\r\n\r\n";
 
+/// httparse 的错误 → node `clientError` 的 `err.code` + `err.message`。
+///
+/// 返回值形如 `"<HPE 码>: <node 的 message 原文>"`；上层（TS）按**第一个冒号**切开，
+/// 分别填进 `err.code` 与 `err.message`。node 的 message 文本逐字取自
+/// `lib/_http_common.js` 的 `HPE_*` 表（v22.12.0 实测，见 parity 用例的对照表）。
+///
+/// ⚠️ **不可能逐案对齐**：httparse 只给 7 个**粗粒度**变体，而 node（llhttp）按
+/// **状态机位置**报码 —— 同一个 `Token` 在方法位置是 `HPE_INVALID_METHOD`、
+/// 在 header 名位置是 `HPE_INVALID_HEADER_TOKEN`。所以这里先用
+/// 「解析到哪一步」反推位置：`method` / `path` / `version` 里**第一个还是 None 的**
+/// 就是出错的那一格，三格都填上了才按变体分类（那必是 header 阶段）。
+///
+/// 已实测**对不上**的两格（parity 用例里按「允许差异」登记，不要当成 bug）：
+///   · `GE T / HTTP/1.1`（方法里带空格）：httparse 当成 方法=`GE`、path=` T /`、
+///     版本非法 ⇒ 本侧报 `HPE_INVALID_VERSION`，而 node 报 `HPE_INVALID_METHOD`；
+///   · header 个数超过本侧 64 槽：node **没有**这个上限（实测它接受 2002 个，
+///     只有 head **字节数**上限）⇒ `HPE_TOO_MANY_HEADERS` 是**本侧特有**的码，
+///     node 永远不会给出它。
+fn node_parse_error(
+    e: httparse::Error,
+    method: Option<&str>,
+    path: Option<&str>,
+    version: Option<u8>,
+) -> String {
+    // —— 请求行阶段：按「还没填上的第一格」定位（比 httparse 的变体准）
+    if method.is_none() {
+        return "HPE_INVALID_METHOD: Parse Error: Invalid method encountered".to_string();
+    }
+    if path.is_none() {
+        return "HPE_INVALID_URL: Parse Error: Invalid char in url path".to_string();
+    }
+    if version.is_none() {
+        return "HPE_INVALID_VERSION: Parse Error: Invalid HTTP version".to_string();
+    }
+    // —— header 阶段
+    match e {
+        httparse::Error::HeaderName => {
+            "HPE_INVALID_HEADER_TOKEN: Parse Error: Invalid header token".to_string()
+        }
+        httparse::Error::HeaderValue => {
+            "HPE_INVALID_HEADER_TOKEN: Parse Error: Invalid header value char".to_string()
+        }
+        // obs-fold（折行续接）在 node 上就是这条 —— 实测
+        // `X: v\r\n\tfolded` → `Unexpected whitespace after header value`
+        httparse::Error::NewLine => {
+            "HPE_INVALID_HEADER_TOKEN: Parse Error: Unexpected whitespace after header value"
+                .to_string()
+        }
+        httparse::Error::Token => {
+            "HPE_INVALID_HEADER_TOKEN: Parse Error: Invalid header token".to_string()
+        }
+        httparse::Error::TooManyHeaders => {
+            "HPE_TOO_MANY_HEADERS: Parse Error: Too many headers".to_string()
+        }
+        httparse::Error::Status => {
+            "HPE_INVALID_STATUS: Parse Error: Invalid response status".to_string()
+        }
+        httparse::Error::Version => {
+            "HPE_INVALID_VERSION: Parse Error: Invalid HTTP version".to_string()
+        }
+    }
+}
+
+/// 响应解析（客户端方向）的错误 → node 的错误码 + message。
+///
+/// 与 [`node_parse_error`] 同构，但响应行只有「版本 / 状态码」两格可用来定位。
+fn node_response_parse_error(
+    e: httparse::Error,
+    version: Option<u8>,
+    code: Option<u16>,
+) -> String {
+    if version.is_none() {
+        return "HPE_INVALID_VERSION: Parse Error: Invalid HTTP version".to_string();
+    }
+    if code.is_none() {
+        return "HPE_INVALID_STATUS: Parse Error: Invalid response status".to_string();
+    }
+    node_parse_error(e, Some(""), Some(""), Some(0))
+}
+
 pub enum ParserMode {
     Request,
     Response,
@@ -110,6 +190,21 @@ impl HttpParser {
         }
     }
 
+    /// head 是否已经**收全**（结尾空行已到）。
+    ///
+    /// ⚠️ 目前**没有调用点**，而且这是刻意的：曾经想用它兜「head 收全了但 httparse 只说
+    /// `Partial`」这种**假设的**组合，直接测 httparse 发现**这种组合不存在** ——
+    /// 对 `\x00\x01\x02 not-a-request\r\n\r\n`、`HTTP/1.1 200 OK\r\n\r\n`、
+    /// `GET /a\x00b HTTP/1.1…`（path 含 NUL）它**一律返回 `Err(Token)`**，从不 `Partial`。
+    /// 留着这个方法是为了下次有人再想加那道兜底时能一眼看到「已经测过、不存在」。
+    /// **别在没重新测的情况下把它接进 `feed()`。**
+    #[allow(dead_code)]
+    fn head_complete(&self) -> bool {
+        self.buf
+            .windows(HEAD_TERMINATOR.len())
+            .any(|w| w == HEAD_TERMINATOR)
+    }
+
     pub fn feed(&mut self, data: &[u8]) -> Result<Option<ParsedMessage>, String> {
         let has_new_data = !data.is_empty();
         let has_existing_data = !self.buf.is_empty();
@@ -126,11 +221,16 @@ impl HttpParser {
             let head_len = self.head_len();
             if head_len > MAX_HEADER_SIZE {
                 // 错误码对齐 node 的 http_parser（`HPE_HEADER_OVERFLOW`）：上层据此回
-                // **431** 而不是 400。冒号后是人类可读说明，上层只取码。
-                return Err(format!(
-                    "HPE_HEADER_OVERFLOW: head section is {} bytes, exceeds {} bytes",
-                    head_len, MAX_HEADER_SIZE
-                ));
+                // **431** 而不是 400。message 用 node 的**原文**（不带字节数 —— node 也不带），
+                // 具体字节数只进日志：`err.message` 是要与 node 逐字比对的判据。
+                log::debug!(
+                    "HttpParser: head section is {} bytes, exceeds {}",
+                    head_len,
+                    MAX_HEADER_SIZE
+                );
+                return Err(
+                    "HPE_HEADER_OVERFLOW: Parse Error: Header overflow".to_string()
+                );
             }
         }
 
@@ -176,6 +276,20 @@ impl HttpParser {
                 self.headers_parsed = true;
                 let method = req.method.ok_or("Missing method")?.to_string();
                 let path = req.path.ok_or("Missing path")?.to_string();
+                // node `checkInvalidPathChars`：path 只允许 `\u0021-\u00ff`（空格与控制字符非法）。
+                //
+                // ⚠️ **目前是兜底，正常路径上不会触发**：实测 httparse 对含控制字符的 path
+                //    自己就返回 `Err(Token)`（`GET /a\x00b HTTP/1.1…` → `path=None`），
+                //    于是上面那条 `node_parse_error` 已经给出 `HPE_INVALID_URL`。
+                //    留着它是因为它与 `head_complete` 那道兜底**方向相反**：
+                //    这道只会让本侧**更接近** node（多拒一个 node 也拒的输入），
+                //    不会像「把 Partial 当错误」那样可能误伤合法请求 ⇒ 留着是净收益。
+                //    字节 ≥ 0x80 合法（多字节 UTF-8 path 在 node 上也能过）。
+                if path.bytes().any(|b| b < 0x21) {
+                    return Err(
+                        "HPE_INVALID_URL: Parse Error: Invalid char in url path".to_string()
+                    );
+                }
                 let version = req.version.ok_or("Missing version")?;
                 let is_connect = method.to_uppercase() == "CONNECT";
                 // RFC 9110 §7.8 的升级请求：**同时**带 `Upgrade` 头和 `Connection: upgrade`。
@@ -236,7 +350,8 @@ impl HttpParser {
                 Ok(Some(final_msg))
             }
             Ok(httparse::Status::Partial) => Ok(None),
-            Err(e) => Err(format!("Parse error: {}", e)),
+            // 用「已经填到哪一格」反推错误位置（httparse 的变体太粗），见 `node_parse_error`
+            Err(e) => Err(node_parse_error(e, req.method, req.path, req.version)),
         }
     }
 
@@ -313,7 +428,7 @@ impl HttpParser {
                 Ok(Some(final_msg))
             }
             Ok(httparse::Status::Partial) => Ok(None),
-            Err(e) => Err(format!("Parse error: {}", e)),
+            Err(e) => Err(node_response_parse_error(e, res.version, res.code)),
         }
     }
 
@@ -527,5 +642,78 @@ impl HttpParserState {
             pending_messages: VecDeque::new(),
             last_body: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod node_error_mapping_tests {
+    use super::*;
+
+    fn req_err(e: httparse::Error, m: Option<&str>, p: Option<&str>, v: Option<u8>) -> String {
+        node_parse_error(e, m, p, v)
+    }
+
+    /// 请求行阶段：按「还没填上的第一格」定位，与 httparse 的粗粒度变体无关。
+    #[test]
+    fn request_line_position_wins_over_variant() {
+        // method 还没填上 ⇒ 一律 INVALID_METHOD（httparse 给的也是 Token）
+        assert_eq!(
+            req_err(httparse::Error::Token, None, None, None),
+            "HPE_INVALID_METHOD: Parse Error: Invalid method encountered"
+        );
+        // method 有、path 没有 ⇒ INVALID_URL（实测 `GET /a\x00b …` 就是这一格，
+        // 且 node 也报 HPE_INVALID_URL）
+        assert_eq!(
+            req_err(httparse::Error::Token, Some("GET"), None, None),
+            "HPE_INVALID_URL: Parse Error: Invalid char in url path"
+        );
+        // 前两格都有、version 没有 ⇒ INVALID_VERSION
+        assert_eq!(
+            req_err(httparse::Error::Version, Some("GET"), Some("/"), None),
+            "HPE_INVALID_VERSION: Parse Error: Invalid HTTP version"
+        );
+    }
+
+    /// 三格都填上 ⇒ 必是 header 阶段，按变体分类（文本取自 node v22.12.0 实测）。
+    #[test]
+    fn header_phase_uses_variant() {
+        let filled = (Some("GET"), Some("/"), Some(1));
+        assert_eq!(
+            req_err(httparse::Error::HeaderName, filled.0, filled.1, filled.2),
+            "HPE_INVALID_HEADER_TOKEN: Parse Error: Invalid header token"
+        );
+        assert_eq!(
+            req_err(httparse::Error::HeaderValue, filled.0, filled.1, filled.2),
+            "HPE_INVALID_HEADER_TOKEN: Parse Error: Invalid header value char"
+        );
+        // ⚠️ 本侧特有：node 没有 header 个数上限（实测它接受 2002 个），
+        // 所以这个码 node 永远不会给出 —— 别拿它去比对 node。
+        assert_eq!(
+            req_err(httparse::Error::TooManyHeaders, filled.0, filled.1, filled.2),
+            "HPE_TOO_MANY_HEADERS: Parse Error: Too many headers"
+        );
+    }
+
+    /// 响应方向：只有版本/状态码两格可定位。
+    #[test]
+    fn response_phase_positions() {
+        assert_eq!(
+            node_response_parse_error(httparse::Error::Version, None, None),
+            "HPE_INVALID_VERSION: Parse Error: Invalid HTTP version"
+        );
+        assert_eq!(
+            node_response_parse_error(httparse::Error::Status, Some(1), None),
+            "HPE_INVALID_STATUS: Parse Error: Invalid response status"
+        );
+    }
+
+    /// 映射出来的串必须**恰好一个**「码: 文本」形状：上层按第一个冒号切，
+    /// 文本里再出现冒号（node 的 message 本身就带，如 `Parse Error: …`）不能把码切坏。
+    #[test]
+    fn code_and_message_split_at_first_colon() {
+        let s = req_err(httparse::Error::Token, None, None, None);
+        let (code, rest) = s.split_once(':').expect("必须含冒号");
+        assert_eq!(code, "HPE_INVALID_METHOD");
+        assert_eq!(rest, " Parse Error: Invalid method encountered");
     }
 }
