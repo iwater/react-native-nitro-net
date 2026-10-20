@@ -111,7 +111,8 @@ async fn nested_tls_roundtrip_over_https_proxy() {
     let host = CString::new("127.0.0.1").unwrap();
     let proxy_host = CString::new("127.0.0.1").unwrap();
     let sni = CString::new("localhost").unwrap();
-    let sc = ca_context();
+    let origin_sc = ca_context();
+    let proxy_sc = ca_context();
 
     unsafe {
         net_connect_tls_with_https_proxy(
@@ -120,13 +121,13 @@ async fn nested_tls_roundtrip_over_https_proxy() {
             443,
             sni.as_ptr(),
             1,
-            sc,
+            origin_sc,
             proxy_host.as_ptr(),
             proxy_port as i32,
             std::ptr::null(),
             sni.as_ptr(),
             1,
-            sc,
+            proxy_sc,
         )
     };
 
