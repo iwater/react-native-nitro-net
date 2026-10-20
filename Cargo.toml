@@ -3,6 +3,8 @@ name = "rust-c-net"
 version = "0.1.0"
 edition = "2021"
 description = "Node.js net implementation for React Native"
+# spikes/ 是独立 crate（M0a 等可行性验证），不进发布包
+exclude = ["spikes"]
 
 [lib]
 name = "rust_c_net"

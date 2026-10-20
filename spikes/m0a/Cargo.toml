@@ -1,0 +1,26 @@
+[package]
+name = "m0a-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# 独立 crate：不并入 rust_c_net 的构建/发布（见 rust_c_net/Cargo.toml 的 exclude）
+[workspace]
+
+[lib]
+name = "m0a_spike"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+btls = { version = "0.5.6", features = ["prefix-symbols"] }
+wreq-proto = "0.2.6"
+http2 = { version = "0.5.20", features = ["unstable"] }
+tokio = { version = "1", features = ["rt-multi-thread", "io-util", "macros"] }
+bytes = "1"
+
+# 与 rust_c_net 的发布口径一致，便于包体对比
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
