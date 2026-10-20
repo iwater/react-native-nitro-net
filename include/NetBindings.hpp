@@ -108,6 +108,27 @@ void net_connect_tls_with_proxy(uint32_t id,
                                 int proxy_port,
                                 const char *proxy_authorization);
 
+/// 通过 SOCKS4/SOCKS5 代理建立 TLS 连接。
+///
+/// `secure_context_id == 0` 表示不使用自定义 SecureContext。
+/// `proxy_version` 为 4 或 5；SOCKS4 使用 username 作为 userid。
+///
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
+void net_connect_tls_with_socks(uint32_t id,
+                                const char *host,
+                                int port,
+                                const char *server_name,
+                                int reject_unauthorized,
+                                uint32_t secure_context_id,
+                                const char *proxy_host,
+                                int proxy_port,
+                                int proxy_version,
+                                const char *proxy_username,
+                                const char *proxy_password);
+
 /// # Safety
 ///
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），

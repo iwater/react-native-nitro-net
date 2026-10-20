@@ -44,10 +44,41 @@ const READ_BUFFER_SIZE: usize = 16 * 1024;
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-pub struct ProxyConfig {
-    pub host: String,
-    pub port: u16,
-    pub authorization: Option<String>,
+pub enum ProxyConfig {
+    HttpConnect {
+        host: String,
+        port: u16,
+        authorization: Option<String>,
+    },
+    Socks5 {
+        host: String,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+    },
+    Socks4 {
+        host: String,
+        port: u16,
+        user_id: Option<String>,
+    },
+}
+
+impl ProxyConfig {
+    fn host(&self) -> &str {
+        match self {
+            ProxyConfig::HttpConnect { host, .. }
+            | ProxyConfig::Socks5 { host, .. }
+            | ProxyConfig::Socks4 { host, .. } => host,
+        }
+    }
+
+    fn port(&self) -> u16 {
+        match self {
+            ProxyConfig::HttpConnect { port, .. }
+            | ProxyConfig::Socks5 { port, .. }
+            | ProxyConfig::Socks4 { port, .. } => *port,
+        }
+    }
 }
 
 const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,7 +92,7 @@ fn format_authority(host: &str, port: u16) -> String {
     }
 }
 
-async fn proxy_connect(
+async fn http_connect(
     stream: &mut TcpStream,
     authority: &str,
     authorization: Option<&str>,
@@ -120,6 +151,223 @@ async fn proxy_connect(
         return Err(status_line.to_string());
     }
     Ok(())
+}
+
+async fn socks5_connect(
+    stream: &mut TcpStream,
+    host: &str,
+    port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<(), String> {
+    let needs_auth = username.is_some() || password.is_some();
+    let methods: &[u8] = if needs_auth { &[0x00, 0x02] } else { &[0x00] };
+    let mut greeting = Vec::with_capacity(2 + methods.len());
+    greeting.push(0x05);
+    greeting.push(methods.len() as u8);
+    greeting.extend_from_slice(methods);
+    stream
+        .write_all(&greeting)
+        .await
+        .map_err(|e| format!("SOCKS5 greeting write: {}", e))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("SOCKS5 greeting flush: {}", e))?;
+
+    let mut response = [0u8; 2];
+    stream
+        .read_exact(&mut response)
+        .await
+        .map_err(|e| format!("SOCKS5 greeting read: {}", e))?;
+    if response[0] != 0x05 {
+        return Err(format!("SOCKS5 invalid version: {:#x}", response[0]));
+    }
+
+    match response[1] {
+        0x00 => {}
+        0x02 => {
+            let user = username.unwrap_or("");
+            let pass = password.unwrap_or("");
+            if user.len() > 255 || pass.len() > 255 {
+                return Err("SOCKS5 username/password too long".to_string());
+            }
+            let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
+            auth.push(0x01);
+            auth.push(user.len() as u8);
+            auth.extend_from_slice(user.as_bytes());
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass.as_bytes());
+            stream
+                .write_all(&auth)
+                .await
+                .map_err(|e| format!("SOCKS5 auth write: {}", e))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| format!("SOCKS5 auth flush: {}", e))?;
+
+            let mut auth_response = [0u8; 2];
+            stream
+                .read_exact(&mut auth_response)
+                .await
+                .map_err(|e| format!("SOCKS5 auth read: {}", e))?;
+            if auth_response[1] != 0x00 {
+                return Err(format!(
+                    "SOCKS5 authentication failed: {:#x}",
+                    auth_response[1]
+                ));
+            }
+        }
+        method => {
+            return Err(format!("SOCKS5 no acceptable auth method: {:#x}", method));
+        }
+    }
+
+    let mut request = Vec::new();
+    request.extend_from_slice(&[0x05, 0x01, 0x00]);
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            request.push(0x01);
+            request.extend_from_slice(&ip.octets());
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            request.push(0x04);
+            request.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            let bytes = host.as_bytes();
+            if bytes.len() > 255 {
+                return Err("SOCKS5 target host too long".to_string());
+            }
+            request.push(0x03);
+            request.push(bytes.len() as u8);
+            request.extend_from_slice(bytes);
+        }
+    }
+    request.push((port >> 8) as u8);
+    request.push((port & 0xff) as u8);
+
+    stream
+        .write_all(&request)
+        .await
+        .map_err(|e| format!("SOCKS5 CONNECT write: {}", e))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("SOCKS5 CONNECT flush: {}", e))?;
+
+    let mut head = [0u8; 4];
+    stream
+        .read_exact(&mut head)
+        .await
+        .map_err(|e| format!("SOCKS5 CONNECT read: {}", e))?;
+    if head[0] != 0x05 {
+        return Err(format!("SOCKS5 invalid reply version: {:#x}", head[0]));
+    }
+    if head[1] != 0x00 {
+        return Err(format!("SOCKS5 CONNECT failed: {:#x}", head[1]));
+    }
+
+    let address_len = match head[3] {
+        0x01 => 4,
+        0x04 => 16,
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream
+                .read_exact(&mut len)
+                .await
+                .map_err(|e| format!("SOCKS5 reply domain length read: {}", e))?;
+            len[0] as usize
+        }
+        atyp => {
+            return Err(format!("SOCKS5 invalid reply address type: {:#x}", atyp));
+        }
+    };
+
+    let mut address = vec![0u8; address_len];
+    stream
+        .read_exact(&mut address)
+        .await
+        .map_err(|e| format!("SOCKS5 reply address read: {}", e))?;
+    let mut bound_port = [0u8; 2];
+    stream
+        .read_exact(&mut bound_port)
+        .await
+        .map_err(|e| format!("SOCKS5 reply port read: {}", e))?;
+    Ok(())
+}
+
+async fn socks4_connect(
+    stream: &mut TcpStream,
+    host: &str,
+    port: u16,
+    user_id: Option<&str>,
+) -> Result<(), String> {
+    let user = user_id.unwrap_or("");
+    let mut request = Vec::new();
+    request.push(0x04);
+    request.push(0x01);
+    request.push((port >> 8) as u8);
+    request.push((port & 0xff) as u8);
+
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        request.extend_from_slice(&ip.octets());
+        request.extend_from_slice(user.as_bytes());
+        request.push(0);
+    } else {
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return Err("SOCKS4 does not support IPv6 targets".to_string());
+        }
+        // SOCKS4a: 0.0.0.1 + userid + domain
+        request.extend_from_slice(&[0, 0, 0, 1]);
+        request.extend_from_slice(user.as_bytes());
+        request.push(0);
+        request.extend_from_slice(host.as_bytes());
+        request.push(0);
+    }
+
+    stream
+        .write_all(&request)
+        .await
+        .map_err(|e| format!("SOCKS4 CONNECT write: {}", e))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("SOCKS4 CONNECT flush: {}", e))?;
+
+    let mut response = [0u8; 8];
+    stream
+        .read_exact(&mut response)
+        .await
+        .map_err(|e| format!("SOCKS4 CONNECT read: {}", e))?;
+    if response[0] != 0x00 {
+        return Err(format!("SOCKS4 invalid reply version: {:#x}", response[0]));
+    }
+    if response[1] != 0x5a {
+        return Err(format!("SOCKS4 CONNECT failed: {:#x}", response[1]));
+    }
+    Ok(())
+}
+
+async fn proxy_handshake(
+    stream: &mut TcpStream,
+    host: &str,
+    port: u16,
+    proxy: &ProxyConfig,
+) -> Result<(), String> {
+    match proxy {
+        ProxyConfig::HttpConnect { authorization, .. } => {
+            let authority = format_authority(host, port);
+            http_connect(stream, &authority, authorization.as_deref()).await
+        }
+        ProxyConfig::Socks5 {
+            username, password, ..
+        } => socks5_connect(stream, host, port, username.as_deref(), password.as_deref()).await,
+        ProxyConfig::Socks4 { user_id, .. } => {
+            socks4_connect(stream, host, port, user_id.as_deref()).await
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -257,7 +505,7 @@ pub async fn handle_tls_socket_connection(
     // 1. Resolve and Connect TCP（元组形式，理由见 handle_socket_connection）
     //    proxy 存在时先连代理；TLS 仍然以目标 host/SNI 握手。
     let (connect_host, connect_port) = match &proxy {
-        Some(p) => (p.host.as_str(), p.port),
+        Some(p) => (p.host(), p.port()),
         None => (host.as_str(), port),
     };
 
@@ -302,12 +550,15 @@ pub async fn handle_tls_socket_connection(
     if let Some(proxy) = &proxy {
         let authority = format_authority(&host, port);
         debug!(
-            "Establishing CONNECT {} via proxy {}:{}",
-            authority, proxy.host, proxy.port
+            "Establishing proxy handshake for {} via {}:{} ({:?})",
+            authority,
+            proxy.host(),
+            proxy.port(),
+            proxy
         );
         match tokio::time::timeout(
             PROXY_CONNECT_TIMEOUT,
-            proxy_connect(&mut tcp_stream, &authority, proxy.authorization.as_deref()),
+            proxy_handshake(&mut tcp_stream, &host, port, proxy),
         )
         .await
         {
@@ -945,7 +1196,7 @@ mod proxy_tests {
         });
 
         let mut client = TcpStream::connect(addr).await.unwrap();
-        proxy_connect(
+        http_connect(
             &mut client,
             "example.com:443",
             Some("Basic dXNlcjpwYXNz"),
@@ -977,10 +1228,83 @@ mod proxy_tests {
         });
 
         let mut client = TcpStream::connect(addr).await.unwrap();
-        let err = proxy_connect(&mut client, "example.com:443", None)
+        let err = http_connect(&mut client, "example.com:443", None)
             .await
             .unwrap_err();
         assert!(err.contains("407"), "unexpected error: {err}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_connect_no_auth() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            socket.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            socket.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut head = [0u8; 4];
+            socket.read_exact(&mut head).await.unwrap();
+            assert_eq!(head, [0x05, 0x01, 0x00, 0x03]);
+            let mut len = [0u8; 1];
+            socket.read_exact(&mut len).await.unwrap();
+            let mut domain = vec![0u8; len[0] as usize];
+            socket.read_exact(&mut domain).await.unwrap();
+            assert_eq!(&domain, b"example.com");
+            let mut port = [0u8; 2];
+            socket.read_exact(&mut port).await.unwrap();
+            assert_eq!(u16::from_be_bytes(port), 443);
+
+            socket
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        socks5_connect(&mut client, "example.com", 443, None, None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks4_connect_domain_with_userid() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 8];
+            socket.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head[..4], &[0x04, 0x01, 0x01, 0xbb]);
+            assert_eq!(&head[4..8], &[0, 0, 0, 1]);
+
+            let mut user = [0u8; 5];
+            socket.read_exact(&mut user).await.unwrap();
+            assert_eq!(&user, b"user\0");
+
+            let mut domain = [0u8; 12];
+            socket.read_exact(&mut domain).await.unwrap();
+            assert_eq!(&domain[..11], b"example.com");
+            assert_eq!(domain[11], 0);
+
+            socket
+                .write_all(&[0x00, 0x5a, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        socks4_connect(&mut client, "example.com", 443, Some("user"))
+            .await
+            .unwrap();
         server.await.unwrap();
     }
 }

@@ -332,10 +332,121 @@ pub unsafe extern "C" fn net_connect_tls_with_proxy(
             *ctx.sni.lock().unwrap() = Some(sni_str_clone);
         }
         let reject_unauthorized_bool = reject_unauthorized != 0;
-        let proxy = ProxyConfig {
+        let proxy = ProxyConfig::HttpConnect {
             host: proxy_host_str,
             port: proxy_port as u16,
             authorization,
+        };
+        handle_tls_socket_connection(
+            id,
+            host_str,
+            port as u16,
+            sni_str,
+            reject_unauthorized_bool,
+            if secure_context_id == 0 {
+                None
+            } else {
+                Some(secure_context_id)
+            },
+            Some(proxy),
+        )
+        .await;
+    });
+}
+
+/// 通过 SOCKS4/SOCKS5 代理建立 TLS 连接。
+///
+/// `secure_context_id == 0` 表示不使用自定义 SecureContext。
+/// `proxy_version` 为 4 或 5；SOCKS4 使用 username 作为 userid。
+///
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
+#[no_mangle]
+pub unsafe extern "C" fn net_connect_tls_with_socks(
+    id: u32,
+    host: *const c_char,
+    port: c_int,
+    server_name: *const c_char,
+    reject_unauthorized: c_int,
+    secure_context_id: u32,
+    proxy_host: *const c_char,
+    proxy_port: c_int,
+    proxy_version: c_int,
+    proxy_username: *const c_char,
+    proxy_password: *const c_char,
+) {
+    if host.is_null() || proxy_host.is_null() {
+        return;
+    }
+
+    let host_str = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
+    let proxy_host_str = unsafe { CStr::from_ptr(proxy_host).to_string_lossy().into_owned() };
+
+    if !(0..=65535).contains(&port) || !(0..=65535).contains(&proxy_port) {
+        emit_event(
+            id,
+            NET_EVENT_ERROR,
+            format!("Invalid port: target={} proxy={}", port, proxy_port).as_bytes(),
+        );
+        return;
+    }
+    if proxy_version != 4 && proxy_version != 5 {
+        emit_event(
+            id,
+            NET_EVENT_ERROR,
+            format!("Invalid SOCKS version: {}", proxy_version).as_bytes(),
+        );
+        return;
+    }
+
+    let sni_str = if !server_name.is_null() {
+        unsafe { CStr::from_ptr(server_name).to_string_lossy().into_owned() }
+    } else {
+        host_str.clone()
+    };
+
+    let username = if proxy_username.is_null() {
+        None
+    } else {
+        let value = unsafe {
+            CStr::from_ptr(proxy_username)
+                .to_string_lossy()
+                .into_owned()
+        };
+        if value.is_empty() { None } else { Some(value) }
+    };
+    let password = if proxy_password.is_null() {
+        None
+    } else {
+        let value = unsafe {
+            CStr::from_ptr(proxy_password)
+                .to_string_lossy()
+                .into_owned()
+        };
+        if value.is_empty() { None } else { Some(value) }
+    };
+
+    let sni_str_clone = sni_str.clone();
+    get_runtime().spawn(async move {
+        if let Some(ctx) = SOCKET_MAP.get(&id) {
+            *ctx.sni.lock().unwrap() = Some(sni_str_clone);
+        }
+        let reject_unauthorized_bool = reject_unauthorized != 0;
+        let proxy = if proxy_version == 5 {
+            ProxyConfig::Socks5 {
+                host: proxy_host_str,
+                port: proxy_port as u16,
+                username,
+                password,
+            }
+        } else {
+            ProxyConfig::Socks4 {
+                host: proxy_host_str,
+                port: proxy_port as u16,
+                user_id: username,
+            }
         };
         handle_tls_socket_connection(
             id,
