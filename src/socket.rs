@@ -43,12 +43,30 @@ const READ_BUFFER_SIZE: usize = 16 * 1024;
 // HTTP CONNECT proxy (方案 A)
 // -----------------------------------------------------------------------------
 
+/// `https://` 代理那一跳的 TLS 参数。
+///
+/// 与源站的 TLS 参数**完全独立**：两个 `secure_context_id` 可以指向不同的 CA/客户端证书，
+/// 校验结论也分别上报（`Proxy TLS error` vs `TLS error`）。
+#[derive(Debug, Clone)]
+pub struct ProxyTlsConfig {
+    pub server_name: String,
+    pub reject_unauthorized: bool,
+    pub secure_context_id: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 pub enum ProxyConfig {
     HttpConnect {
         host: String,
         port: u16,
         authorization: Option<String>,
+    },
+    /// 先与代理做 TLS#1，再在隧道里 CONNECT，最后与源站做 TLS#2。
+    HttpsConnect {
+        host: String,
+        port: u16,
+        authorization: Option<String>,
+        tls: ProxyTlsConfig,
     },
     Socks5 {
         host: String,
@@ -67,6 +85,7 @@ impl ProxyConfig {
     fn host(&self) -> &str {
         match self {
             ProxyConfig::HttpConnect { host, .. }
+            | ProxyConfig::HttpsConnect { host, .. }
             | ProxyConfig::Socks5 { host, .. }
             | ProxyConfig::Socks4 { host, .. } => host,
         }
@@ -75,6 +94,7 @@ impl ProxyConfig {
     fn port(&self) -> u16 {
         match self {
             ProxyConfig::HttpConnect { port, .. }
+            | ProxyConfig::HttpsConnect { port, .. }
             | ProxyConfig::Socks5 { port, .. }
             | ProxyConfig::Socks4 { port, .. } => *port,
         }
@@ -369,7 +389,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     match proxy {
-        ProxyConfig::HttpConnect { authorization, .. } => {
+        // https 代理的 CONNECT 跑在已建立的 TLS#1 上，走同一段报文逻辑
+        ProxyConfig::HttpConnect { authorization, .. }
+        | ProxyConfig::HttpsConnect { authorization, .. } => {
             let authority = format_authority(host, port);
             http_connect(stream, &authority, authorization.as_deref()).await
         }
@@ -1188,6 +1210,22 @@ mod proxy_tests {
     fn format_authority_brackets_ipv6() {
         assert_eq!(format_authority("example.com", 443), "example.com:443");
         assert_eq!(format_authority("::1", 443), "[::1]:443");
+    }
+
+    #[test]
+    fn https_proxy_config_exposes_host_and_port() {
+        let p = ProxyConfig::HttpsConnect {
+            host: "proxy.local".into(),
+            port: 443,
+            authorization: Some("Basic x".into()),
+            tls: ProxyTlsConfig {
+                server_name: "proxy.local".into(),
+                reject_unauthorized: true,
+                secure_context_id: None,
+            },
+        };
+        assert_eq!(p.host(), "proxy.local");
+        assert_eq!(p.port(), 443);
     }
 
     /// 代理握手不能锁死在 `TcpStream` 上：https 代理那一条链路是
