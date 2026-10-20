@@ -73,6 +73,34 @@ impl SharedClientTlsStream<TcpStream> {
     }
 }
 
+/// 嵌套 TLS 的内层 IO：TLS#2 的底层是 TLS#1（`ClientTlsStream<TcpStream>`）。
+pub type NestedTlsIo = ClientTlsStream<TcpStream>;
+pub type SharedNestedTlsStream = SharedClientTlsStream<NestedTlsIo>;
+
+impl SharedClientTlsStream<NestedTlsIo> {
+    pub fn local_addr(&self) -> String {
+        let guard = self.inner.lock().ok();
+        guard
+            .and_then(|g| g.get_ref().0.get_ref().0.local_addr().ok())
+            .map(|a| a.to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn peer_addr(&self) -> String {
+        let guard = self.inner.lock().ok();
+        guard
+            .and_then(|g| g.get_ref().0.get_ref().0.peer_addr().ok())
+            .map(|a| a.to_string())
+            .unwrap_or_default()
+    }
+
+    /// 穿透两层 TLS 拿到最初的 TCP 流（setNoDelay / keepalive / linger 用）。
+    pub fn with_tcp_stream<R>(&self, f: impl FnOnce(&TcpStream) -> R) -> Option<R> {
+        let guard = self.inner.lock().ok()?;
+        Some(f(guard.get_ref().0.get_ref().0))
+    }
+}
+
 #[cfg(unix)]
 impl SharedClientTlsStream<UnixStream> {
     pub fn local_addr(&self) -> String {
@@ -220,6 +248,7 @@ pub enum NetReadHalf {
     TlsClient(tokio::io::ReadHalf<ClientTlsStream<TcpStream>>),
     TlsServer(tokio::io::ReadHalf<ServerTlsStream<TcpStream>>),
     SharedTlsClient(SharedClientTlsStream<TcpStream>),
+    SharedTlsClientOverTls(SharedNestedTlsStream),
     SharedTlsServer(SharedServerTlsStream<TcpStream>),
     #[cfg(unix)]
     Unix(tokio::net::unix::OwnedReadHalf),
@@ -244,6 +273,7 @@ impl AsyncRead for NetReadHalf {
             NetReadHalf::TlsClient(r) => Pin::new(r).poll_read(cx, buf),
             NetReadHalf::TlsServer(r) => Pin::new(r).poll_read(cx, buf),
             NetReadHalf::SharedTlsClient(r) => Pin::new(r).poll_read(cx, buf),
+            NetReadHalf::SharedTlsClientOverTls(r) => Pin::new(r).poll_read(cx, buf),
             NetReadHalf::SharedTlsServer(r) => Pin::new(r).poll_read(cx, buf),
             #[cfg(unix)]
             NetReadHalf::Unix(r) => Pin::new(r).poll_read(cx, buf),
@@ -268,6 +298,7 @@ pub enum NetWriteHalf {
     TlsClient(tokio::io::WriteHalf<ClientTlsStream<TcpStream>>),
     TlsServer(tokio::io::WriteHalf<ServerTlsStream<TcpStream>>),
     SharedTlsClient(SharedClientTlsStream<TcpStream>),
+    SharedTlsClientOverTls(SharedNestedTlsStream),
     SharedTlsServer(SharedServerTlsStream<TcpStream>),
     #[cfg(unix)]
     Unix(tokio::net::unix::OwnedWriteHalf),
@@ -292,6 +323,7 @@ impl AsyncWrite for NetWriteHalf {
             NetWriteHalf::TlsClient(w) => Pin::new(w).poll_write(cx, buf),
             NetWriteHalf::TlsServer(w) => Pin::new(w).poll_write(cx, buf),
             NetWriteHalf::SharedTlsClient(w) => Pin::new(w).poll_write(cx, buf),
+            NetWriteHalf::SharedTlsClientOverTls(w) => Pin::new(w).poll_write(cx, buf),
             NetWriteHalf::SharedTlsServer(w) => Pin::new(w).poll_write(cx, buf),
             #[cfg(unix)]
             NetWriteHalf::Unix(w) => Pin::new(w).poll_write(cx, buf),
@@ -312,6 +344,7 @@ impl AsyncWrite for NetWriteHalf {
             NetWriteHalf::TlsClient(w) => Pin::new(w).poll_flush(cx),
             NetWriteHalf::TlsServer(w) => Pin::new(w).poll_flush(cx),
             NetWriteHalf::SharedTlsClient(w) => Pin::new(w).poll_flush(cx),
+            NetWriteHalf::SharedTlsClientOverTls(w) => Pin::new(w).poll_flush(cx),
             NetWriteHalf::SharedTlsServer(w) => Pin::new(w).poll_flush(cx),
             #[cfg(unix)]
             NetWriteHalf::Unix(w) => Pin::new(w).poll_flush(cx),
@@ -332,6 +365,7 @@ impl AsyncWrite for NetWriteHalf {
             NetWriteHalf::TlsClient(w) => Pin::new(w).poll_shutdown(cx),
             NetWriteHalf::TlsServer(w) => Pin::new(w).poll_shutdown(cx),
             NetWriteHalf::SharedTlsClient(w) => Pin::new(w).poll_shutdown(cx),
+            NetWriteHalf::SharedTlsClientOverTls(w) => Pin::new(w).poll_shutdown(cx),
             NetWriteHalf::SharedTlsServer(w) => Pin::new(w).poll_shutdown(cx),
             #[cfg(unix)]
             NetWriteHalf::Unix(w) => Pin::new(w).poll_shutdown(cx),
@@ -358,6 +392,7 @@ impl NetWriteHalf {
         match self {
             NetWriteHalf::Tcp(w) => Some(f(w.as_ref())),
             NetWriteHalf::SharedTlsClient(s) => s.with_tcp_stream(f),
+            NetWriteHalf::SharedTlsClientOverTls(s) => s.with_tcp_stream(f),
             NetWriteHalf::SharedTlsServer(s) => s.with_tcp_stream(f),
             _ => None,
         }
@@ -373,6 +408,8 @@ pub enum NetStream {
     TlsClient(ClientTlsStream<TcpStream>),
     TlsServer(ServerTlsStream<TcpStream>),
     SharedTlsClient(SharedClientTlsStream<TcpStream>),
+    /// https 代理：TLS#2（源站）套在 TLS#1（代理）上
+    SharedTlsClientOverTls(SharedNestedTlsStream),
     SharedTlsServer(SharedServerTlsStream<TcpStream>),
     #[cfg(unix)]
     Unix(UnixStream),
@@ -403,6 +440,7 @@ impl NetStream {
                 .map(|a| a.to_string())
                 .unwrap_or_default(),
             NetStream::SharedTlsClient(s) => s.local_addr(),
+            NetStream::SharedTlsClientOverTls(s) => s.local_addr(),
             NetStream::SharedTlsServer(s) => s.local_addr(),
             #[cfg(unix)]
             NetStream::Unix(s) => s
@@ -446,6 +484,7 @@ impl NetStream {
                 .map(|a| a.to_string())
                 .unwrap_or_default(),
             NetStream::SharedTlsClient(s) => s.peer_addr(),
+            NetStream::SharedTlsClientOverTls(s) => s.peer_addr(),
             NetStream::SharedTlsServer(s) => s.peer_addr(),
             #[cfg(unix)]
             NetStream::Unix(s) => s
@@ -490,6 +529,10 @@ impl NetStream {
             NetStream::SharedTlsClient(s) => {
                 (NetReadHalf::SharedTlsClient(s.clone()), NetWriteHalf::SharedTlsClient(s))
             }
+            NetStream::SharedTlsClientOverTls(s) => (
+                NetReadHalf::SharedTlsClientOverTls(s.clone()),
+                NetWriteHalf::SharedTlsClientOverTls(s),
+            ),
             NetStream::SharedTlsServer(s) => {
                 (NetReadHalf::SharedTlsServer(s.clone()), NetWriteHalf::SharedTlsServer(s))
             }

@@ -23,7 +23,7 @@ use crate::runtime::{
     RUNTIME, SECURE_CONTEXT_MAP, SERVER_MAP, SOCKET_MAP, HTTP_PARSER_MAP,
 };
 use crate::socket::{
-    handle_socket_connection, handle_tls_socket_connection, ProxyConfig,
+    handle_socket_connection, handle_tls_socket_connection, ProxyConfig, ProxyTlsConfig,
 };
 use crate::server::{handle_server_listen};
 use crate::http_parser::{HttpParserState, ParserMode};
@@ -344,6 +344,108 @@ pub unsafe extern "C" fn net_connect_tls_with_proxy(
             port as u16,
             sni_str,
             reject_unauthorized_bool,
+            if secure_context_id == 0 {
+                None
+            } else {
+                Some(secure_context_id)
+            },
+            Some(proxy),
+        )
+        .await;
+    });
+}
+
+/// 通过 **https** 代理建立 TLS 连接：TCP → TLS#1（到代理）→ CONNECT → TLS#2（到源站）。
+///
+/// 与 `net_connect_tls_with_proxy` 的区别只在「到代理」那一段也要 TLS：
+/// 代理跳与源站跳各有独立的 SNI / 校验开关 / SecureContext，校验结论分别上报
+/// （`Proxy TLS error:` vs `TLS error:`）。
+///
+/// `secure_context_id` / `proxy_secure_context_id` 为 0 表示用系统根；
+/// `proxy_server_name` 为 null 时回退 `proxy_host`。
+///
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
+#[no_mangle]
+pub unsafe extern "C" fn net_connect_tls_with_https_proxy(
+    id: u32,
+    host: *const c_char,
+    port: c_int,
+    server_name: *const c_char,
+    reject_unauthorized: c_int,
+    secure_context_id: u32,
+    proxy_host: *const c_char,
+    proxy_port: c_int,
+    proxy_authorization: *const c_char,
+    proxy_server_name: *const c_char,
+    proxy_reject_unauthorized: c_int,
+    proxy_secure_context_id: u32,
+) {
+    if host.is_null() || proxy_host.is_null() {
+        return;
+    }
+
+    let host_str = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
+    let proxy_host_str = unsafe { CStr::from_ptr(proxy_host).to_string_lossy().into_owned() };
+
+    if !(0..=65535).contains(&port) || !(0..=65535).contains(&proxy_port) {
+        emit_event(
+            id,
+            NET_EVENT_ERROR,
+            format!("Invalid port: target={} proxy={}", port, proxy_port).as_bytes(),
+        );
+        return;
+    }
+
+    let sni_str = if server_name.is_null() {
+        host_str.clone()
+    } else {
+        unsafe { CStr::from_ptr(server_name).to_string_lossy().into_owned() }
+    };
+    let proxy_sni_str = if proxy_server_name.is_null() {
+        proxy_host_str.clone()
+    } else {
+        unsafe { CStr::from_ptr(proxy_server_name).to_string_lossy().into_owned() }
+    };
+
+    let authorization = if proxy_authorization.is_null() {
+        None
+    } else {
+        let value = unsafe {
+            CStr::from_ptr(proxy_authorization)
+                .to_string_lossy()
+                .into_owned()
+        };
+        if value.is_empty() { None } else { Some(value) }
+    };
+
+    let sni_str_clone = sni_str.clone();
+    get_runtime().spawn(async move {
+        if let Some(ctx) = SOCKET_MAP.get(&id) {
+            *ctx.sni.lock().unwrap() = Some(sni_str_clone);
+        }
+        let proxy = ProxyConfig::HttpsConnect {
+            host: proxy_host_str,
+            port: proxy_port as u16,
+            authorization,
+            tls: ProxyTlsConfig {
+                server_name: proxy_sni_str,
+                reject_unauthorized: proxy_reject_unauthorized != 0,
+                secure_context_id: if proxy_secure_context_id == 0 {
+                    None
+                } else {
+                    Some(proxy_secure_context_id)
+                },
+            },
+        };
+        handle_tls_socket_connection(
+            id,
+            host_str,
+            port as u16,
+            sni_str,
+            reject_unauthorized != 0,
             if secure_context_id == 0 {
                 None
             } else {
@@ -1861,6 +1963,9 @@ pub unsafe extern "C" fn net_socket_export_keying_material(
             // Use the synchronous export method
             let result = match stream_ref {
                 crate::context::TlsStreamRef::Client(shared) => {
+                    shared.export_keying_material_sync(length, label_bytes, context_opt)
+                }
+                crate::context::TlsStreamRef::ClientOverTls(shared) => {
                     shared.export_keying_material_sync(length, label_bytes, context_opt)
                 }
                 crate::context::TlsStreamRef::Server(shared) => {

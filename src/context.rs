@@ -63,6 +63,8 @@ pub struct SocketContext {
 /// Reference to a shared TLS stream for export_keying_material
 pub enum TlsStreamRef {
     Client(crate::stream::SharedClientTlsStream<tokio::net::TcpStream>),
+    /// https 代理：TLS#2（源站）套在 TLS#1（代理）上；对外暴露的始终是**内层**
+    ClientOverTls(crate::stream::SharedNestedTlsStream),
     Server(crate::stream::SharedServerTlsStream<tokio::net::TcpStream>),
     #[cfg(unix)]
     ClientUnix(crate::stream::SharedClientTlsStream<tokio::net::UnixStream>),

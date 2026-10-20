@@ -522,12 +522,17 @@ pub async fn handle_socket_connection(id: u32, host: String, port: u16) {
 ///
 /// ⚠️ secure-context 分支也必须把 `keylog_enabled` 传给 `get_client_config`：它内部
 /// 根据 `socket_id` 装 `key_log`；漏了它，那一支的 keylog 会静默失效。
+///
+/// `enable_resumption = false` 用于 **https 代理的外层**：全局会话缓存按 SNI 键，
+/// 代理与源站若用同一个 SNI（测试里都是 localhost），内层会命中外层刚存进去的 ticket
+/// —— 实测 `isSessionReused()` 因此误报 true，而且会真的尝试用代理的 ticket 恢复源站会话。
 fn build_client_config(
     id: u32,
     secure_context_id: Option<u32>,
     reject_unauthorized: bool,
     keylog_enabled: bool,
     verification_error: Arc<std::sync::Mutex<Option<String>>>,
+    enable_resumption: bool,
 ) -> Option<Arc<ClientConfig>> {
     let config = if let Some(sc_id) = secure_context_id {
         if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
@@ -539,12 +544,16 @@ fn build_client_config(
                 verification_error, // 复用本 socket 的 error 槽（R-H10）
             ))
             .clone();
-            cfg.resumption = tokio_rustls::rustls::client::Resumption::store(Arc::new(
-                crate::tls::ProxyClientSessionStore::new(
-                    id,
-                    crate::runtime::CLIENT_SESSION_STORE.clone(),
-                ),
-            ));
+            cfg.resumption = if enable_resumption {
+                tokio_rustls::rustls::client::Resumption::store(Arc::new(
+                    crate::tls::ProxyClientSessionStore::new(
+                        id,
+                        crate::runtime::CLIENT_SESSION_STORE.clone(),
+                    ),
+                ))
+            } else {
+                tokio_rustls::rustls::client::Resumption::disabled()
+            };
             Arc::new(cfg)
         } else {
             error!("Secure context {} not found for client connection", sc_id);
@@ -570,12 +579,16 @@ fn build_client_config(
             cfg.key_log = Arc::new(crate::tls::NitroKeyLog { socket_id: Some(id) });
         }
 
-        cfg.resumption = rustls::client::Resumption::store(Arc::new(
-            crate::tls::ProxyClientSessionStore::new(
-                id,
-                crate::runtime::CLIENT_SESSION_STORE.clone(),
-            ),
-        ));
+        cfg.resumption = if enable_resumption {
+            rustls::client::Resumption::store(Arc::new(
+                crate::tls::ProxyClientSessionStore::new(
+                    id,
+                    crate::runtime::CLIENT_SESSION_STORE.clone(),
+                ),
+            ))
+        } else {
+            rustls::client::Resumption::disabled()
+        };
         Arc::new(cfg)
     };
     Some(config)
@@ -634,6 +647,140 @@ fn record_client_tls_metadata(id: u32, session: &tokio_rustls::rustls::ClientCon
     }
 }
 
+/// 跑代理握手（CONNECT/SOCKS），带 10s 上限；失败时 emit ERROR 并返回 false。
+///
+/// 对 `S` 泛型而不是 `&mut TcpStream`：https 代理的 CONNECT 跑在 TLS#1 上。
+async fn connect_via_proxy<S>(
+    id: u32,
+    stream: &mut S,
+    host: &str,
+    port: u16,
+    proxy: &ProxyConfig,
+) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let authority = format_authority(host, port);
+    debug!(
+        "Establishing proxy handshake for {} via {}:{} ({:?})",
+        authority,
+        proxy.host(),
+        proxy.port(),
+        proxy
+    );
+    match tokio::time::timeout(
+        PROXY_CONNECT_TIMEOUT,
+        proxy_handshake(stream, host, port, proxy),
+    )
+    .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            error!("Proxy CONNECT to {} failed: {}", authority, e);
+            emit_event(
+                id,
+                NET_EVENT_ERROR,
+                format!("Proxy CONNECT failed: {}", e).as_bytes(),
+            );
+            false
+        }
+        Err(_) => {
+            error!(
+                "Proxy CONNECT to {} timed out after {:?}",
+                authority, PROXY_CONNECT_TIMEOUT
+            );
+            emit_event(
+                id,
+                NET_EVENT_ERROR,
+                format!("Proxy CONNECT timed out after {:?}", PROXY_CONNECT_TIMEOUT).as_bytes(),
+            );
+            false
+        }
+    }
+}
+
+/// 与**源站**握手：成功后把元数据写进 ctx 并返回共享流。
+///
+/// 泛型是嵌套 TLS 的关键：无代理/明文代理传 `TcpStream`，https 代理传
+/// `ClientTlsStream<TcpStream>`（TLS#1 之上再套 TLS#2）。
+async fn finish_origin_handshake<IO>(
+    id: u32,
+    io: IO,
+    server_name: &str,
+    reject_unauthorized: bool,
+    secure_context_id: Option<u32>,
+    keylog_enabled: bool,
+    verification_error: Arc<std::sync::Mutex<Option<String>>>,
+) -> Result<crate::stream::SharedClientTlsStream<IO>, ()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(config) = build_client_config(
+        id,
+        secure_context_id,
+        reject_unauthorized,
+        keylog_enabled,
+        verification_error,
+        true,
+    ) else {
+        return Err(());
+    };
+    let Some(domain) = parse_server_name(server_name) else {
+        error!("Invalid server name for TLS: {}", server_name);
+        emit_event(id, NET_EVENT_ERROR, "Invalid server name".as_bytes());
+        return Err(());
+    };
+
+    // 复用标志按 socket 清零；外层 TLS#1 的复用不得污染 isSessionReused。
+    // 清零必须发生在**内层**握手之前（见 tests/https_proxy_tests.rs）。
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        *ctx.is_session_reused.lock().unwrap() = false;
+    }
+    debug!("Starting TLS handshake for socket {} with domain {:?}", id, domain);
+
+    // 握手必须有上限：对端只 TCP 连上却不完成握手时，这里会一直挂着（R-M9）。
+    let handshake = tokio::time::timeout(
+        TLS_HANDSHAKE_TIMEOUT,
+        TlsConnector::from(config).connect(domain, io),
+    )
+    .await;
+
+    match handshake {
+        Ok(Ok(tls_stream)) => {
+            let (_, session) = tls_stream.get_ref();
+            // 复用标志由 ProxyClientSessionStore 在握手过程中直接写回本 socket
+            let is_session_reused = SOCKET_MAP
+                .get(&id)
+                .map(|ctx| *ctx.is_session_reused.lock().unwrap())
+                .unwrap_or(false);
+            debug!(
+                "TLS handshake successful for socket {}, resumed={}",
+                id, is_session_reused
+            );
+
+            record_client_tls_metadata(id, session);
+            Ok(crate::stream::SharedClientTlsStream::new(tls_stream))
+        }
+        Ok(Err(e)) => {
+            error!("TLS handshake failed for socket {}: {}", id, e);
+            emit_event(id, NET_EVENT_ERROR, format!("TLS error: {}", e).as_bytes());
+            Err(())
+        }
+        Err(_) => {
+            error!(
+                "TLS handshake timed out for socket {} after {:?}",
+                id, TLS_HANDSHAKE_TIMEOUT
+            );
+            emit_event(
+                id,
+                NET_EVENT_ERROR,
+                format!("TLS handshake timed out after {:?}", TLS_HANDSHAKE_TIMEOUT).as_bytes(),
+            );
+            Err(())
+        }
+    }
+}
+
 pub async fn handle_tls_socket_connection(
     id: u32,
     host: String,
@@ -662,7 +809,7 @@ pub async fn handle_tls_socket_connection(
         None => (host.as_str(), port),
     };
 
-    let mut tcp_stream = match tokio::net::lookup_host((connect_host, connect_port)).await {
+    let tcp_stream = match tokio::net::lookup_host((connect_host, connect_port)).await {
         Ok(addrs) => {
             let mut last_error = None;
             let mut connected_stream = None;
@@ -700,116 +847,113 @@ pub async fn handle_tls_socket_connection(
         }
     };
 
-    if let Some(proxy) = &proxy {
-        let authority = format_authority(&host, port);
-        debug!(
-            "Establishing proxy handshake for {} via {}:{} ({:?})",
-            authority,
-            proxy.host(),
-            proxy.port(),
-            proxy
-        );
+    // 2. https 代理：先与代理做 TLS#1；后续 CONNECT 与源站握手都跑在它上面。
+    //    明文代理 / 无代理保持原路径：`tcp_io` 直接交给源站握手。
+    let mut tcp_io = Some(tcp_stream);
+    let mut outer_tls = None;
+    if let Some(ProxyConfig::HttpsConnect { tls, .. }) = &proxy {
+        let proxy_verification_error = Arc::new(std::sync::Mutex::new(None));
+        let Some(config) = build_client_config(
+            id,
+            tls.secure_context_id,
+            tls.reject_unauthorized,
+            keylog_enabled,
+            proxy_verification_error,
+            false, // 外层不复用会话：见 build_client_config 的注释
+        ) else {
+            return;
+        };
+        let Some(proxy_domain) = parse_server_name(&tls.server_name) else {
+            error!("Invalid proxy server name for TLS: {}", tls.server_name);
+            emit_event(id, NET_EVENT_ERROR, "Invalid server name".as_bytes());
+            return;
+        };
+        let io = tcp_io.take().expect("tcp stream already consumed");
         match tokio::time::timeout(
-            PROXY_CONNECT_TIMEOUT,
-            proxy_handshake(&mut tcp_stream, &host, port, proxy),
+            TLS_HANDSHAKE_TIMEOUT,
+            TlsConnector::from(config).connect(proxy_domain, io),
         )
         .await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(stream)) => outer_tls = Some(stream),
             Ok(Err(e)) => {
-                error!("Proxy CONNECT to {} failed: {}", authority, e);
-                emit_event(
-                    id,
-                    NET_EVENT_ERROR,
-                    format!("Proxy CONNECT failed: {}", e).as_bytes(),
-                );
+                error!("Proxy TLS handshake failed for socket {}: {}", id, e);
+                emit_event(id, NET_EVENT_ERROR, format!("Proxy TLS error: {}", e).as_bytes());
                 return;
             }
             Err(_) => {
                 error!(
-                    "Proxy CONNECT to {} timed out after {:?}",
-                    authority, PROXY_CONNECT_TIMEOUT
+                    "Proxy TLS handshake timed out for socket {} after {:?}",
+                    id, TLS_HANDSHAKE_TIMEOUT
                 );
                 emit_event(
                     id,
                     NET_EVENT_ERROR,
-                    format!("Proxy CONNECT timed out after {:?}", PROXY_CONNECT_TIMEOUT).as_bytes(),
+                    format!(
+                        "Proxy TLS handshake timed out after {:?}",
+                        TLS_HANDSHAKE_TIMEOUT
+                    )
+                    .as_bytes(),
                 );
                 return;
             }
         }
     }
 
-    // 2. Configure TLS
-    let Some(config) = build_client_config(
-        id,
-        secure_context_id,
-        reject_unauthorized,
-        keylog_enabled,
-        verification_error_arc,
-    ) else {
-        return;
-    };
-
-    let connector = TlsConnector::from(config);
-
-    // Support IP addresses as well as hostnames for ServerName
-    let Some(domain) = parse_server_name(&server_name) else {
-        error!("Invalid server name for TLS: {}", server_name);
-        emit_event(id, NET_EVENT_ERROR, "Invalid server name".as_bytes());
-        return;
-    };
-
-    // 3. Handshake
-    // 复用标志按 socket 清零；全局标志会被并发握手互相覆盖（见计划 R-M1）
-    if let Some(ctx) = SOCKET_MAP.get(&id) {
-        *ctx.is_session_reused.lock().unwrap() = false;
-    }
-    debug!("Starting TLS handshake for socket {} with domain {:?}", id, domain);
-
-    // 握手必须有上限：对端只 TCP 连上却不完成握手时，这里会一直挂着（R-M9）。
-    let handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(domain, tcp_stream)).await;
-
-    match handshake {
-        Ok(Ok(tls_stream)) => {
-            let (_, session) = tls_stream.get_ref();
-            // 复用标志由 ProxyClientSessionStore 在握手过程中直接写回本 socket
-            let is_session_reused = SOCKET_MAP
-                .get(&id)
-                .map(|ctx| *ctx.is_session_reused.lock().unwrap())
-                .unwrap_or(false);
-            debug!("TLS handshake successful for socket {}, resumed={}", id, is_session_reused);
-
-            record_client_tls_metadata(id, session);
-
-            // Wrap in SharedClientTlsStream for export_keying_material support
-            let shared_stream = crate::stream::SharedClientTlsStream::<tokio::net::TcpStream>::new(tls_stream);
-
-            if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
-                // Store shared stream for export_keying_material
-                *ctx.shared_tls_stream.lock().unwrap() = Some(crate::context::TlsStreamRef::Client(shared_stream.clone()));
+    // 3. 代理握手（CONNECT/SOCKS）：https 代理跑在 TLS#1 上，其余跑在 TCP 上
+    if let Some(mut outer) = outer_tls {
+        if !connect_via_proxy(id, &mut outer, &host, port, proxy.as_ref().unwrap()).await {
+            return;
+        }
+        let shared = match finish_origin_handshake(
+            id,
+            outer,
+            &server_name,
+            reject_unauthorized,
+            secure_context_id,
+            keylog_enabled,
+            verification_error_arc,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(()) => return,
+        };
+        if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
+            *ctx.shared_tls_stream.lock().unwrap() =
+                Some(crate::context::TlsStreamRef::ClientOverTls(shared.clone()));
+        }
+        spawn_socket_tasks(id, NetStream::SharedTlsClientOverTls(shared));
+    } else {
+        let mut io = tcp_io.take().expect("plain path keeps the tcp stream");
+        if let Some(proxy) = &proxy {
+            if !connect_via_proxy(id, &mut io, &host, port, proxy).await {
+                return;
             }
-
-            spawn_socket_tasks(id, NetStream::SharedTlsClient(shared_stream));
-            // Trigger standard connect event
-            emit_event(id, NET_EVENT_CONNECT, &[]);
         }
-        Ok(Err(e)) => {
-            error!("TLS handshake failed for socket {}: {}", id, e);
-            emit_event(id, NET_EVENT_ERROR, format!("TLS error: {}", e).as_bytes());
+        let shared = match finish_origin_handshake(
+            id,
+            io,
+            &server_name,
+            reject_unauthorized,
+            secure_context_id,
+            keylog_enabled,
+            verification_error_arc,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(()) => return,
+        };
+        if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
+            *ctx.shared_tls_stream.lock().unwrap() =
+                Some(crate::context::TlsStreamRef::Client(shared.clone()));
         }
-        Err(_) => {
-            error!(
-                "TLS handshake timed out for socket {} after {:?}",
-                id, TLS_HANDSHAKE_TIMEOUT
-            );
-            emit_event(
-                id,
-                NET_EVENT_ERROR,
-                format!("TLS handshake timed out after {:?}", TLS_HANDSHAKE_TIMEOUT).as_bytes(),
-            );
-        }
+        spawn_socket_tasks(id, NetStream::SharedTlsClient(shared));
     }
+
+    // Trigger standard connect event
+    emit_event(id, NET_EVENT_CONNECT, &[]);
 }
 
 // -----------------------------------------------------------------------------
