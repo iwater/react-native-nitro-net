@@ -515,6 +515,125 @@ pub async fn handle_socket_connection(id: u32, host: String, port: u16) {
 }
 
 /// Handles a TLS socket connection with certificate verification support
+/// 建一条客户端 TLS 配置（源站与 https 代理的内外层共用）。
+///
+/// `secure_context_id` 存在时用该上下文的根库/客户端证书；否则用进程级默认根库 +
+/// `LazyVerifier`。失败时自己 emit ERROR（文案与改动前逐字一致）并返回 None。
+///
+/// ⚠️ secure-context 分支也必须把 `keylog_enabled` 传给 `get_client_config`：它内部
+/// 根据 `socket_id` 装 `key_log`；漏了它，那一支的 keylog 会静默失效。
+fn build_client_config(
+    id: u32,
+    secure_context_id: Option<u32>,
+    reject_unauthorized: bool,
+    keylog_enabled: bool,
+    verification_error: Arc<std::sync::Mutex<Option<String>>>,
+) -> Option<Arc<ClientConfig>> {
+    let config = if let Some(sc_id) = secure_context_id {
+        if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
+            // Note: For client-only contexts (e.g., custom CA trust), cert_chain and private_key may be None
+            // Don't panic if they're not set - they're only needed for mTLS
+            let mut cfg: ClientConfig = (*sc.get_client_config(
+                reject_unauthorized,
+                if keylog_enabled { Some(id) } else { None },
+                verification_error, // 复用本 socket 的 error 槽（R-H10）
+            ))
+            .clone();
+            cfg.resumption = tokio_rustls::rustls::client::Resumption::store(Arc::new(
+                crate::tls::ProxyClientSessionStore::new(
+                    id,
+                    crate::runtime::CLIENT_SESSION_STORE.clone(),
+                ),
+            ));
+            Arc::new(cfg)
+        } else {
+            error!("Secure context {} not found for client connection", sc_id);
+            emit_event(id, NET_EVENT_ERROR, b"Secure context not found");
+            return None;
+        }
+    } else {
+        // 用进程级缓存的默认 RootCertStore：原先这里每次连接都要
+        // `load_native_certs()`（macOS/iOS 上是一次 Keychain 查询，阻塞 worker
+        // 数十毫秒）并重建整个 store（R-H9）。Arc 克隆是 O(1)。
+        let verifier = crate::tls::LazyVerifier {
+            reject_unauthorized,
+            error: verification_error,
+            root_cert_store: crate::runtime::DEFAULT_ROOT_STORE.clone(),
+        };
+
+        let mut cfg = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+
+        if keylog_enabled {
+            cfg.key_log = Arc::new(crate::tls::NitroKeyLog { socket_id: Some(id) });
+        }
+
+        cfg.resumption = rustls::client::Resumption::store(Arc::new(
+            crate::tls::ProxyClientSessionStore::new(
+                id,
+                crate::runtime::CLIENT_SESSION_STORE.clone(),
+            ),
+        ));
+        Arc::new(cfg)
+    };
+    Some(config)
+}
+
+/// SNI/校验名 → rustls `ServerName`，同时接受域名与 IP 字面量。
+fn parse_server_name(server_name: &str) -> Option<ServerName<'static>> {
+    match server_name.try_into() {
+        Ok(dns_name) => {
+            let name: ServerName<'_> = dns_name;
+            Some(name.to_owned())
+        }
+        Err(_) => server_name.parse::<std::net::IpAddr>().ok().map(ServerName::from),
+    }
+}
+
+/// 把握手结果的协议/套件/ALPN/对端证书/KX/sigalgs 写进 ctx。
+///
+/// 只用于**内层**（源站）握手：外层（代理）的元数据不对外暴露。
+fn record_client_tls_metadata(id: u32, session: &tokio_rustls::rustls::ClientConnection) {
+    let protocol = format!(
+        "{:?}",
+        session
+            .protocol_version()
+            .unwrap_or(rustls::ProtocolVersion::Unknown(0))
+    );
+    let cipher = format!(
+        "{:?}",
+        session
+            .negotiated_cipher_suite()
+            .map(|c| c.suite())
+            .unwrap_or(rustls::CipherSuite::Unknown(0))
+    );
+    let alpn = session
+        .alpn_protocol()
+        .map(|p| String::from_utf8_lossy(p).to_string());
+    let peer_cert = session
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|c| c.as_ref().to_vec());
+    let ephemeral = session
+        .negotiated_key_exchange_group()
+        .map(|g| format!("{:?}", g.name()));
+    let sigalgs = session
+        .negotiated_cipher_suite()
+        .map(|c| format!("{:?}", c.suite()));
+    debug!("TLS Extracted: kx={:?}, sigalgs={:?}", ephemeral, sigalgs);
+
+    if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
+        *ctx.protocol.lock().unwrap() = Some(protocol);
+        *ctx.cipher.lock().unwrap() = Some(cipher);
+        *ctx.alpn.lock().unwrap() = alpn;
+        *ctx.peer_cert.lock().unwrap() = peer_cert;
+        *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
+        *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
+    }
+}
+
 pub async fn handle_tls_socket_connection(
     id: u32,
     host: String,
@@ -622,68 +741,23 @@ pub async fn handle_tls_socket_connection(
     }
 
     // 2. Configure TLS
-    let config = if let Some(sc_id) = secure_context_id {
-        if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
-            // Note: For client-only contexts (e.g., custom CA trust), cert_chain and private_key may be None
-            // Don't panic if they're not set - they're only needed for mTLS
-
-            let mut cfg: ClientConfig = (*sc.get_client_config(
-                reject_unauthorized,
-                if keylog_enabled { Some(id) } else { None },
-                verification_error_arc.clone(), // 复用本 socket 的 error 槽（R-H10）
-            )).clone();
-            cfg.resumption = tokio_rustls::rustls::client::Resumption::store(
-                Arc::new(crate::tls::ProxyClientSessionStore::new(id, crate::runtime::CLIENT_SESSION_STORE.clone()))
-            );
-            Arc::new(cfg)
-        } else {
-            error!("Secure context {} not found for client connection", sc_id);
-            emit_event(id, NET_EVENT_ERROR, b"Secure context not found");
-            return;
-        }
-    } else {
-        // 用进程级缓存的默认 RootCertStore：原先这里每次连接都要
-        // `load_native_certs()`（macOS/iOS 上是一次 Keychain 查询，阻塞 worker
-        // 数十毫秒）并重建整个 store（R-H9）。Arc 克隆是 O(1)。
-        let verifier = crate::tls::LazyVerifier {
-            reject_unauthorized,
-            error: verification_error_arc,
-            root_cert_store: crate::runtime::DEFAULT_ROOT_STORE.clone(),
-        };
-
-        let mut cfg = ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_no_client_auth();
-        
-        if keylog_enabled {
-            cfg.key_log = Arc::new(crate::tls::NitroKeyLog { socket_id: Some(id) });
-        }
-
-        cfg.resumption = rustls::client::Resumption::store(
-            Arc::new(crate::tls::ProxyClientSessionStore::new(id, crate::runtime::CLIENT_SESSION_STORE.clone()))
-        );
-        Arc::new(cfg)
+    let Some(config) = build_client_config(
+        id,
+        secure_context_id,
+        reject_unauthorized,
+        keylog_enabled,
+        verification_error_arc,
+    ) else {
+        return;
     };
 
     let connector = TlsConnector::from(config);
 
     // Support IP addresses as well as hostnames for ServerName
-    let domain: ServerName<'static> = match server_name.as_str().try_into() {
-        Ok(dns_name) => {
-            let name: rustls::pki_types::ServerName<'_> = dns_name;
-            name.to_owned()
-        }
-        Err(_) => {
-            // Fallback: try parsing as IP if SNI conversion failed
-            if let Ok(ip) = server_name.parse::<std::net::IpAddr>() {
-                 ServerName::from(ip)
-            } else {
-                error!("Invalid server name for TLS: {}", server_name);
-                emit_event(id, NET_EVENT_ERROR, "Invalid server name".as_bytes());
-                return;
-            }
-        }
+    let Some(domain) = parse_server_name(&server_name) else {
+        error!("Invalid server name for TLS: {}", server_name);
+        emit_event(id, NET_EVENT_ERROR, "Invalid server name".as_bytes());
+        return;
     };
 
     // 3. Handshake
@@ -705,29 +779,13 @@ pub async fn handle_tls_socket_connection(
                 .map(|ctx| *ctx.is_session_reused.lock().unwrap())
                 .unwrap_or(false);
             debug!("TLS handshake successful for socket {}, resumed={}", id, is_session_reused);
-            
-            // Extract TLS metadata
-            let protocol = format!("{:?}", session.protocol_version().unwrap_or(rustls::ProtocolVersion::Unknown(0)));
-            let cipher = format!("{:?}", session.negotiated_cipher_suite().map(|c| c.suite()).unwrap_or(rustls::CipherSuite::Unknown(0)));
-            let alpn = session.alpn_protocol().map(|p| String::from_utf8_lossy(p).to_string());
-            let peer_cert = session.peer_certificates().and_then(|certs| certs.first()).map(|c| c.as_ref().to_vec());
 
-            // Extract advanced metadata (Phase 13) - now available in rustls 0.23!
-            let ephemeral = session.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name()));
-            let sigalgs = session.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
-            debug!("TLS Extracted: kx={:?}, sigalgs={:?}", ephemeral, sigalgs);
+            record_client_tls_metadata(id, session);
 
             // Wrap in SharedClientTlsStream for export_keying_material support
             let shared_stream = crate::stream::SharedClientTlsStream::<tokio::net::TcpStream>::new(tls_stream);
 
             if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
-                *ctx.protocol.lock().unwrap() = Some(protocol);
-                *ctx.cipher.lock().unwrap() = Some(cipher);
-                *ctx.alpn.lock().unwrap() = alpn;
-                *ctx.peer_cert.lock().unwrap() = peer_cert;
-                // is_session_reused 已由 ProxyClientSessionStore 直接写回本 socket，此处不再覆盖
-                *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
-                *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
                 // Store shared stream for export_keying_material
                 *ctx.shared_tls_stream.lock().unwrap() = Some(crate::context::TlsStreamRef::Client(shared_stream.clone()));
             }
