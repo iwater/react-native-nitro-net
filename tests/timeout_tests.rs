@@ -351,3 +351,39 @@ async fn test_tls_handshake_timeout_reports_error() {
     net_destroy_socket(id);
     srv.abort();
 }
+
+/// connect **之前**设的 timeout 不能丢。
+///
+/// 上层就是这么用的：`Agent.createConnection` 要在 `socket.connect()` 之前把
+/// `agent.timeout` 武装好（Node 的 socket 超时从**调用时刻**起算，覆盖 connect 阶段）。
+/// 修复前 `net_set_timeout` 只在 `ctx.timeout_tx` 已存在时才发信号，而那个 sender 要到
+/// `spawn_socket_tasks`（连上之后）才创建 ⇒ 这次设置被**静默丢弃**：JS 侧 `socket.timeout`
+/// 记着值，`'timeout'` 事件却永远不来。
+/// qjs-node 实测：connect 前 arm ⇒ fired=0；connect 后 arm ⇒ fired=1；node 参照两种都是 1。
+#[tokio::test]
+async fn test_set_timeout_before_connect_still_fires() {
+    let _guard = begin_event_test();
+    common::init_test_env();
+    unsafe { net_init(Some(mock_callback), std::ptr::null_mut()); }
+
+    let id = net_create_socket();
+    net_set_timeout(id, 200); // ← 刻意早于 connect
+
+    let (port, srv) = start_echo_server().await;
+    let host = CString::new("127.0.0.1").unwrap();
+    unsafe { net_connect(id, host.as_ptr(), port as i32) };
+    assert!(
+        common::wait_for_event(id, EVENT_CONNECT, 2000).await.is_some(),
+        "connect to echo server failed"
+    );
+    net_resume(id);
+
+    assert!(
+        wait_for_timeout_count(id, 1, 1500).await,
+        "connect 之前设置的 timeout 也必须在空闲到点后上报"
+    );
+
+    net_destroy_socket(id);
+    srv.abort();
+}
+

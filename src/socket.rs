@@ -736,16 +736,20 @@ pub fn spawn_socket_tasks(id: u32, stream: NetStream) {
     let (tx, rx) = mpsc::channel::<SocketCommand>(32);
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
 
-    let start_paused = {
+    let (start_paused, start_timeout) = {
         if let Some(ctx) = SOCKET_MAP.get(&id) {
-            ctx.is_paused
+            (
+                ctx.is_paused,
+                // connect **之前**记下的超时（见 ffi.rs::net_set_timeout）。
+                ctx.pending_timeout_ms.load(Ordering::SeqCst),
+            )
         } else {
-            true
+            (true, 0u64)
         }
     };
 
     let (pause_tx, pause_rx) = watch::channel(start_paused);
-    let (timeout_tx, timeout_rx) = watch::channel(0u64);
+    let (timeout_tx, timeout_rx) = watch::channel(start_timeout);
     let (activity_tx, activity_rx) = mpsc::channel::<()>(32);
 
     {
@@ -947,12 +951,15 @@ pub fn spawn_socket_tasks_with_channels(
     let mut reader_done_rx = reader_done_rx;
     get_runtime().spawn(async move {
         debug!("Socket {} timeout task started", watcher_id);
-        let mut current_timeout = 0u64;
+        // 初值直接读通道：watch 的接收端**不会**为「构造时就已经是的那个值」触发
+        // `changed()`，所以 connect 之前设好的超时（seed 进来的）必须自己读一次并据此
+        // 武装，否则它永远躺在通道里等一个不会来的通知。
+        let mut current_timeout = *watcher_timeout_rx.borrow();
         // 是否处于"计时中"。触发过一次后解除武装，直到再次有活动或重新 net_set_timeout：
         // Node 的 socket timeout 是**每次空闲期只报一次**（实测 v22.12.0：空闲 100ms 报一次，
         // 之后 250ms 有数据 → 再空闲 100ms 才报第二次）。以前这里周期性重发，上层会收到
         // 一串 'timeout'（R-M7）。
-        let mut armed = false;
+        let mut armed = current_timeout > 0;
         loop {
             let delay = if armed && current_timeout > 0 {
                 Duration::from_millis(current_timeout)

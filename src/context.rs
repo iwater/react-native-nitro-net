@@ -3,7 +3,7 @@
 //! This module contains the context structures that hold state for
 //! active socket connections and server instances.
 
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
 use rustls::{ServerConfig, ClientConfig, RootCertStore};
@@ -33,6 +33,13 @@ pub struct SocketContext {
     pub shutdown_reader_tx: Option<mpsc::Sender<()>>,
     pub pause_tx: Option<watch::Sender<bool>>,
     pub timeout_tx: Option<watch::Sender<u64>>,
+    /// 早于 `spawn_socket_tasks` 的 `net_set_timeout` 请求。
+    ///
+    /// `timeout_tx` 要到 socket **连上**、任务装起来之后才存在；没有这个字段的话，
+    /// `connect()` 之前调的 `setTimeout` 会**静默丢弃**（上层 JS 的 `socket.timeout`
+    /// 记着值，事件却永远不来）。Node 的超时从调用时刻起算，Agent 正是在 connect 之前
+    /// 武装 `agent.timeout` 的 —— 建连时用它作 watch 通道的初值（见 socket.rs）。
+    pub pending_timeout_ms: AtomicU64,
     pub activity_tx: Option<mpsc::Sender<()>>,
     pub local_addr: String,
     pub remote_addr: String,

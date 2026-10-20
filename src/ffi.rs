@@ -160,6 +160,7 @@ pub extern "C" fn net_create_socket() -> u32 {
         shutdown_reader_tx: None,
         pause_tx: None,
         timeout_tx: None,
+        pending_timeout_ms: std::sync::atomic::AtomicU64::new(0),
         activity_tx: None,
         local_addr: String::new(),
         remote_addr: String::new(),
@@ -1311,6 +1312,12 @@ pub extern "C" fn net_resume(id: u32) {
 pub extern "C" fn net_set_timeout(id: u32, timeout_ms: u64) {
     debug!("net_set_timeout for id={}, ms={}", id, timeout_ms);
     if let Some(ctx) = SOCKET_MAP.get(&id) {
+        // 先记账，再发信号。`timeout_tx` 要等连上、任务装起来之后才有（`spawn_socket_tasks`），
+        // 所以早于 connect 的设置**只**能落到这个槽里 —— 否则就会被静默丢弃，上层
+        // `socket.timeout` 看着正常、'timeout' 事件永远不来（Node 的超时从调用时刻起算，
+        // `Agent.createConnection` 正是在 connect 之前武装 `agent.timeout` 的）。
+        ctx.pending_timeout_ms
+            .store(timeout_ms, Ordering::SeqCst);
         if let Some(tx) = &ctx.timeout_tx {
             // 注：`watch::Sender::send` 内部就是 `send_replace`，**值相同也会通知**接收方，
             // 所以"触发过 timeout 之后用同样的毫秒数重新 arm"能正常生效
@@ -1360,6 +1367,7 @@ pub unsafe extern "C" fn net_connect_unix(id: u32, path: *const c_char) {
         shutdown_reader_tx: None,
         pause_tx: None,
         timeout_tx: None,
+        pending_timeout_ms: std::sync::atomic::AtomicU64::new(0),
         activity_tx: None,
         local_addr: String::new(),
         remote_addr: String::new(),
@@ -1422,6 +1430,7 @@ pub unsafe extern "C" fn net_connect_unix_tls(
         shutdown_reader_tx: None,
         pause_tx: None,
         timeout_tx: None,
+        pending_timeout_ms: std::sync::atomic::AtomicU64::new(0),
         activity_tx: None,
         local_addr: String::new(),
         remote_addr: String::new(),
@@ -1485,6 +1494,7 @@ pub unsafe extern "C" fn net_connect_unix_tls_with_context(
         shutdown_reader_tx: None,
         pause_tx: None,
         timeout_tx: None,
+        pending_timeout_ms: std::sync::atomic::AtomicU64::new(0),
         activity_tx: None,
         local_addr: String::new(),
         remote_addr: String::new(),
