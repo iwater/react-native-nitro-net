@@ -40,6 +40,89 @@ use crate::types::{
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 
 // -----------------------------------------------------------------------------
+// HTTP CONNECT proxy (方案 A)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ProxyConfig {
+    pub host: String,
+    pub port: u16,
+    pub authorization: Option<String>,
+}
+
+const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PROXY_RESPONSE: usize = 16 * 1024;
+
+fn format_authority(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]:{}", host, port)
+    } else {
+        format!("{}:{}", host, port)
+    }
+}
+
+async fn proxy_connect(
+    stream: &mut TcpStream,
+    authority: &str,
+    authorization: Option<&str>,
+) -> Result<(), String> {
+    let mut request = format!("CONNECT {} HTTP/1.1\r\nHost: {}\r\n", authority, authority);
+    if let Some(auth) = authorization {
+        if !auth.is_empty() {
+            request.push_str("Proxy-Authorization: ");
+            request.push_str(auth);
+            request.push_str("\r\n");
+        }
+    }
+    request.push_str("\r\n");
+
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| format!("write CONNECT request: {}", e))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("flush CONNECT request: {}", e))?;
+
+    // 逐字节读，避免越过 \r\n\r\n 把后续 TLS 字节一起吃掉。
+    let mut response = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream
+            .read(&mut byte)
+            .await
+            .map_err(|e| format!("read CONNECT response: {}", e))?;
+        if n == 0 {
+            return Err("proxy closed connection before CONNECT response".to_string());
+        }
+        response.push(byte[0]);
+        if response.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if response.len() > MAX_PROXY_RESPONSE {
+            return Err("proxy CONNECT response too large".to_string());
+        }
+    }
+
+    let head = String::from_utf8_lossy(&response);
+    let status_line = head.lines().next().unwrap_or("");
+    let mut parts = status_line.split_whitespace();
+    let _version = parts
+        .next()
+        .ok_or_else(|| format!("invalid proxy response: {}", status_line))?;
+    let code = parts
+        .next()
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| format!("invalid proxy status: {}", status_line))?;
+
+    if !(200..300).contains(&code) {
+        return Err(status_line.to_string());
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
 // Node.js 风格的错误格式化
 // -----------------------------------------------------------------------------
 
@@ -157,10 +240,11 @@ pub async fn handle_tls_socket_connection(
     server_name: String,
     reject_unauthorized: bool,
     secure_context_id: Option<u32>,
+    proxy: Option<ProxyConfig>,
 ) {
     debug!(
-        "Connecting TLS to {}:{} (sni={}, reject_unauthorized={}, sc_id={:?})",
-        host, port, server_name, reject_unauthorized, secure_context_id
+        "Connecting TLS to {}:{} (sni={}, reject_unauthorized={}, sc_id={:?}, proxy={:?})",
+        host, port, server_name, reject_unauthorized, secure_context_id, proxy
     );
 
     // 0. Get verification error Arc
@@ -171,7 +255,13 @@ pub async fn handle_tls_socket_connection(
     };
 
     // 1. Resolve and Connect TCP（元组形式，理由见 handle_socket_connection）
-    let tcp_stream = match tokio::net::lookup_host((host.as_str(), port)).await {
+    //    proxy 存在时先连代理；TLS 仍然以目标 host/SNI 握手。
+    let (connect_host, connect_port) = match &proxy {
+        Some(p) => (p.host.as_str(), p.port),
+        None => (host.as_str(), port),
+    };
+
+    let mut tcp_stream = match tokio::net::lookup_host((connect_host, connect_port)).await {
         Ok(addrs) => {
             let mut last_error = None;
             let mut connected_stream = None;
@@ -196,18 +286,55 @@ pub async fn handle_tls_socket_connection(
                     let err_msg = last_error
                         .map(|(addr, e)| format_node_error("connect", &addr.to_string(), &e))
                         .unwrap_or_else(|| "No addresses found".to_string());
-                    error!("Failed to connect TCP for TLS to {}: {}", host, err_msg);
+                    error!("Failed to connect TCP for TLS to {}: {}", connect_host, err_msg);
                     emit_event(id, NET_EVENT_ERROR, err_msg.as_bytes());
                     return;
                 }
             }
         }
         Err(e) => {
-            error!("DNS resolution failed for {}: {}", host, e);
+            error!("DNS resolution failed for {}: {}", connect_host, e);
             emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
             return;
         }
     };
+
+    if let Some(proxy) = &proxy {
+        let authority = format_authority(&host, port);
+        debug!(
+            "Establishing CONNECT {} via proxy {}:{}",
+            authority, proxy.host, proxy.port
+        );
+        match tokio::time::timeout(
+            PROXY_CONNECT_TIMEOUT,
+            proxy_connect(&mut tcp_stream, &authority, proxy.authorization.as_deref()),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                error!("Proxy CONNECT to {} failed: {}", authority, e);
+                emit_event(
+                    id,
+                    NET_EVENT_ERROR,
+                    format!("Proxy CONNECT failed: {}", e).as_bytes(),
+                );
+                return;
+            }
+            Err(_) => {
+                error!(
+                    "Proxy CONNECT to {} timed out after {:?}",
+                    authority, PROXY_CONNECT_TIMEOUT
+                );
+                emit_event(
+                    id,
+                    NET_EVENT_ERROR,
+                    format!("Proxy CONNECT timed out after {:?}", PROXY_CONNECT_TIMEOUT).as_bytes(),
+                );
+                return;
+            }
+        }
+    }
 
     // 2. Configure TLS
     let config = if let Some(sc_id) = secure_context_id {
@@ -779,5 +906,81 @@ pub async fn handle_unix_tls_socket_connection(
                 format!("TLS handshake timed out after {:?}", TLS_HANDSHAKE_TIMEOUT).as_bytes(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn format_authority_brackets_ipv6() {
+        assert_eq!(format_authority("example.com", 443), "example.com:443");
+        assert_eq!(format_authority("::1", 443), "[::1]:443");
+    }
+
+    #[tokio::test]
+    async fn proxy_connect_sends_connect_and_accepts_2xx() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                let n = socket.read(&mut byte).await.unwrap();
+                assert!(n > 0);
+                request.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&request);
+            assert!(text.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
+            assert!(text.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        proxy_connect(
+            &mut client,
+            "example.com:443",
+            Some("Basic dXNlcjpwYXNz"),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_connect_rejects_non_2xx() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                let n = socket.read(&mut byte).await.unwrap();
+                assert!(n > 0);
+                request.push(byte[0]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let err = proxy_connect(&mut client, "example.com:443", None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("407"), "unexpected error: {err}");
+        server.await.unwrap();
     }
 }

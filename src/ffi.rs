@@ -23,7 +23,7 @@ use crate::runtime::{
     RUNTIME, SECURE_CONTEXT_MAP, SERVER_MAP, SOCKET_MAP, HTTP_PARSER_MAP,
 };
 use crate::socket::{
-    handle_socket_connection, handle_tls_socket_connection,
+    handle_socket_connection, handle_tls_socket_connection, ProxyConfig,
 };
 use crate::server::{handle_server_listen};
 use crate::http_parser::{HttpParserState, ParserMode};
@@ -228,7 +228,7 @@ pub unsafe extern "C" fn net_connect_tls(id: u32, host: *const c_char, port: c_i
              *ctx.sni.lock().unwrap() = Some(sni_str_clone);
         }
         let reject_unauthorized_bool = reject_unauthorized != 0;
-        handle_tls_socket_connection(id, host_str, port as u16, sni_str, reject_unauthorized_bool, None).await;
+        handle_tls_socket_connection(id, host_str, port as u16, sni_str, reject_unauthorized_bool, None, None).await;
     });
 }
 
@@ -265,7 +265,92 @@ pub unsafe extern "C" fn net_connect_tls_with_context(
              *ctx.sni.lock().unwrap() = Some(sni_str_clone);
         }
         let reject_unauthorized_bool = reject_unauthorized != 0;
-        handle_tls_socket_connection(id, host_str, port as u16, sni_str, reject_unauthorized_bool, Some(secure_context_id)).await;
+        handle_tls_socket_connection(id, host_str, port as u16, sni_str, reject_unauthorized_bool, Some(secure_context_id), None).await;
+    });
+}
+
+/// 通过 HTTP CONNECT 代理建立 TLS 连接。
+///
+/// `secure_context_id == 0` 表示不使用自定义 SecureContext。
+///
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
+#[no_mangle]
+pub unsafe extern "C" fn net_connect_tls_with_proxy(
+    id: u32,
+    host: *const c_char,
+    port: c_int,
+    server_name: *const c_char,
+    reject_unauthorized: c_int,
+    secure_context_id: u32,
+    proxy_host: *const c_char,
+    proxy_port: c_int,
+    proxy_authorization: *const c_char,
+) {
+    if host.is_null() || proxy_host.is_null() {
+        return;
+    }
+
+    let host_str = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
+    let proxy_host_str = unsafe { CStr::from_ptr(proxy_host).to_string_lossy().into_owned() };
+
+    if !(0..=65535).contains(&port) || !(0..=65535).contains(&proxy_port) {
+        emit_event(
+            id,
+            NET_EVENT_ERROR,
+            format!(
+                "Invalid port: target={} proxy={}",
+                port, proxy_port
+            )
+            .as_bytes(),
+        );
+        return;
+    }
+
+    let sni_str = if !server_name.is_null() {
+        unsafe { CStr::from_ptr(server_name).to_string_lossy().into_owned() }
+    } else {
+        host_str.clone()
+    };
+
+    let authorization = if proxy_authorization.is_null() {
+        None
+    } else {
+        let value = unsafe {
+            CStr::from_ptr(proxy_authorization)
+                .to_string_lossy()
+                .into_owned()
+        };
+        if value.is_empty() { None } else { Some(value) }
+    };
+
+    let sni_str_clone = sni_str.clone();
+    get_runtime().spawn(async move {
+        if let Some(ctx) = SOCKET_MAP.get(&id) {
+            *ctx.sni.lock().unwrap() = Some(sni_str_clone);
+        }
+        let reject_unauthorized_bool = reject_unauthorized != 0;
+        let proxy = ProxyConfig {
+            host: proxy_host_str,
+            port: proxy_port as u16,
+            authorization,
+        };
+        handle_tls_socket_connection(
+            id,
+            host_str,
+            port as u16,
+            sni_str,
+            reject_unauthorized_bool,
+            if secure_context_id == 0 {
+                None
+            } else {
+                Some(secure_context_id)
+            },
+            Some(proxy),
+        )
+        .await;
     });
 }
 
