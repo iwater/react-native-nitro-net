@@ -251,9 +251,13 @@ impl HttpParser {
         match req.parse(&self.buf) {
             Ok(httparse::Status::Complete(amt)) => {
                 let mut parsed_headers = HashMap::new();
+                let mut raw_headers = Vec::with_capacity(req.headers.len() * 2);
                 for header in req.headers {
+                    let original_name = header.name.to_string();
                     let name = header.name.to_lowercase();
                     let value = String::from_utf8_lossy(header.value).to_string();
+                    raw_headers.push(original_name);
+                    raw_headers.push(value.clone());
                     insert_header(&mut parsed_headers, name, value);
                 }
 
@@ -313,7 +317,9 @@ impl HttpParser {
                     status: None,
                     version: version as i32,
                     headers: Some(parsed_headers),
+                    raw_headers: Some(raw_headers),
                     trailers: None,
+                    raw_trailers: None,
                     body: Vec::new(),
                     complete: false,
                     is_headers: true,
@@ -362,9 +368,13 @@ impl HttpParser {
         match res.parse(&self.buf) {
             Ok(httparse::Status::Complete(amt)) => {
                 let mut parsed_headers = HashMap::new();
+                let mut raw_headers = Vec::with_capacity(res.headers.len() * 2);
                 for header in res.headers {
+                    let original_name = header.name.to_string();
                     let name = header.name.to_lowercase();
                     let value = String::from_utf8_lossy(header.value).to_string();
+                    raw_headers.push(original_name);
+                    raw_headers.push(value.clone());
                     insert_header(&mut parsed_headers, name, value);
                 }
 
@@ -402,7 +412,9 @@ impl HttpParser {
                     status: Some(status),
                     version: version as i32,
                     headers: Some(parsed_headers),
+                    raw_headers: Some(raw_headers),
                     trailers: None,
+                    raw_trailers: None,
                     body: Vec::new(),
                     complete: false,
                     is_headers: true,
@@ -462,7 +474,9 @@ impl HttpParser {
                 status: None,
                 version: 0,
                 headers: None,
+                raw_headers: None,
                 trailers: None,
+                raw_trailers: None,
                 body,
                 complete,
                 is_headers: false,
@@ -480,6 +494,7 @@ impl HttpParser {
     fn try_parse_chunked_incremental(&mut self) -> Result<Option<ParsedMessage>, String> {
         let mut body = Vec::new();
         let mut trailers = None;
+        let mut raw_trailers = None;
         let mut complete = false;
 
         loop {
@@ -519,13 +534,14 @@ impl HttpParser {
                     Ok(httparse::Status::Complete(n)) => {
                         let offset = n.0;
                         let mut trailers_map = HashMap::new();
+                        let mut raw = Vec::new();
                         for h in trailers_span.iter().take_while(|h| !h.name.is_empty()) {
-                            insert_header(
-                                &mut trailers_map,
-                                h.name.to_lowercase(),
-                                String::from_utf8_lossy(h.value).to_string(),
-                            );
+                            let value = String::from_utf8_lossy(h.value).to_string();
+                            raw.push(h.name.to_string());
+                            raw.push(value.clone());
+                            insert_header(&mut trailers_map, h.name.to_lowercase(), value);
                         }
+                        raw_trailers = Some(raw);
                         trailers = Some(trailers_map);
                         self.buf.drain(0..env_end + 2 + offset);
                         complete = true;
@@ -582,7 +598,9 @@ impl HttpParser {
             status: None,
             version: 0,
             headers: None,
+            raw_headers: None,
             trailers,
+            raw_trailers,
             body,
             complete,
             is_headers: false,
@@ -612,8 +630,13 @@ pub struct ParsedMessage {
     pub version: i32,
     /// 单值 header 为 `Value::String`；重复的 `set-cookie` 为 `Value::Array`（其他按 RFC 7230 逗号拼接）。
     pub headers: Option<HashMap<String, Value>>,
+    /// Node 的 `rawHeaders`：原始大小写、原始顺序、重复项各占一项的扁平数组。
+    /// 只在 headers 消息上为 `Some`，body/trailer 消息为 `None`。
+    pub raw_headers: Option<Vec<String>>,
     /// trailers 与 headers 走同一套重复处理规则（见 `insert_header`）。
     pub trailers: Option<HashMap<String, Value>>,
+    /// Node 的 `rawTrailers`：原始大小写、原始顺序、重复项各占一项的扁平数组。
+    pub raw_trailers: Option<Vec<String>>,
     #[serde(skip)]
     pub body: Vec<u8>,
     pub complete: bool,

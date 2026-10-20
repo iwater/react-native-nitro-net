@@ -490,3 +490,117 @@ fn test_normal_200_with_content_length_still_waits_for_body() {
     assert_eq!(body.body, b"hello");
 }
 
+
+// -----------------------------------------------------------------------------
+// rawHeaders：原始大小写 / 顺序 / 重复项
+// -----------------------------------------------------------------------------
+
+#[test]
+fn test_parser_request_raw_headers_preserve_case_order_and_duplicates() {
+    let mut parser = HttpParser::new(ParserMode::Request);
+    let data = b"GET /raw HTTP/1.1\r\nHost: Example.COM\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n";
+
+    let msg = parser.feed(data).unwrap().expect("request headers");
+    assert_eq!(
+        msg.raw_headers,
+        Some(vec![
+            "Host".to_string(),
+            "Example.COM".to_string(),
+            "X-Dup".to_string(),
+            "1".to_string(),
+            "X-Dup".to_string(),
+            "2".to_string(),
+        ])
+    );
+    assert_eq!(
+        msg.headers
+            .as_ref()
+            .unwrap()
+            .get("x-dup")
+            .unwrap()
+            .as_str(),
+        Some("1, 2")
+    );
+}
+
+#[test]
+fn test_parser_response_raw_headers_preserve_case_order_and_duplicates() {
+    let mut parser = HttpParser::new(ParserMode::Response);
+    let data = b"HTTP/1.1 200 OK\r\nContent-Type: Text/Plain\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 0\r\n\r\n";
+
+    let msg = parser.feed(data).unwrap().expect("response headers");
+    assert_eq!(
+        msg.raw_headers,
+        Some(vec![
+            "Content-Type".to_string(),
+            "Text/Plain".to_string(),
+            "Set-Cookie".to_string(),
+            "a=1".to_string(),
+            "Set-Cookie".to_string(),
+            "b=2".to_string(),
+            "Content-Length".to_string(),
+            "0".to_string(),
+        ])
+    );
+}
+
+#[test]
+fn test_ffi_http_parser_serializes_raw_headers() {
+    let id = net_http_parser_create(0);
+    let data = b"GET /raw-ffi HTTP/1.1\r\nHost: Example.COM\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n";
+    let mut buf = [0 as c_char; 2048];
+
+    let res = unsafe { net_http_parser_feed(id, data.as_ptr(), data.len(), buf.as_mut_ptr(), buf.len()) };
+    assert!(res > 0);
+
+    let json_str = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap() };
+    let parsed: serde_json::Value = serde_json::from_str(json_str).unwrap();
+    assert_eq!(
+        parsed["raw_headers"],
+        serde_json::json!(["Host", "Example.COM", "X-Dup", "1", "X-Dup", "2"])
+    );
+
+    net_http_parser_destroy(id);
+}
+
+#[test]
+fn test_parser_chunked_raw_trailers_preserve_case_order_and_duplicates() {
+    let mut parser = HttpParser::new(ParserMode::Response);
+    let data = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: Value\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n";
+
+    let _headers = parser.feed(data).unwrap().expect("headers");
+    let mut complete = None;
+    loop {
+        match parser.feed(&[]).unwrap() {
+            Some(msg) => {
+                if msg.complete {
+                    complete = Some(msg);
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+
+    let msg = complete.expect("chunked response should complete");
+    assert_eq!(
+        msg.raw_trailers,
+        Some(vec![
+            "X-Trailer".to_string(),
+            "Value".to_string(),
+            "X-Dup".to_string(),
+            "1".to_string(),
+            "X-Dup".to_string(),
+            "2".to_string(),
+        ])
+    );
+    assert_eq!(
+        msg.trailers
+            .as_ref()
+            .unwrap()
+            .get("x-dup")
+            .unwrap()
+            .as_str(),
+        Some("1, 2")
+    );
+}
