@@ -108,6 +108,32 @@ void net_connect_tls_with_proxy(uint32_t id,
                                 int proxy_port,
                                 const char *proxy_authorization);
 
+/// 通过 **https** 代理建立 TLS 连接：TCP → TLS#1（到代理）→ CONNECT → TLS#2（到源站）。
+///
+/// 与 `net_connect_tls_with_proxy` 的区别只在「到代理」那一段也要 TLS：
+/// 代理跳与源站跳各有独立的 SNI / 校验开关 / SecureContext，校验结论分别上报
+/// （`Proxy TLS error:` vs `TLS error:`）。
+///
+/// `secure_context_id` / `proxy_secure_context_id` 为 0 表示用系统根；
+/// `proxy_server_name` 为 null 时回退 `proxy_host`。
+///
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），
+/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
+void net_connect_tls_with_https_proxy(uint32_t id,
+                                      const char *host,
+                                      int port,
+                                      const char *server_name,
+                                      int reject_unauthorized,
+                                      uint32_t secure_context_id,
+                                      const char *proxy_host,
+                                      int proxy_port,
+                                      const char *proxy_authorization,
+                                      const char *proxy_server_name,
+                                      int proxy_reject_unauthorized,
+                                      uint32_t proxy_secure_context_id);
+
 /// 通过 SOCKS4/SOCKS5 代理建立 TLS 连接。
 ///
 /// `secure_context_id == 0` 表示不使用自定义 SecureContext。
