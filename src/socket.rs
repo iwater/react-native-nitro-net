@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use log::{debug, error, info};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use rustls::ClientConfig;
@@ -92,11 +92,14 @@ fn format_authority(host: &str, port: u16) -> String {
     }
 }
 
-async fn http_connect(
-    stream: &mut TcpStream,
+async fn http_connect<S>(
+    stream: &mut S,
     authority: &str,
     authorization: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut request = format!("CONNECT {} HTTP/1.1\r\nHost: {}\r\n", authority, authority);
     if let Some(auth) = authorization {
         if !auth.is_empty() {
@@ -153,13 +156,16 @@ async fn http_connect(
     Ok(())
 }
 
-async fn socks5_connect(
-    stream: &mut TcpStream,
+async fn socks5_connect<S>(
+    stream: &mut S,
     host: &str,
     port: u16,
     username: Option<&str>,
     password: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let needs_auth = username.is_some() || password.is_some();
     let methods: &[u8] = if needs_auth { &[0x00, 0x02] } else { &[0x00] };
     let mut greeting = Vec::with_capacity(2 + methods.len());
@@ -298,12 +304,15 @@ async fn socks5_connect(
     Ok(())
 }
 
-async fn socks4_connect(
-    stream: &mut TcpStream,
+async fn socks4_connect<S>(
+    stream: &mut S,
     host: &str,
     port: u16,
     user_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let user = user_id.unwrap_or("");
     let mut request = Vec::new();
     request.push(0x04);
@@ -350,12 +359,15 @@ async fn socks4_connect(
     Ok(())
 }
 
-async fn proxy_handshake(
-    stream: &mut TcpStream,
+async fn proxy_handshake<S>(
+    stream: &mut S,
     host: &str,
     port: u16,
     proxy: &ProxyConfig,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     match proxy {
         ProxyConfig::HttpConnect { authorization, .. } => {
             let authority = format_authority(host, port);
@@ -1176,6 +1188,43 @@ mod proxy_tests {
     fn format_authority_brackets_ipv6() {
         assert_eq!(format_authority("example.com", 443), "example.com:443");
         assert_eq!(format_authority("::1", 443), "[::1]:443");
+    }
+
+    /// 代理握手不能锁死在 `TcpStream` 上：https 代理那一条链路是
+    /// TCP → TLS#1 → CONNECT，握手拿到的流是 `ClientTlsStream<TcpStream>`。
+    ///
+    /// 用 `tokio::io::duplex` 钉住「只要实现 AsyncRead + AsyncWrite 就能用」，
+    /// 顺带钉住逐字节读 —— 多读一个字节就会吃掉隧道里紧随其后的内层 ClientHello。
+    #[tokio::test]
+    async fn http_connect_works_over_a_non_tcp_stream() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+
+        let srv = tokio::spawn(async move {
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                let n = server.read(&mut b).await.unwrap();
+                assert!(n > 0);
+                head.push(b[0]);
+            }
+            let text = String::from_utf8_lossy(&head);
+            assert!(text.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
+            server
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            // 响应后面紧跟的字节属于隧道内部，http_connect 不得把它们读走
+            server.write_all(b"\x16\x03\x01tunnel-bytes").await.unwrap();
+            server.flush().await.unwrap();
+        });
+
+        http_connect(&mut client, "example.com:443", None)
+            .await
+            .unwrap();
+        let mut rest = [0u8; 4];
+        client.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest[..3], b"\x16\x03\x01", "http_connect 读过了 \\r\\n\\r\\n");
+        srv.await.unwrap();
     }
 
     #[tokio::test]
