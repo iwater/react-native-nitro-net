@@ -163,14 +163,23 @@ impl SecureContext {
         socket_id: Option<u32>,
         verification_error: Arc<Mutex<Option<String>>>,
     ) -> Arc<ClientConfig> {
-        let root_store = self.root_store.lock().unwrap().clone();
+        // Node：`ca` 缺省 = 系统默认 CA，**显式给了才替换**。
+        // 空根库通常来自「只配了 cert/key 的 mTLS 上下文」——必须回退系统根，
+        // 否则 LazyVerifier 在 reject_unauthorized=true 下直接报
+        // "No root certificates available for verification"，连证书链都不验。
+        let configured = self.root_store.lock().unwrap().clone();
+        let root_store = if configured.is_empty() {
+            crate::runtime::DEFAULT_ROOT_STORE.clone()
+        } else {
+            Arc::new(configured)
+        };
 
         // builder 会被 with_client_auth_cert 消耗掉、出错时要重建，所以把 verifier 的
         // 构造抽成闭包（注意 error 槽用 clone，不能再造一个孤儿）。
         let make_verifier = || crate::tls::LazyVerifier {
             reject_unauthorized,
             error: verification_error.clone(),
-            root_cert_store: Arc::new(root_store.clone()),
+            root_cert_store: root_store.clone(),
         };
 
         // mTLS（R-H11）：secure context 里配了 cert/key 就当客户端证书带上。

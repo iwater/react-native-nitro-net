@@ -439,7 +439,7 @@ async fn test_authorization_error_slot_wired_on_secure_context_path() {
     let _guard = common::begin_event_test();
     unsafe { net_init(Some(mock_callback), ptr::null_mut()); }
 
-    // 同一个 secure context 兼作服务端（cert/key）与客户端（root_store 为空）
+    // 同一个 secure context 兼作服务端（cert/key）与客户端（没有 ca）
     let cert = CString::new(include_str!("./cert.pem")).unwrap();
     let key = CString::new(include_str!("./key.pem")).unwrap();
     let sc_id =
@@ -470,7 +470,7 @@ async fn test_authorization_error_slot_wired_on_secure_context_path() {
         host.as_ptr(),
         port as i32,
         sni.as_ptr(),
-        1, // reject_unauthorized：root_store 为空 → 必然失败
+        1, // reject_unauthorized：空根库已回退系统根，系统根不信任这张自签证书 → 必然失败
         sc_id,
     ) };
 
@@ -487,8 +487,11 @@ async fn test_authorization_error_slot_wired_on_secure_context_path() {
     let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }
         .to_string_lossy()
         .into_owned();
+    // 断言的是「失败原因能从本 socket 的槽里读出来」（R-H10），不是具体文案：
+    // 空根库现在回退系统根（Node 的 `ca` 缺省语义），所以这里失败在证书链/CA
+    // （CaUsedAsEndEntity），而不再是旧的 "No root certificates available"。
     assert!(
-        msg.to_lowercase().contains("root certificate"),
+        !msg.is_empty() && msg.to_lowercase().contains("certificate"),
         "unexpected authorization error: {}",
         msg
     );
