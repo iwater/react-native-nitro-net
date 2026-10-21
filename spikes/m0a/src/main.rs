@@ -51,8 +51,8 @@ fn chrome_h2_options() -> Http2Options {
         .build()
 }
 
-/// ALPS 载荷 = HTTP/2 SETTINGS 帧的 payload（每项 2 字节 id + 4 字节值，无帧头）。
-fn alps_payload() -> Vec<u8> {
+/// H2 SETTINGS 的 payload（每项 2 字节 id + 4 字节值）——M2 的数据面才用到。
+fn h2_settings_payload() -> Vec<u8> {
     CHROME_SETTINGS
         .iter()
         .flat_map(|(id, value)| {
@@ -154,12 +154,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("h2.conn_window    = {}", opts.initial_conn_window_size);
     println!("h2.max_frame      = {:?}", opts.max_frame_size);
 
-    // ALPS：证明 btls 暴露这两个入口（M0a 的 go/no-go 关键项之一）
+    // ALPS：⚠️ btls 的 add_application_settings 参数是 **ALPN 协议名**，不是 settings payload
+    // （BoringSSL 的 proto 与 settings 是两个参数，btls 封装把 settings 固定为 null）。
+    // ClientHello 里的 0x44cd 只携带 `00 03 02 "h2"`（5 字节）；真正的 settings 在
+    // EncryptedExtensions（M2 的数据面）。
     let ctx = SslContextBuilder::new(SslMethod::tls())?.build();
     let mut ssl = Ssl::new(&ctx)?;
     ssl.set_alps_use_new_codepoint(true);
-    ssl.add_application_settings(&alps_payload())?;
-    println!("alps.bytes = {}", alps_payload().len());
+    ssl.add_application_settings(b"h2")?;
+    println!("alps.extension_payload_bytes = 5");
+    println!("h2.settings_payload_bytes = {}", h2_settings_payload().len());
 
     // 首帧 SETTINGS：必须是 Chrome 的 4 项、顺序与值都对
     let bytes = capture_first_bytes().await?;
