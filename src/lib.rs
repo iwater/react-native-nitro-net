@@ -11,6 +11,8 @@ pub mod socket;
 pub mod server;
 pub mod http_parser;
 pub mod ffi;
+#[cfg(feature = "impersonate")]
+pub mod impersonate;
 
 // Re-export all FFI functions at the crate root for tests and legacy compatibility
 pub use ffi::*;

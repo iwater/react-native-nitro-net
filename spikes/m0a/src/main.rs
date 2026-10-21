@@ -158,7 +158,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // （BoringSSL 的 proto 与 settings 是两个参数，btls 封装把 settings 固定为 null）。
     // ClientHello 里的 0x44cd 只携带 `00 03 02 "h2"`（5 字节）；真正的 settings 在
     // EncryptedExtensions（M2 的数据面）。
-    let ctx = SslContextBuilder::new(SslMethod::tls())?.build();
+    let mut sb = SslContextBuilder::new(SslMethod::tls())?;
+    // phantom fork 的 BoringSSL 支持 ML-DSA；stock btls 的名称表没有这三项
+    sb.set_sigalgs_list(
+        "mldsa44:mldsa65:mldsa87:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:\
+         rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:\
+         rsa_pss_rsae_sha512:rsa_pkcs1_sha512",
+    )?;
+    println!("sigalgs.ok = true");
+    let ctx = sb.build();
     let mut ssl = Ssl::new(&ctx)?;
     ssl.set_alps_use_new_codepoint(true);
     ssl.add_application_settings(b"h2")?;

@@ -42,31 +42,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "btls"
-version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c5e60b8c8d282c86360cab651ded04ab0335a7b5390c8d34145cbeab8cacf5f"
-dependencies = [
- "bitflags",
- "btls-sys",
- "foreign-types",
- "libc",
- "openssl-macros",
-]
-
-[[package]]
-name = "btls-sys"
-version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b1b8638a2e1c38a5ae4efa90ae57e643baec35a30d03fc5b399b893adc4954b"
-dependencies = [
- "bindgen",
- "cmake",
- "fs_extra",
- "fslock",
-]
-
-[[package]]
 name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -324,9 +299,9 @@ dependencies = [
 name = "m0a-spike"
 version = "0.1.0"
 dependencies = [
- "btls",
  "bytes",
  "http2",
+ "phantom-btls",
  "tokio",
  "wreq-proto",
 ]
@@ -362,6 +337,32 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "phantom-btls"
+version = "0.5.6-phantom.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6989360644f22d82c6d318f8e693eccca361ab27cbf362bd8d77ea2c214a072d"
+dependencies = [
+ "bitflags",
+ "foreign-types",
+ "libc",
+ "openssl-macros",
+ "phantom-btls-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "phantom-btls-sys"
+version = "0.5.6-phantom.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23df01b3e0df9bdd52866bc40aaf22c3bd2507f91dda585c0cc1634123b4dab7"
+dependencies = [
+ "bindgen",
+ "cmake",
+ "fs_extra",
+ "fslock",
 ]
 
 [[package]]
@@ -573,3 +574,9 @@ dependencies = [
  "tokio-util",
  "want",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
