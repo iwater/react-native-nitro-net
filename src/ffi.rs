@@ -563,6 +563,232 @@ pub unsafe extern "C" fn net_connect_tls_with_profile(
     }
 }
 
+/// H2 session 能力探测（feature 编译 + 引擎可用）。
+#[no_mangle]
+pub extern "C" fn net_http2_available() -> bool {
+    cfg!(feature = "impersonate")
+}
+
+/// 创建一个 H2 session 句柄；未编译 feature 时返回 0。
+#[no_mangle]
+pub extern "C" fn net_create_http2_session() -> u32 {
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_session::create_session()
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_http2_destroy(id: u32) {
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_session::destroy_session(id);
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = id;
+    }
+}
+
+#[cfg(feature = "impersonate")]
+fn emit_h2_error(id: u32, code: &str, message: impl Into<String>) {
+    let payload = serde_json::json!({
+        "code": code,
+        "message": message.into(),
+    });
+    emit_event(
+        id,
+        crate::types::NET_EVENT_H2_ERROR,
+        payload.to_string().as_bytes(),
+    );
+}
+
+/// 建立 H2 session：TCP →（可选代理）→ BoringSSL → ALPN 必须是 h2 → H2 引擎。
+///
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），且在本函数返回前不被释放或改写。
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_connect(
+    id: u32,
+    host: *const c_char,
+    port: c_int,
+    server_name: *const c_char,
+    profile_json: *const c_char,
+    options_json: *const c_char,
+    proxy_json: *const c_char,
+) {
+    if host.is_null() || profile_json.is_null() {
+        return;
+    }
+
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, port, server_name, options_json, proxy_json);
+        emit_event(
+            id,
+            crate::types::NET_EVENT_H2_ERROR,
+            br#"{"code":"ERR_IMPERSONATION_UNAVAILABLE","message":"this native build was compiled without the impersonate feature"}"#,
+        );
+    }
+
+    #[cfg(feature = "impersonate")]
+    unsafe {
+        let host_str = CStr::from_ptr(host).to_string_lossy().into_owned();
+        if !(0..=65535).contains(&port) {
+            emit_h2_error(id, "ERR_INVALID_ARG_VALUE", format!("Invalid port: {port}"));
+            return;
+        }
+        let sni = if server_name.is_null() {
+            host_str.clone()
+        } else {
+            CStr::from_ptr(server_name).to_string_lossy().into_owned()
+        };
+        let profile_text = CStr::from_ptr(profile_json).to_string_lossy().into_owned();
+        let options_text = if options_json.is_null() {
+            None
+        } else {
+            Some(CStr::from_ptr(options_json).to_string_lossy().into_owned())
+        };
+        let proxy_text = if proxy_json.is_null() {
+            None
+        } else {
+            Some(CStr::from_ptr(proxy_json).to_string_lossy().into_owned())
+        };
+
+        let profile = match crate::impersonate::parse_profile(&profile_text) {
+            Ok(profile) => profile,
+            Err(e) => {
+                emit_h2_error(id, "ERR_INVALID_PROFILE", e);
+                return;
+            }
+        };
+        let opts = match crate::impersonate::parse_options(options_text.as_deref()) {
+            Ok(opts) => opts,
+            Err(e) => {
+                emit_h2_error(id, "ERR_INVALID_PROFILE", e);
+                return;
+            }
+        };
+        let proxy = match crate::impersonate::parse_proxy(proxy_text.as_deref()) {
+            Ok(proxy) => proxy,
+            Err(e) => {
+                emit_h2_error(id, "ERR_IMPERSONATE_PROXY_UNSUPPORTED", e);
+                return;
+            }
+        };
+
+        get_runtime().spawn(async move {
+            crate::h2_session::run_session(
+                id,
+                host_str,
+                port as u16,
+                sni,
+                profile,
+                opts,
+                proxy,
+            )
+            .await;
+        });
+    }
+}
+
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），且在本函数返回前不被释放或改写。
+#[cfg(feature = "impersonate")]
+unsafe fn write_h2_string(value: Option<String>, buf: *mut c_char, len: usize) -> usize {
+    if let Some(value) = value {
+        let size = value.len();
+        if !buf.is_null() && len > size {
+            std::ptr::copy_nonoverlapping(value.as_ptr() as *const c_char, buf, size);
+            *buf.add(size) = 0;
+        }
+        size
+    } else {
+        0
+    }
+}
+
+macro_rules! h2_metadata_getter {
+    ($name:ident, $field:ident) => {
+        /// # Safety
+        ///
+        /// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
+        #[cfg(feature = "impersonate")]
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(id: u32, buf: *mut c_char, len: usize) -> usize {
+            let value = crate::h2_session::session_metadata(id)
+                .and_then(|metadata| metadata.$field);
+            write_h2_string(value, buf, len)
+        }
+
+        #[cfg(not(feature = "impersonate"))]
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(id: u32, buf: *mut c_char, len: usize) -> usize {
+            let _ = (id, buf, len);
+            0
+        }
+    };
+}
+
+h2_metadata_getter!(net_http2_get_protocol, protocol);
+h2_metadata_getter!(net_http2_get_cipher, cipher);
+h2_metadata_getter!(net_http2_get_alpn, alpn);
+h2_metadata_getter!(net_http2_get_authorization_error, authorization_error);
+
+#[cfg(feature = "impersonate")]
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_get_local_address(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    let value = crate::h2_session::session_metadata(id)
+        .map(|metadata| metadata.local_address)
+        .filter(|value| !value.is_empty());
+    write_h2_string(value, buf, len)
+}
+
+#[cfg(not(feature = "impersonate"))]
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_get_local_address(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    let _ = (id, buf, len);
+    0
+}
+
+#[cfg(feature = "impersonate")]
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_get_remote_address(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    let value = crate::h2_session::session_metadata(id)
+        .map(|metadata| metadata.remote_address)
+        .filter(|value| !value.is_empty());
+    write_h2_string(value, buf, len)
+}
+
+#[cfg(not(feature = "impersonate"))]
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_get_remote_address(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    let _ = (id, buf, len);
+    0
+}
+
 /// 通过 SOCKS4/SOCKS5 代理建立 TLS 连接。
 ///
 /// `secure_context_id == 0` 表示不使用自定义 SecureContext。

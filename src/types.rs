@@ -26,6 +26,17 @@ pub const NET_EVENT_KEYLOG: c_int = 10;
 pub const NET_EVENT_OCSP: c_int = 11;
 pub const NET_EVENT_BUSY: c_int = 12; // 写通道满，通知上层停止写入（背压）
 
+// HTTP/2 session 事件（与 NetSocketEvent 的编号区间分开，避免同一 id 空间混淆）
+pub const NET_EVENT_H2_READY: c_int = 20;
+pub const NET_EVENT_H2_HEADERS: c_int = 21; // JSON
+pub const NET_EVENT_H2_DATA: c_int = 22; // u32 BE requestId + raw bytes
+pub const NET_EVENT_H2_TRAILERS: c_int = 23; // JSON
+pub const NET_EVENT_H2_END: c_int = 24; // u32 BE requestId
+pub const NET_EVENT_H2_ERROR: c_int = 25; // JSON
+pub const NET_EVENT_H2_CLOSE: c_int = 26; // 空
+pub const NET_EVENT_H2_GOAWAY: c_int = 27; // JSON
+pub const NET_EVENT_H2_KEYLOG: c_int = 28; // 原始行
+
 // -----------------------------------------------------------------------------
 // Thread-Safe Pointer Wrapper
 // -----------------------------------------------------------------------------

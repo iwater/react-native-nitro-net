@@ -650,13 +650,12 @@ fn record_client_tls_metadata(id: u32, session: &tokio_rustls::rustls::ClientCon
 /// 跑代理握手（CONNECT/SOCKS），带 10s 上限；失败时 emit ERROR 并返回 false。
 ///
 /// 对 `S` 泛型而不是 `&mut TcpStream`：https 代理的 CONNECT 跑在 TLS#1 上。
-async fn connect_via_proxy<S>(
-    id: u32,
+pub(crate) async fn connect_via_proxy<S>(
     stream: &mut S,
     host: &str,
     port: u16,
     proxy: &ProxyConfig,
-) -> bool
+) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -674,27 +673,20 @@ where
     )
     .await
     {
-        Ok(Ok(())) => true,
+        Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => {
             error!("Proxy CONNECT to {} failed: {}", authority, e);
-            emit_event(
-                id,
-                NET_EVENT_ERROR,
-                format!("Proxy CONNECT failed: {}", e).as_bytes(),
-            );
-            false
+            Err(format!("Proxy CONNECT failed: {}", e))
         }
         Err(_) => {
             error!(
                 "Proxy CONNECT to {} timed out after {:?}",
                 authority, PROXY_CONNECT_TIMEOUT
             );
-            emit_event(
-                id,
-                NET_EVENT_ERROR,
-                format!("Proxy CONNECT timed out after {:?}", PROXY_CONNECT_TIMEOUT).as_bytes(),
-            );
-            false
+            Err(format!(
+                "Proxy CONNECT timed out after {:?}",
+                PROXY_CONNECT_TIMEOUT
+            ))
         }
     }
 }
@@ -781,8 +773,13 @@ where
     }
 }
 
-/// TCP 建连（TLS / 代理路径共用）：解析 + 逐个地址尝试；失败自己 emit ERROR。
-async fn connect_tcp_for_tls(id: u32, connect_host: &str, connect_port: u16) -> Option<TcpStream> {
+/// TCP 建连（TLS / 代理 / H2 路径共用）：解析 + 逐个地址尝试。
+///
+/// 错误只返回、不 emit：调用方决定事件格式（H1 是文本，H2 是结构化 JSON）。
+pub(crate) async fn connect_tcp_for_tls(
+    connect_host: &str,
+    connect_port: u16,
+) -> Result<TcpStream, String> {
     match tokio::net::lookup_host((connect_host, connect_port)).await {
         Ok(addrs) => {
             let mut last_error = None;
@@ -791,7 +788,7 @@ async fn connect_tcp_for_tls(id: u32, connect_host: &str, connect_port: u16) -> 
                 match TcpStream::connect(addr).await {
                     Ok(stream) => {
                         debug!("Connected TCP to {}", addr);
-                        return Some(stream);
+                        return Ok(stream);
                     }
                     Err(e) => last_error = Some((addr, e)),
                 }
@@ -800,13 +797,11 @@ async fn connect_tcp_for_tls(id: u32, connect_host: &str, connect_port: u16) -> 
                 .map(|(addr, e)| format_node_error("connect", &addr.to_string(), &e))
                 .unwrap_or_else(|| "No addresses found".to_string());
             error!("Failed to connect TCP for TLS to {}: {}", connect_host, err_msg);
-            emit_event(id, NET_EVENT_ERROR, err_msg.as_bytes());
-            None
+            Err(err_msg)
         }
         Err(e) => {
             error!("DNS resolution failed for {}: {}", connect_host, e);
-            emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
-            None
+            Err(e.to_string())
         }
     }
 }
@@ -838,8 +833,12 @@ pub async fn handle_tls_socket_connection(
         Some(p) => (p.host().to_string(), p.port()),
         None => (host.clone(), port),
     };
-    let Some(tcp_stream) = connect_tcp_for_tls(id, &connect_host, connect_port).await else {
-        return;
+    let tcp_stream = match connect_tcp_for_tls(&connect_host, connect_port).await {
+        Ok(stream) => stream,
+        Err(message) => {
+            emit_event(id, NET_EVENT_ERROR, message.as_bytes());
+            return;
+        }
     };
 
     // 2. https 代理：先与代理做 TLS#1；后续 CONNECT 与源站握手都跑在它上面。
@@ -897,7 +896,10 @@ pub async fn handle_tls_socket_connection(
 
     // 3. 代理握手（CONNECT/SOCKS）：https 代理跑在 TLS#1 上，其余跑在 TCP 上
     if let Some(mut outer) = outer_tls {
-        if !connect_via_proxy(id, &mut outer, &host, port, proxy.as_ref().unwrap()).await {
+        if let Err(message) =
+            connect_via_proxy(&mut outer, &host, port, proxy.as_ref().unwrap()).await
+        {
+            emit_event(id, NET_EVENT_ERROR, message.as_bytes());
             return;
         }
         let shared = match finish_origin_handshake(
@@ -922,7 +924,8 @@ pub async fn handle_tls_socket_connection(
     } else {
         let mut io = tcp_io.take().expect("plain path keeps the tcp stream");
         if let Some(proxy) = &proxy {
-            if !connect_via_proxy(id, &mut io, &host, port, proxy).await {
+            if let Err(message) = connect_via_proxy(&mut io, &host, port, proxy).await {
+                emit_event(id, NET_EVENT_ERROR, message.as_bytes());
                 return;
             }
         }
@@ -973,6 +976,99 @@ fn record_btls_metadata(id: u32, ssl: &btls::ssl::SslRef) {
     }
 }
 
+/// profile TLS 建连失败：只返回错误，事件格式由调用方决定
+/// （H1 保持既有文本，H2 用结构化 JSON）。
+#[cfg(feature = "impersonate")]
+#[derive(Debug)]
+pub(crate) enum ProfileConnectError {
+    Tcp(String),
+    Proxy(String),
+    Build(String),
+    Handshake {
+        message: String,
+        verify_code: Option<&'static str>,
+    },
+    Timeout(String),
+}
+
+#[cfg(feature = "impersonate")]
+impl ProfileConnectError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Tcp(m) | Self::Proxy(m) | Self::Build(m) | Self::Timeout(m) => m,
+            Self::Handshake { message, .. } => message,
+        }
+    }
+
+    pub(crate) fn verify_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Handshake { verify_code, .. } => *verify_code,
+            _ => None,
+        }
+    }
+}
+
+/// TCP →（可选代理握手）→ BoringSSL 握手。H1 与 H2 共用。
+#[cfg(feature = "impersonate")]
+pub(crate) async fn establish_profile_tls(
+    id: u32,
+    host: &str,
+    port: u16,
+    server_name: &str,
+    profile: &crate::impersonate::TlsProfile,
+    opts: &crate::impersonate::TlsOptions,
+    proxy: Option<&ProxyConfig>,
+) -> Result<tokio_btls::SslStream<TcpStream>, ProfileConnectError> {
+    let (connect_host, connect_port) = match proxy {
+        Some(p) => (p.host().to_string(), p.port()),
+        None => (host.to_string(), port),
+    };
+    let mut tcp = connect_tcp_for_tls(&connect_host, connect_port)
+        .await
+        .map_err(ProfileConnectError::Tcp)?;
+    if let Some(proxy) = proxy {
+        connect_via_proxy(&mut tcp, host, port, proxy)
+            .await
+            .map_err(ProfileConnectError::Proxy)?;
+    }
+
+    let ssl = crate::impersonate::build_ssl(profile, opts, server_name, id)
+        .map_err(ProfileConnectError::Build)?;
+    let mut stream = tokio_btls::SslStream::new(ssl, tcp)
+        .map_err(|e| ProfileConnectError::Build(e.to_string()))?;
+
+    let handshake = async { std::pin::Pin::new(&mut stream).connect().await };
+    match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
+        Ok(Ok(())) => Ok(stream),
+        Ok(Err(e)) => {
+            let verify_code = stream
+                .ssl()
+                .verify_result()
+                .err()
+                .map(crate::impersonate::map_verify_error);
+            Err(ProfileConnectError::Handshake {
+                message: e.to_string(),
+                verify_code,
+            })
+        }
+        Err(_) => Err(ProfileConnectError::Timeout(format!(
+            "TLS handshake timed out after {:?}",
+            TLS_HANDSHAKE_TIMEOUT
+        ))),
+    }
+}
+
+#[cfg(feature = "impersonate")]
+fn h1_profile_error_text(err: &ProfileConnectError) -> String {
+    match err {
+        ProfileConnectError::Tcp(m) | ProfileConnectError::Proxy(m) => m.clone(),
+        ProfileConnectError::Build(m) | ProfileConnectError::Handshake { message: m, .. } => {
+            format!("TLS error: {}", m)
+        }
+        ProfileConnectError::Timeout(m) => m.clone(),
+    }
+}
+
 /// 用 Chrome profile 连接：TCP →（可选代理握手）→ BoringSSL。
 ///
 /// 服务端选中 h2 时（M1 没有 H2 引擎），在写任何 H1 字节前**重拨一次**、只 offer http/1.1；
@@ -987,61 +1083,36 @@ pub async fn handle_tls_socket_connection_with_profile(
     opts: crate::impersonate::TlsOptions,
     proxy: Option<ProxyConfig>,
 ) {
-    let (connect_host, connect_port) = match &proxy {
-        Some(p) => (p.host().to_string(), p.port()),
-        None => (host.clone(), port),
-    };
-
     let mut attempt = 0usize;
     loop {
-        let Some(mut tcp) = connect_tcp_for_tls(id, &connect_host, connect_port).await else {
-            return;
-        };
-        if let Some(proxy) = &proxy {
-            if !connect_via_proxy(id, &mut tcp, &host, port, proxy).await {
-                return;
-            }
-        }
-
         let mut attempt_opts = opts.clone();
         attempt_opts.force_http1 = opts.force_http1 || attempt > 0;
-        let ssl = match crate::impersonate::build_ssl(&profile, &attempt_opts, &server_name, id) {
-            Ok(ssl) => ssl,
-            Err(e) => {
-                error!("profile build failed for socket {}: {}", id, e);
-                emit_event(id, NET_EVENT_ERROR, format!("TLS error: {}", e).as_bytes());
-                return;
-            }
-        };
-        let mut stream = match tokio_btls::SslStream::new(ssl, tcp) {
+        let stream = match establish_profile_tls(
+            id,
+            &host,
+            port,
+            &server_name,
+            &profile,
+            &attempt_opts,
+            proxy.as_ref(),
+        )
+        .await
+        {
             Ok(stream) => stream,
-            Err(e) => {
-                emit_event(id, NET_EVENT_ERROR, format!("TLS error: {}", e).as_bytes());
-                return;
-            }
-        };
-
-        let handshake = async { std::pin::Pin::new(&mut stream).connect().await };
-        match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                error!("BoringSSL handshake failed for socket {}: {}", id, e);
-                emit_event(id, NET_EVENT_ERROR, format!("TLS error: {}", e).as_bytes());
-                return;
-            }
-            Err(_) => {
+            Err(err) => {
                 error!(
-                    "BoringSSL handshake timed out for socket {} after {:?}",
-                    id, TLS_HANDSHAKE_TIMEOUT
+                    "profile connect failed for socket {}: {}",
+                    id,
+                    err.message()
                 );
                 emit_event(
                     id,
                     NET_EVENT_ERROR,
-                    format!("TLS handshake timed out after {:?}", TLS_HANDSHAKE_TIMEOUT).as_bytes(),
+                    h1_profile_error_text(&err).as_bytes(),
                 );
                 return;
             }
-        }
+        };
 
         let selected_h2 = matches!(stream.ssl().selected_alpn_protocol(), Some(p) if p == b"h2");
         if selected_h2 && !attempt_opts.force_http1 {

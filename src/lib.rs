@@ -13,6 +13,8 @@ pub mod http_parser;
 pub mod ffi;
 #[cfg(feature = "impersonate")]
 pub mod impersonate;
+#[cfg(feature = "impersonate")]
+pub mod h2_session;
 
 // Re-export all FFI functions at the crate root for tests and legacy compatibility
 pub use ffi::*;

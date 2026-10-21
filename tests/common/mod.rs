@@ -25,6 +25,13 @@ pub const EVENT_LOOKUP: c_int = 8;
 pub const EVENT_SESSION: c_int = 9;
 pub const EVENT_KEYLOG: c_int = 10;
 pub const EVENT_OCSP: c_int = 11;
+pub const EVENT_H2_READY: c_int = 20;
+pub const EVENT_H2_HEADERS: c_int = 21;
+pub const EVENT_H2_DATA: c_int = 22;
+pub const EVENT_H2_TRAILERS: c_int = 23;
+pub const EVENT_H2_END: c_int = 24;
+pub const EVENT_H2_ERROR: c_int = 25;
+pub const EVENT_H2_CLOSE: c_int = 26;
 
 /// 接收到的事件记录
 #[derive(Debug, Clone)]

@@ -19,6 +19,7 @@ impersonate = [
     "dep:brotli-decompressor",
     "dep:webpki-root-certs",
     "dep:base64",
+    "dep:http2",
 ]
 
 [dependencies]
@@ -43,6 +44,7 @@ tokio-btls = { package = "phantom-tokio-btls", version = "0.5.6-phantom.17", opt
 brotli-decompressor = { version = "4", optional = true }
 webpki-root-certs = { version = "1.0", optional = true }
 base64 = { version = "0.22", optional = true }
+http2 = { version = "=0.5.20", features = ["unstable"], optional = true }
 webpki-roots = "0.26"
 x509-parser = "0.15"
 hex = "0.4"
