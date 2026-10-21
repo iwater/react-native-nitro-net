@@ -212,3 +212,167 @@ async fn h1_roundtrip_redials_when_server_selects_h2() {
     net_destroy_socket(id);
     server.abort();
 }
+
+// ---------------------------------------------------------------------------
+// Task 5：ClientHello 与 M0b 参考逐项比对（验收 A）
+// ---------------------------------------------------------------------------
+
+struct CapturedHello {
+    ciphers: Vec<u16>,
+    ext_types: Vec<u16>,
+    ext: std::collections::HashMap<u16, Vec<u8>>,
+    groups: Vec<u16>,
+    sigalgs: Vec<u16>,
+    alpn: Vec<String>,
+}
+
+fn is_grease(value: u16) -> bool {
+    value & 0x0f0f == 0x0a0a
+}
+
+fn non_grease(values: &[u16]) -> Vec<u16> {
+    values.iter().copied().filter(|v| !is_grease(*v)).collect()
+}
+
+fn parse_client_hello(data: &[u8]) -> CapturedHello {
+    assert_eq!(data[0], 22, "not a handshake record");
+    let record_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+    let hs = &data[5..5 + record_len];
+    assert_eq!(hs[0], 1, "not a ClientHello");
+    let mut p = 4;
+    p += 2 + 32; // legacy_version + random
+    let session_id = hs[p] as usize;
+    p += 1 + session_id;
+    let cipher_len = u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+    p += 2;
+    let ciphers = (0..cipher_len / 2)
+        .map(|i| u16::from_be_bytes([hs[p + 2 * i], hs[p + 2 * i + 1]]))
+        .collect::<Vec<_>>();
+    p += cipher_len;
+    let compression_len = hs[p] as usize;
+    p += 1 + compression_len;
+    let ext_total = u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+    p += 2;
+    let end = p + ext_total;
+
+    let mut ext_types = Vec::new();
+    let mut ext = std::collections::HashMap::new();
+    while p + 4 <= end {
+        let ty = u16::from_be_bytes([hs[p], hs[p + 1]]);
+        let len = u16::from_be_bytes([hs[p + 2], hs[p + 3]]) as usize;
+        let body = hs[p + 4..p + 4 + len].to_vec();
+        ext_types.push(ty);
+        ext.insert(ty, body);
+        p += 4 + len;
+    }
+
+    fn u16_list(body: &[u8]) -> Vec<u16> {
+        let len = u16::from_be_bytes([body[0], body[1]]) as usize;
+        (0..len / 2)
+            .map(|i| u16::from_be_bytes([body[2 + 2 * i], body[3 + 2 * i]]))
+            .collect()
+    }
+    let groups = ext.get(&10).map(|b| u16_list(b)).unwrap_or_default();
+    let sigalgs = ext.get(&13).map(|b| u16_list(b)).unwrap_or_default();
+    let alpn = ext
+        .get(&16)
+        .map(|b| {
+            let mut out = Vec::new();
+            let mut q = 2;
+            while q < b.len() {
+                let len = b[q] as usize;
+                out.push(String::from_utf8_lossy(&b[q + 1..q + 1 + len]).to_string());
+                q += 1 + len;
+            }
+            out
+        })
+        .unwrap_or_default();
+
+    CapturedHello {
+        ciphers,
+        ext_types,
+        ext,
+        groups,
+        sigalgs,
+        alpn,
+    }
+}
+
+async fn capture_hello(profile: &rust_c_net::impersonate::TlsProfile) -> Vec<u8> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let capture = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let n = tcp.read(&mut buf).await.unwrap();
+        buf.truncate(n);
+        buf
+    });
+
+    let opts = parse_options(None).unwrap();
+    let ssl = build_ssl(profile, &opts, "localhost", 1).unwrap();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut stream = tokio_btls::SslStream::new(ssl, tcp).unwrap();
+    // 服务端只读不答，握手必然失败；我们只关心它发出的首个 ClientHello
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        std::pin::Pin::new(&mut stream).connect(),
+    )
+    .await;
+    capture.await.unwrap()
+}
+
+#[tokio::test]
+async fn client_hello_matches_the_captured_chrome_reference() {
+    let profile = parse_profile(PROFILE_JSON).unwrap();
+    let hello = parse_client_hello(&capture_hello(&profile).await);
+
+    // 15 个非 GREASE cipher，顺序与抓包一致（TLS1.3 三项由 BoringSSL 固定）
+    let expected_ciphers: Vec<u16> = vec![
+        0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014,
+        0x009c, 0x009d, 0x002f, 0x0035,
+    ];
+    assert_eq!(non_grease(&hello.ciphers), expected_ciphers, "cipher list/order");
+
+    // 16 个扩展的集合（顺序受 permute/GREASE 影响，不比顺序）；0xca34 不应出现
+    let mut ext_set = non_grease(&hello.ext_types);
+    ext_set.sort_unstable();
+    ext_set.dedup();
+    let expected_ext: Vec<u16> = vec![
+        0x0000, 0x0005, 0x000a, 0x000b, 0x000d, 0x0010, 0x0012, 0x0017, 0x001b, 0x0023, 0x002b,
+        0x002d, 0x0033, 0x44cd, 0xfe0d, 0xff01,
+    ];
+    assert_eq!(ext_set, expected_ext, "extension set");
+    assert!(!hello.ext.contains_key(&0xca34), "trust_anchors must not be sent");
+
+    // groups / sigalgs / ALPN
+    assert_eq!(
+        non_grease(&hello.groups),
+        vec![0x11ec, 0x001d, 0x0017, 0x0018],
+        "supported groups"
+    );
+    assert_eq!(
+        non_grease(&hello.sigalgs),
+        vec![
+            0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806,
+            0x0601
+        ],
+        "signature algorithms"
+    );
+    assert_eq!(hello.alpn, vec!["h2", "http/1.1"], "ALPN");
+
+    // ALPS 只带协议名 h2；证书压缩只含 brotli
+    assert_eq!(
+        hello.ext.get(&0x44cd).map(Vec::as_slice),
+        Some(&[0x00, 0x03, 0x02, b'h', b'2'][..]),
+        "ALPS extension payload"
+    );
+    assert_eq!(
+        hello.ext.get(&0x1b).map(Vec::as_slice),
+        Some(&[0x02, 0x00, 0x02][..]),
+        "certificate compression payload"
+    );
+    assert!(hello.ext.contains_key(&0xfe0d), "ECH grease must be present");
+}
