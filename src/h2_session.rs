@@ -789,9 +789,6 @@ pub async fn run_session(
     };
     *state.send.lock().unwrap() = Some(send_request);
 
-    info!("h2 session {} ready (alpn=h2)", id);
-    emit_event(id, NET_EVENT_H2_READY, &[]);
-
     let connection_state = state.clone();
     let connection_id = id;
     let connection_task = tokio::spawn(async move {
@@ -816,6 +813,9 @@ pub async fn run_session(
         connection_state.requests.clear();
         close_once(connection_id, &connection_state);
     });
+
+    info!("h2 session {} ready (alpn=h2)", id);
+    emit_event(id, NET_EVENT_H2_READY, &[]);
 
     while let Some(command) = rx.recv().await {
         if handle_command(&state, id, command) {
