@@ -30,6 +30,31 @@ pub struct TlsProfile {
     pub version: String,
     pub platform: String,
     pub tls: TlsProfileTls,
+    /// H2 指纹与引擎配置。旧 profile 可以没有（只走 H1）；H2 连接时会明确报错。
+    #[serde(default)]
+    pub http2: Option<Http2Profile>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Http2Setting {
+    pub id: u16,
+    pub value: u32,
+}
+
+/// H2 首帧/头序配置；映射见 docs/m2_implementation_plan.md §2.2。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Http2Profile {
+    pub settings: Vec<Http2Setting>,
+    pub settings_order: Vec<u16>,
+    /// **增量**语义：写进 WINDOW_UPDATE 帧的值（不是目标窗口）。
+    pub window_update: u32,
+    pub pseudo_header_order: Vec<String>,
+    #[serde(default)]
+    pub header_order: Vec<String>,
+    #[serde(default)]
+    pub priority_frames: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -187,6 +212,85 @@ fn validate_profile(profile: &TlsProfile) -> Result<(), String> {
         if alg != "brotli" {
             return Err(format!("unsupported certificate compression algorithm: {alg}"));
         }
+    }
+    if let Some(http2) = &profile.http2 {
+        validate_http2(http2, &profile.tls.alps)?;
+    }
+    Ok(())
+}
+
+const KNOWN_H2_SETTING_IDS: [u16; 8] = [1, 2, 3, 4, 5, 6, 8, 9];
+const H2_PSEUDO_ORDER: [&str; 4] = [":method", ":authority", ":scheme", ":path"];
+
+fn validate_http2(http2: &Http2Profile, alps: &AlpsProfile) -> Result<(), String> {
+    if http2.settings.is_empty() {
+        return Err("profile http2.settings must not be empty".to_string());
+    }
+    let mut ids: Vec<u16> = Vec::with_capacity(http2.settings.len());
+    for setting in &http2.settings {
+        if !KNOWN_H2_SETTING_IDS.contains(&setting.id) {
+            return Err(format!("unsupported http2 setting id: {}", setting.id));
+        }
+        if matches!(setting.id, 2 | 8 | 9) && setting.value > 1 {
+            return Err(format!("http2 setting {} must be 0 or 1", setting.id));
+        }
+        if ids.contains(&setting.id) {
+            return Err(format!("duplicate http2 setting id: {}", setting.id));
+        }
+        ids.push(setting.id);
+    }
+    if http2.settings_order.len() != ids.len() {
+        return Err("profile http2.settingsOrder must list every setting once".to_string());
+    }
+    for (index, id) in http2.settings_order.iter().enumerate() {
+        if !ids.contains(id) {
+            return Err(format!(
+                "profile http2.settingsOrder references missing setting {id}"
+            ));
+        }
+        if http2.settings_order[..index].contains(id) {
+            return Err("profile http2.settingsOrder contains duplicates".to_string());
+        }
+    }
+    let actual: Vec<&str> = http2
+        .pseudo_header_order
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if actual != H2_PSEUDO_ORDER {
+        return Err(format!(
+            "profile http2.pseudoHeaderOrder must be exactly {}",
+            H2_PSEUDO_ORDER.join(",")
+        ));
+    }
+    if http2.window_update == 0 {
+        return Err("profile http2.windowUpdate must be greater than 0".to_string());
+    }
+    for name in &http2.header_order {
+        if name.is_empty()
+            || *name != name.to_ascii_lowercase()
+            || name.starts_with(':')
+            || name.contains('\r')
+            || name.contains('\n')
+        {
+            return Err(format!("invalid http2.headerOrder entry: {name}"));
+        }
+    }
+
+    // ALPS 的 settingsPayload 与 H2 SETTINGS 必须是同一份数据（设计 §6.1）。
+    use base64::Engine;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&alps.settings_payload)
+        .map_err(|e| format!("invalid tls.alps.settingsPayload base64: {e}"))?;
+    let mut wire = Vec::with_capacity(http2.settings.len() * 6);
+    for setting in &http2.settings {
+        wire.extend_from_slice(&setting.id.to_be_bytes());
+        wire.extend_from_slice(&setting.value.to_be_bytes());
+    }
+    if decoded != wire {
+        return Err(
+            "profile tls.alps.settingsPayload must match the http2.settings bytes".to_string(),
+        );
     }
     Ok(())
 }

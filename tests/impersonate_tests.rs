@@ -17,6 +17,78 @@ fn parses_the_builtin_profile() {
 }
 
 #[test]
+fn parses_the_http2_section() {
+    let profile = parse_profile(PROFILE_JSON).expect("profile should parse");
+    let h2 = profile.http2.as_ref().expect("http2 section should be parsed");
+    assert_eq!(
+        h2.settings
+            .iter()
+            .map(|s| (s.id, s.value))
+            .collect::<Vec<_>>(),
+        vec![(1, 65_536), (2, 0), (4, 6_291_456), (6, 262_144)]
+    );
+    assert_eq!(h2.settings_order, vec![1, 2, 4, 6]);
+    assert_eq!(h2.window_update, 15_663_105);
+    assert_eq!(
+        h2.pseudo_header_order,
+        vec![":method", ":authority", ":scheme", ":path"]
+    );
+}
+
+#[test]
+fn rejects_http2_order_that_does_not_cover_every_setting() {
+    let json = PROFILE_JSON.replace(
+        "\"settingsOrder\": [1, 2, 4, 6]",
+        "\"settingsOrder\": [1, 2, 4]",
+    );
+    let err = parse_profile(&json).expect_err("must reject incomplete settingsOrder");
+    assert!(err.contains("settingsOrder"), "unexpected error: {err}");
+}
+
+#[test]
+fn rejects_non_chrome_pseudo_header_order() {
+    let json = PROFILE_JSON.replace(
+        "\":method\", \":authority\", \":scheme\", \":path\"",
+        "\":method\", \":scheme\", \":authority\", \":path\"",
+    );
+    let err = parse_profile(&json).expect_err("must reject non-Chrome pseudo order");
+    assert!(err.contains("pseudo"), "unexpected error: {err}");
+}
+
+#[test]
+fn rejects_zero_window_update() {
+    let json = PROFILE_JSON.replace("\"windowUpdate\": 15663105", "\"windowUpdate\": 0");
+    let err = parse_profile(&json).expect_err("must reject zero window update");
+    assert!(err.contains("windowUpdate"), "unexpected error: {err}");
+}
+
+#[test]
+fn rejects_alps_payload_that_disagrees_with_settings() {
+    // 改 settings 但保留旧 payload：两份数据漂移，必须拒绝
+    let json = PROFILE_JSON.replace(
+        "{ \"id\": 6, \"value\": 262144 }",
+        "{ \"id\": 6, \"value\": 131072 }",
+    );
+    let err = parse_profile(&json).expect_err("must reject drifted ALPS payload");
+    assert!(err.contains("settings"), "unexpected error: {err}");
+}
+
+#[test]
+fn profile_without_http2_still_parses_for_h1() {
+    let mut value: serde_json::Value = serde_json::from_str(PROFILE_JSON).unwrap();
+    value.as_object_mut().unwrap().remove("http2");
+    let profile = parse_profile(&value.to_string()).expect("h1-only profile should parse");
+    assert!(profile.http2.is_none());
+    build_ssl(
+        &profile,
+        &parse_options(None).unwrap(),
+        "example.com",
+        1,
+    )
+    .expect("h1-only profile must still build an SSL object");
+}
+
+#[test]
 fn rejects_alpn_without_http11() {
     let json = PROFILE_JSON.replace("\"alpn\": [\"h2\", \"http/1.1\"]", "\"alpn\": [\"h2\"]");
     let err = parse_profile(&json).expect_err("must reject h2-only ALPN");

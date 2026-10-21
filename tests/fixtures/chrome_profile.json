@@ -19,5 +19,32 @@
     "echGrease": true,
     "ocspStapling": true,
     "signedCertTimestamps": true
+  },
+  "http2": {
+    "settings": [
+      { "id": 1, "value": 65536 },
+      { "id": 2, "value": 0 },
+      { "id": 4, "value": 6291456 },
+      { "id": 6, "value": 262144 }
+    ],
+    "settingsOrder": [1, 2, 4, 6],
+    "windowUpdate": 15663105,
+    "pseudoHeaderOrder": [":method", ":authority", ":scheme", ":path"],
+    "headerOrder": [
+      "sec-ch-ua",
+      "sec-ch-ua-mobile",
+      "sec-ch-ua-platform",
+      "upgrade-insecure-requests",
+      "user-agent",
+      "accept",
+      "sec-fetch-site",
+      "sec-fetch-mode",
+      "sec-fetch-user",
+      "sec-fetch-dest",
+      "accept-encoding",
+      "accept-language",
+      "priority"
+    ],
+    "priorityFrames": []
   }
 }
