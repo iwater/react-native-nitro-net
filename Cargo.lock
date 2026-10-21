@@ -51,7 +51,7 @@ checksum = "c494134f746c14dc653a35a4ea5aca24ac368529da5370ecf41fe0341c35772f"
 dependencies = [
  "android_log-sys",
  "env_logger",
- "log",
+ "log 0.4.29",
  "once_cell",
 ]
 
@@ -217,7 +217,7 @@ dependencies = [
  "clap",
  "heck",
  "indexmap 1.9.3",
- "log",
+ "log 0.4.29",
  "proc-macro2",
  "quote",
  "serde",
@@ -459,7 +459,7 @@ checksum = "4cd405aab171cb85d6735e5c8d9db038c17d3ca007a4d2c25f337935c3d90580"
 dependencies = [
  "humantime",
  "is-terminal",
- "log",
+ "log 0.4.29",
  "regex",
  "termcolor",
 ]
@@ -675,6 +675,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hpack"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c68f61350ad23817dd207b035b5258d91ac5eaef69e96f906628aaed8854dda"
+dependencies = [
+ "log 0.3.9",
+]
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -806,6 +815,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
+]
+
+[[package]]
+name = "log"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e19e8d5c34a3e0e2223db8e060f9e8264aeeb5c5fc64a4ee9965c062211c024b"
+dependencies = [
+ "log 0.4.29",
 ]
 
 [[package]]
@@ -1187,12 +1205,13 @@ dependencies = [
  "env_logger",
  "get_if_addrs",
  "hex",
+ "hpack",
  "http",
  "http2",
  "httparse",
  "lazy_static",
  "libc",
- "log",
+ "log 0.4.29",
  "once_cell",
  "p12",
  "phantom-btls",

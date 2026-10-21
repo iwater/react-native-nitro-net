@@ -700,6 +700,96 @@ pub unsafe extern "C" fn net_http2_connect(
 /// # Safety
 ///
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），且在本函数返回前不被释放或改写。
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_request(
+    id: u32,
+    request_id: u32,
+    json: *const c_char,
+) {
+    if json.is_null() {
+        return;
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        let json = CStr::from_ptr(json).to_string_lossy().into_owned();
+        crate::h2_session::dispatch(
+            id,
+            crate::h2_session::SessionCommand::Request { request_id, json },
+        );
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, request_id);
+    }
+}
+
+/// # Safety
+///
+/// `data` 须指向有效内存，且将在本函数返回前被拷贝。
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_write(
+    id: u32,
+    request_id: u32,
+    data: *const u8,
+    len: usize,
+) {
+    if data.is_null() && len > 0 {
+        return;
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        let bytes = if len == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(data, len).to_vec()
+        };
+        crate::h2_session::dispatch(
+            id,
+            crate::h2_session::SessionCommand::Write {
+                request_id,
+                data: bytes,
+            },
+        );
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, request_id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_http2_end(id: u32, request_id: u32) {
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_session::dispatch(
+            id,
+            crate::h2_session::SessionCommand::End { request_id },
+        );
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, request_id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_http2_abort(id: u32, request_id: u32) {
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_session::dispatch(
+            id,
+            crate::h2_session::SessionCommand::Abort { request_id },
+        );
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, request_id);
+    }
+}
+
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），且在本函数返回前不被释放或改写。
 #[cfg(feature = "impersonate")]
 unsafe fn write_h2_string(value: Option<String>, buf: *mut c_char, len: usize) -> usize {
     if let Some(value) = value {

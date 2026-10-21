@@ -189,3 +189,414 @@ async fn profile_without_http2_is_rejected() {
     assert_eq!(parsed["code"], "ERR_INVALID_PROFILE");
     h2_session::destroy_session(id);
 }
+
+// ---------------------------------------------------------------------------
+// Task 4：请求/响应多路复用
+// ---------------------------------------------------------------------------
+
+use bytes::Bytes;
+use http2::server;
+use serde_json::json;
+
+use rust_c_net::h2_session::SessionCommand;
+
+async fn start_h2_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = server_config(&[b"h2"]);
+    tokio::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(tls) = TlsAcceptor::from(config).accept(tcp).await else {
+            return;
+        };
+        let Ok(mut connection) = server::handshake(tls).await else {
+            return;
+        };
+        while let Some(result) = connection.accept().await {
+            let Ok((request, mut respond)) = result else {
+                break;
+            };
+            let path = request.uri().path().to_string();
+            let mut body = request.into_body();
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "text/plain")
+                .body(())
+                .unwrap();
+
+            if path == "/slow" {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if let Ok(mut send) = respond.send_response(response, false) {
+                    let _ = send.send_data(Bytes::from_static(b"late"), true);
+                }
+                continue;
+            }
+
+            if path == "/trailers" {
+                if let Ok(mut send) = respond.send_response(response, false) {
+                    let _ = send.send_data(Bytes::from_static(b"chunk"), false);
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("x-trailer", http::HeaderValue::from_static("yes"));
+                    let _ = send.send_trailers(trailers);
+                }
+                continue;
+            }
+
+            let mut received = Vec::new();
+            while let Some(chunk) = body.data().await {
+                match chunk {
+                    Ok(chunk) => received.extend_from_slice(&chunk),
+                    Err(_) => break,
+                }
+            }
+            if let Ok(mut send) = respond.send_response(response, false) {
+                let _ = send.send_data(Bytes::from(received), true);
+            }
+        }
+    });
+    port
+}
+
+async fn start_h2(port: u16) -> u32 {
+    let id = h2_session::create_session();
+    let profile = parse_profile(PROFILE_JSON).unwrap();
+    tokio::spawn(h2_session::run_session(
+        id,
+        "127.0.0.1".to_string(),
+        port,
+        "localhost".to_string(),
+        profile,
+        test_options(),
+        None,
+    ));
+    common::wait_for_event(id, common::EVENT_H2_READY, 3000)
+        .await
+        .expect("h2 session should become ready");
+    id
+}
+
+fn request_json(method: &str, path: &str, end_stream: bool) -> String {
+    json!({
+        "method": method,
+        "scheme": "https",
+        "authority": "localhost",
+        "path": path,
+        "headers": [["user-agent", "probe"]],
+        "endStream": end_stream,
+    })
+    .to_string()
+}
+
+fn dispatch_request(id: u32, request_id: u32, path: &str, end_stream: bool) {
+    assert!(h2_session::dispatch(
+        id,
+        SessionCommand::Request {
+            request_id,
+            json: request_json("GET", path, end_stream),
+        },
+    ));
+}
+
+fn data_for(id: u32, request_id: u32) -> Vec<u8> {
+    common::get_events()
+        .into_iter()
+        .filter(|event| {
+            event.id == id
+                && event.event_type == common::EVENT_H2_DATA
+                && event.data.len() >= 4
+                && u32::from_be_bytes(event.data[..4].try_into().unwrap()) == request_id
+        })
+        .flat_map(|event| event.data[4..].to_vec())
+        .collect()
+}
+
+fn event_json(event: &common::ReceivedEvent) -> serde_json::Value {
+    serde_json::from_slice(&event.data).unwrap()
+}
+
+#[tokio::test]
+async fn get_request_roundtrip() {
+    let _guard = init_events();
+    let port = start_h2_server().await;
+    let id = start_h2(port).await;
+
+    dispatch_request(id, 1, "/", true);
+    let headers = common::wait_for_event(id, common::EVENT_H2_HEADERS, 3000)
+        .await
+        .expect("response headers");
+    let parsed = event_json(&headers);
+    assert_eq!(parsed["requestId"], 1);
+    assert_eq!(parsed["status"], 200);
+
+    common::wait_for_event(id, common::EVENT_H2_END, 3000)
+        .await
+        .expect("response end");
+    assert!(data_for(id, 1).is_empty(), "server echoes an empty GET body");
+    h2_session::destroy_session(id);
+}
+
+#[tokio::test]
+async fn post_body_is_streamed_and_echoed() {
+    let _guard = init_events();
+    let port = start_h2_server().await;
+    let id = start_h2(port).await;
+
+    assert!(h2_session::dispatch(
+        id,
+        SessionCommand::Request {
+            request_id: 7,
+            json: json!({
+                "method": "POST",
+                "scheme": "https",
+                "authority": "localhost",
+                "path": "/echo",
+                "headers": [["content-type", "text/plain"]],
+                "endStream": false,
+            })
+            .to_string(),
+        },
+    ));
+    assert!(h2_session::dispatch(id, SessionCommand::Write {
+        request_id: 7,
+        data: b"abc".to_vec(),
+    }));
+    assert!(h2_session::dispatch(id, SessionCommand::Write {
+        request_id: 7,
+        data: b"def".to_vec(),
+    }));
+    assert!(h2_session::dispatch(id, SessionCommand::End { request_id: 7 }));
+
+    common::wait_for_event(id, common::EVENT_H2_END, 3000)
+        .await
+        .expect("response end");
+    assert_eq!(data_for(id, 7), b"abcdef");
+    h2_session::destroy_session(id);
+}
+
+#[tokio::test]
+async fn trailers_are_emitted_before_end() {
+    let _guard = init_events();
+    let port = start_h2_server().await;
+    let id = start_h2(port).await;
+
+    dispatch_request(id, 2, "/trailers", true);
+    let trailers = common::wait_for_event(id, common::EVENT_H2_TRAILERS, 3000)
+        .await
+        .expect("response trailers");
+    let parsed = event_json(&trailers);
+    assert_eq!(parsed["requestId"], 2);
+    assert!(parsed["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry[0] == "x-trailer" && entry[1] == "yes"));
+    assert_eq!(data_for(id, 2), b"chunk");
+    h2_session::destroy_session(id);
+}
+
+#[tokio::test]
+async fn concurrent_streams_share_one_session() {
+    let _guard = init_events();
+    let port = start_h2_server().await;
+    let id = start_h2(port).await;
+
+    for request_id in 10..13 {
+        dispatch_request(id, request_id, "/", true);
+    }
+    for request_id in 10..13 {
+        common::wait_for_event(id, common::EVENT_H2_END, 3000)
+            .await
+            .unwrap_or_else(|| panic!("stream {request_id} did not end"));
+    }
+    let ends = common::get_events()
+        .into_iter()
+        .filter(|event| event.id == id && event.event_type == common::EVENT_H2_END)
+        .count();
+    assert_eq!(ends, 3);
+    h2_session::destroy_session(id);
+}
+
+#[tokio::test]
+async fn abort_resets_only_the_stream() {
+    let _guard = init_events();
+    let port = start_h2_server().await;
+    let id = start_h2(port).await;
+
+    dispatch_request(id, 3, "/slow", true);
+    assert!(h2_session::dispatch(
+        id,
+        SessionCommand::Abort { request_id: 3 },
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // session 仍可用：同一个 session 上再发一个请求
+    dispatch_request(id, 4, "/", true);
+    common::wait_for_event(id, common::EVENT_H2_END, 3000)
+        .await
+        .expect("session should stay usable after abort");
+    let events = common::get_events();
+    assert!(
+        !events.iter().any(|event| {
+            event.id == id
+                && event.event_type == common::EVENT_H2_END
+                && event.data == 3u32.to_be_bytes()
+        }),
+        "aborted stream must not complete"
+    );
+    h2_session::destroy_session(id);
+}
+
+// ---------------------------------------------------------------------------
+// Task 3：首帧与头序对 M0b 抓包的金标准
+// ---------------------------------------------------------------------------
+
+fn parse_frames(data: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
+    let mut offset = 0;
+    if data.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") {
+        offset = 24;
+    }
+    let mut frames = Vec::new();
+    while offset + 9 <= data.len() {
+        let len = ((data[offset] as usize) << 16)
+            | ((data[offset + 1] as usize) << 8)
+            | data[offset + 2] as usize;
+        if offset + 9 + len > data.len() {
+            break;
+        }
+        let kind = data[offset + 3];
+        let flags = data[offset + 4];
+        let stream = u32::from_be_bytes([
+            data[offset + 5],
+            data[offset + 6],
+            data[offset + 7],
+            data[offset + 8],
+        ]) & 0x7fff_ffff;
+        frames.push((kind, flags, stream, data[offset + 9..offset + 9 + len].to_vec()));
+        offset += 9 + len;
+    }
+    frames
+}
+
+fn decode_headers(block: &[u8]) -> Vec<(String, String)> {
+    let mut decoder = hpack::Decoder::new();
+    decoder
+        .decode(block)
+        .expect("HPACK decode")
+        .into_iter()
+        .map(|(name, value)| {
+            (
+                String::from_utf8_lossy(&name).to_string(),
+                String::from_utf8_lossy(&value).to_string(),
+            )
+        })
+        .collect()
+}
+
+async fn capture_raw_h2() -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = server_config(&[b"h2"]);
+    let handle = tokio::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return Vec::new();
+        };
+        let Ok(mut tls) = TlsAcceptor::from(config).accept(tcp).await else {
+            return Vec::new();
+        };
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(Duration::from_millis(400), tls.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    data.extend_from_slice(&buf[..n]);
+                    if parse_frames(&data).len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        data
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn first_frames_and_header_order_match_the_captured_reference() {
+    let _guard = init_events();
+    let reference = include_bytes!("../spikes/m0b/reference/accepted_h2.bin");
+    let reference_json: serde_json::Value = serde_json::from_str(include_str!(
+        "../spikes/m0b/reference/chrome_accepted.json"
+    ))
+    .unwrap();
+    let reference_frames = parse_frames(reference);
+    assert_eq!(reference_frames[0].0, 4, "reference starts with SETTINGS");
+    assert_eq!(reference_frames[1].0, 8, "reference then WINDOW_UPDATE");
+    assert_eq!(reference_frames[2].0, 1, "reference then HEADERS");
+
+    let (port, capture) = capture_raw_h2().await;
+    let id = start_h2(port).await;
+
+    let headers = reference_json["headers"].as_array().unwrap();
+    let request = json!({
+        "method": "GET",
+        "scheme": "https",
+        "authority": "mi.content.raz-plus.com",
+        "path": "/audio/845/2/raz_fr_alberteinstein_lz33_p5_text.mp3",
+        "headers": headers,
+        "endStream": true,
+    });
+    assert!(h2_session::dispatch(
+        id,
+        SessionCommand::Request {
+            request_id: 1,
+            json: request.to_string(),
+        },
+    ));
+
+    let captured = capture.await.unwrap();
+    assert!(
+        captured.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
+        "connection preface"
+    );
+    let frames = parse_frames(&captured);
+    assert!(frames.len() >= 3, "captured only {} frames", frames.len());
+
+    // 1) SETTINGS：值与顺序逐字节一致
+    assert_eq!(frames[0].0, 4);
+    assert_eq!(frames[0].1, reference_frames[0].1, "SETTINGS flags");
+    assert_eq!(frames[0].3, reference_frames[0].3, "SETTINGS payload");
+
+    // 2) WINDOW_UPDATE：增量必须是 15663105（profile 值 + 引擎的 +65535 修正）
+    assert_eq!(frames[1].0, 8);
+    assert_eq!(frames[1].2, 0);
+    assert_eq!(frames[1].3, reference_frames[1].3, "WINDOW_UPDATE payload");
+
+    // 3) HEADERS：priority 标志 + 段 + 伪头/普通头顺序
+    assert_eq!(frames[2].0, 1);
+    assert_eq!(frames[2].1, reference_frames[2].1, "HEADERS flags");
+    assert_eq!(
+        &frames[2].3[..5],
+        &reference_frames[2].3[..5],
+        "HEADERS priority section"
+    );
+    assert!(
+        frames.iter().all(|frame| frame.0 != 2),
+        "Chrome does not send standalone PRIORITY frames here"
+    );
+
+    let ours = decode_headers(&frames[2].3[5..]);
+    let theirs = decode_headers(&reference_frames[2].3[5..]);
+    assert_eq!(ours, theirs, "pseudo + normal header order and values");
+
+    let names: Vec<&str> = ours.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        &names[..4],
+        &[":method", ":authority", ":scheme", ":path"],
+        "pseudo order must be m,a,s,p"
+    );
+
+    h2_session::destroy_session(id);
+}

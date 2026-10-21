@@ -193,6 +193,22 @@ void net_http2_connect(uint32_t id,
                        const char *options_json,
                        const char *proxy_json);
 
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），且在本函数返回前不被释放或改写。
+void net_http2_request(uint32_t id,
+                       uint32_t request_id,
+                       const char *json);
+
+/// # Safety
+///
+/// `data` 须指向有效内存，且将在本函数返回前被拷贝。
+void net_http2_write(uint32_t id, uint32_t request_id, const uint8_t *data, uintptr_t len);
+
+void net_http2_end(uint32_t id, uint32_t request_id);
+
+void net_http2_abort(uint32_t id, uint32_t request_id);
+
 uintptr_t net_http2_get_local_address(uint32_t id, char *buf, uintptr_t len);
 
 uintptr_t net_http2_get_local_address(uint32_t id, char *buf, uintptr_t len);

@@ -1,7 +1,7 @@
 //! HTTP/2 session（仅 `impersonate` feature）。
 //!
-//! 一期只做连接/ALPN/元数据与命令循环骨架；请求多路复用在 M2 Task 4 接入。
-//! 首帧映射见 docs/m2_implementation_plan.md §2.2。
+//! 负责连接、ALPN、元数据、请求多路复用与事件。首帧映射见
+//! docs/m2_implementation_plan.md §2.2。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,18 +10,20 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use http2::client;
 use http2::frame::{
-    PseudoId, PseudoOrder, SettingId, SettingsOrder, StreamDependency, StreamId,
+    PseudoId, PseudoOrder, Reason, SettingId, SettingsOrder, StreamDependency, StreamId,
 };
+use http2::SendStream;
 use lazy_static::lazy_static;
 use log::{debug, error, info};
-use serde::Serialize;
-use tokio::sync::mpsc;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, Notify};
 
 use crate::impersonate::{Http2Profile, TlsOptions, TlsProfile};
 use crate::runtime::{emit_event, NEXT_ID};
 use crate::socket::{establish_profile_tls, ProxyConfig};
 use crate::types::{
-    NET_EVENT_H2_CLOSE, NET_EVENT_H2_ERROR, NET_EVENT_H2_READY,
+    NET_EVENT_H2_CLOSE, NET_EVENT_H2_DATA, NET_EVENT_H2_END, NET_EVENT_H2_ERROR,
+    NET_EVENT_H2_HEADERS, NET_EVENT_H2_READY, NET_EVENT_H2_TRAILERS,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -37,7 +39,50 @@ pub struct H2Metadata {
 }
 
 pub enum SessionCommand {
+    Request { request_id: u32, json: String },
+    Write { request_id: u32, data: Vec<u8> },
+    End { request_id: u32 },
+    Abort { request_id: u32 },
     Shutdown,
+}
+
+#[derive(Debug)]
+enum BodyCommand {
+    Data(Vec<u8>),
+    End,
+    Abort,
+}
+
+/// 可重复读取的取消信号：先 abort 后注册等待也不会丢（Notify 的 notify_waiters 会）。
+struct AbortSignal {
+    aborted: AtomicBool,
+    notify: Notify,
+}
+
+impl AbortSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            aborted: AtomicBool::new(false),
+            notify: Notify::new(),
+        })
+    }
+
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    async fn cancelled(&self) {
+        if self.aborted.load(Ordering::SeqCst) {
+            return;
+        }
+        self.notify.notified().await;
+    }
+}
+
+struct RequestHandle {
+    body_tx: Option<mpsc::UnboundedSender<BodyCommand>>,
+    abort: Arc<AbortSignal>,
 }
 
 struct SessionState {
@@ -45,6 +90,8 @@ struct SessionState {
     tx: mpsc::Sender<SessionCommand>,
     rx: Mutex<Option<mpsc::Receiver<SessionCommand>>>,
     close_emitted: AtomicBool,
+    send: Mutex<Option<client::SendRequest<Bytes>>>,
+    requests: DashMap<u32, RequestHandle>,
 }
 
 lazy_static! {
@@ -71,6 +118,8 @@ pub fn register_session(id: u32) {
             tx,
             rx: Mutex::new(Some(rx)),
             close_emitted: AtomicBool::new(false),
+            send: Mutex::new(None),
+            requests: DashMap::new(),
         }),
     );
 }
@@ -85,6 +134,25 @@ pub fn session_metadata(id: u32) -> Option<H2Metadata> {
     H2_SESSION_MAP
         .get(&id)
         .map(|state| state.metadata.lock().unwrap().clone())
+}
+
+pub fn dispatch(id: u32, command: SessionCommand) -> bool {
+    let Some(state) = H2_SESSION_MAP.get(&id).map(|entry| entry.clone()) else {
+        return false;
+    };
+    match state.tx.try_send(command) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            emit_error(
+                id,
+                None,
+                "ERR_HTTP2_BUSY",
+                "http2 session command queue is full",
+            );
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
 }
 
 #[derive(Serialize)]
@@ -106,6 +174,44 @@ fn emit_error(id: u32, request_id: Option<u32>, code: &str, message: impl Into<S
         Ok(bytes) => emit_event(id, NET_EVENT_H2_ERROR, &bytes),
         Err(e) => error!("h2 session {}: failed to encode error event: {}", id, e),
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HeadersEvent {
+    request_id: u32,
+    status: u16,
+    headers: Vec<(String, String)>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TrailersEvent {
+    request_id: u32,
+    headers: Vec<(String, String)>,
+}
+
+fn header_pairs(headers: &http::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).to_string(),
+            )
+        })
+        .collect()
+}
+
+fn emit_request_data(id: u32, request_id: u32, data: &[u8]) {
+    let mut payload = Vec::with_capacity(4 + data.len());
+    payload.extend_from_slice(&request_id.to_be_bytes());
+    payload.extend_from_slice(data);
+    emit_event(id, NET_EVENT_H2_DATA, &payload);
+}
+
+fn emit_request_end(id: u32, request_id: u32) {
+    emit_event(id, NET_EVENT_H2_END, &request_id.to_be_bytes());
 }
 
 fn close_once(id: u32, state: &SessionState) {
@@ -191,6 +297,363 @@ pub fn apply_http2_profile(
     // 抓包：HEADERS flags=0x25，priority 段 80000000ff（exclusive, dep=0, weight=256）
     builder.headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true));
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestJson {
+    method: String,
+    scheme: String,
+    authority: String,
+    path: String,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    #[serde(default)]
+    end_stream: bool,
+}
+
+fn is_forbidden_header(name: &str) -> bool {
+    matches!(
+        name,
+        "connection" | "host" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+            | "te"
+    ) || name.starts_with(':')
+}
+
+fn build_request(json: &RequestJson) -> Result<http::Request<()>, String> {
+    let method = http::Method::from_bytes(json.method.as_bytes())
+        .map_err(|e| format!("invalid method: {e}"))?;
+    let uri = http::Uri::builder()
+        .scheme(json.scheme.as_str())
+        .authority(json.authority.as_str())
+        .path_and_query(json.path.as_str())
+        .build()
+        .map_err(|e| format!("invalid uri: {e}"))?;
+
+    let mut builder = http::Request::builder().method(method).uri(uri);
+    let headers = builder
+        .headers_mut()
+        .ok_or_else(|| "failed to build request headers".to_string())?;
+    for (name, value) in &json.headers {
+        let name = name.to_ascii_lowercase();
+        if is_forbidden_header(&name) {
+            continue;
+        }
+        let header_name = http::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| format!("invalid header name {name}: {e}"))?;
+        let header_value = http::header::HeaderValue::from_str(value)
+            .map_err(|e| format!("invalid header value for {name}: {e}"))?;
+        headers.append(header_name, header_value);
+    }
+    builder
+        .body(())
+        .map_err(|e| format!("failed to build request: {e}"))
+}
+
+fn handle_request(state: &Arc<SessionState>, session_id: u32, request_id: u32, text: &str) {
+    let json: RequestJson = match serde_json::from_str(text) {
+        Ok(json) => json,
+        Err(e) => {
+            emit_error(
+                session_id,
+                Some(request_id),
+                "ERR_INVALID_ARG_VALUE",
+                format!("invalid http2 request json: {e}"),
+            );
+            return;
+        }
+    };
+    let request = match build_request(&json) {
+        Ok(request) => request,
+        Err(message) => {
+            emit_error(
+                session_id,
+                Some(request_id),
+                "ERR_INVALID_ARG_VALUE",
+                message,
+            );
+            return;
+        }
+    };
+
+    let Some(mut send) = state.send.lock().unwrap().as_ref().cloned() else {
+        emit_error(
+            session_id,
+            Some(request_id),
+            "ERR_HTTP2_SESSION_CLOSED",
+            "session is not ready",
+        );
+        return;
+    };
+
+    let end_stream = json.end_stream;
+    let (response_future, send_stream) = match send.send_request(request, end_stream) {
+        Ok(pair) => pair,
+        Err(e) => {
+            emit_error(
+                session_id,
+                Some(request_id),
+                "ERR_HTTP2_SEND_REQUEST",
+                format!("failed to open stream: {e}"),
+            );
+            return;
+        }
+    };
+
+    let abort = AbortSignal::new();
+    let (body_tx, body_rx) = if end_stream {
+        (None, None)
+    } else {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Some(tx), Some(rx))
+    };
+    state.requests.insert(
+        request_id,
+        RequestHandle {
+            body_tx,
+            abort: abort.clone(),
+        },
+    );
+
+    let response_state = state.clone();
+    tokio::spawn(drive_response(
+        session_id,
+        response_state,
+        request_id,
+        response_future,
+        abort.clone(),
+    ));
+
+    match body_rx {
+        Some(rx) => {
+            tokio::spawn(drive_body(
+                session_id,
+                request_id,
+                send_stream,
+                rx,
+                abort,
+            ));
+        }
+        None => drop(send_stream),
+    }
+}
+
+async fn drive_body(
+    session_id: u32,
+    request_id: u32,
+    mut stream: SendStream<Bytes>,
+    mut rx: mpsc::UnboundedReceiver<BodyCommand>,
+    abort: Arc<AbortSignal>,
+) {
+    let mut pending: Option<Bytes> = None;
+    loop {
+        if let Some(data) = pending.take() {
+            stream.reserve_capacity(data.len());
+            let capacity = std::future::poll_fn(|cx| stream.poll_capacity(cx)).await;
+            match capacity {
+                Some(Ok(available)) => {
+                    let take = available.min(data.len());
+                    if take == 0 {
+                        pending = Some(data);
+                        continue;
+                    }
+                    if let Err(e) = stream.send_data(data.slice(..take), false) {
+                        emit_error(
+                            session_id,
+                            Some(request_id),
+                            "ERR_HTTP2_SEND_REQUEST",
+                            format!("failed to send body: {e}"),
+                        );
+                        stream.send_reset(Reason::CANCEL);
+                        return;
+                    }
+                    if take < data.len() {
+                        pending = Some(data.slice(take..));
+                    }
+                }
+                Some(Err(e)) => {
+                    emit_error(
+                        session_id,
+                        Some(request_id),
+                        "ERR_HTTP2_STREAM_ERROR",
+                        format!("stream closed while sending: {e}"),
+                    );
+                    stream.send_reset(Reason::CANCEL);
+                    return;
+                }
+                None => return,
+            }
+            continue;
+        }
+
+        match rx.recv().await {
+            Some(BodyCommand::Data(data)) => {
+                if !data.is_empty() {
+                    pending = Some(Bytes::from(data));
+                }
+            }
+            Some(BodyCommand::End) => {
+                if let Err(e) = stream.send_data(Bytes::new(), true) {
+                    emit_error(
+                        session_id,
+                        Some(request_id),
+                        "ERR_HTTP2_SEND_REQUEST",
+                        format!("failed to end stream: {e}"),
+                    );
+                }
+                return;
+            }
+            Some(BodyCommand::Abort) | None => {
+                stream.send_reset(Reason::CANCEL);
+                abort.abort();
+                return;
+            }
+        }
+    }
+}
+
+async fn drive_response(
+    session_id: u32,
+    state: Arc<SessionState>,
+    request_id: u32,
+    response_future: client::ResponseFuture,
+    abort: Arc<AbortSignal>,
+) {
+    let response = tokio::select! {
+        _ = abort.cancelled() => {
+            state.requests.remove(&request_id);
+            return;
+        }
+        result = response_future => result,
+    };
+
+    let response = match response {
+        Ok(response) => response,
+        Err(e) => {
+            let code = if e.is_reset() {
+                "ERR_HTTP2_STREAM_ERROR"
+            } else if e.is_go_away() {
+                "ERR_HTTP2_GOAWAY_SESSION"
+            } else {
+                "ERR_HTTP2_STREAM_ERROR"
+            };
+            emit_error(
+                session_id,
+                Some(request_id),
+                code,
+                format!("http2 response failed: {e}"),
+            );
+            state.requests.remove(&request_id);
+            return;
+        }
+    };
+
+    let status = response.status().as_u16();
+    let headers = header_pairs(response.headers());
+    match serde_json::to_vec(&HeadersEvent {
+        request_id,
+        status,
+        headers,
+    }) {
+        Ok(payload) => emit_event(session_id, NET_EVENT_H2_HEADERS, &payload),
+        Err(e) => error!("h2 session {}: failed to encode headers: {}", session_id, e),
+    }
+
+    let mut body = response.into_body();
+    loop {
+        let chunk = tokio::select! {
+            _ = abort.cancelled() => break,
+            chunk = body.data() => chunk,
+        };
+        match chunk {
+            Some(Ok(bytes)) => {
+                let len = bytes.len();
+                emit_request_data(session_id, request_id, &bytes);
+                if let Err(e) = body.flow_control().release_capacity(len) {
+                    debug!(
+                        "h2 session {} stream {}: release_capacity({}) failed: {}",
+                        session_id, request_id, len, e
+                    );
+                }
+            }
+            Some(Err(e)) => {
+                emit_error(
+                    session_id,
+                    Some(request_id),
+                    "ERR_HTTP2_STREAM_ERROR",
+                    format!("http2 body failed: {e}"),
+                );
+                state.requests.remove(&request_id);
+                return;
+            }
+            None => break,
+        }
+    }
+
+    match body.trailers().await {
+        Ok(Some(trailers)) => {
+            let payload = serde_json::to_vec(&TrailersEvent {
+                request_id,
+                headers: header_pairs(&trailers),
+            });
+            if let Ok(payload) = payload {
+                emit_event(session_id, NET_EVENT_H2_TRAILERS, &payload);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            debug!(
+                "h2 session {} stream {}: trailers failed: {}",
+                session_id, request_id, e
+            );
+        }
+    }
+
+    emit_request_end(session_id, request_id);
+    state.requests.remove(&request_id);
+}
+
+fn handle_command(state: &Arc<SessionState>, session_id: u32, command: SessionCommand) -> bool {
+    match command {
+        SessionCommand::Request { request_id, json } => {
+            handle_request(state, session_id, request_id, &json)
+        }
+        SessionCommand::Write { request_id, data } => {
+            let tx = state
+                .requests
+                .get(&request_id)
+                .and_then(|handle| handle.body_tx.clone());
+            if let Some(tx) = tx {
+                let _ = tx.send(BodyCommand::Data(data));
+            } else {
+                emit_error(
+                    session_id,
+                    Some(request_id),
+                    "ERR_HTTP2_STREAM_CLOSED",
+                    "stream is already ended or closed",
+                );
+            }
+        }
+        SessionCommand::End { request_id } => {
+            let tx = state
+                .requests
+                .get(&request_id)
+                .and_then(|handle| handle.body_tx.clone());
+            if let Some(tx) = tx {
+                let _ = tx.send(BodyCommand::End);
+            }
+        }
+        SessionCommand::Abort { request_id } => {
+            if let Some(handle) = state.requests.get(&request_id) {
+                if let Some(tx) = &handle.body_tx {
+                    let _ = tx.send(BodyCommand::Abort);
+                }
+                handle.abort.abort();
+            }
+        }
+        SessionCommand::Shutdown => return true,
+    }
+    false
 }
 
 pub async fn run_session(
@@ -290,15 +753,18 @@ pub async fn run_session(
         let ssl = stream.ssl();
         let mut metadata = state.metadata.lock().unwrap();
         metadata.protocol = Some(ssl.version_str().replace('.', "_"));
-        metadata.cipher = ssl.current_cipher().map(|cipher| cipher.name().to_string());
+        metadata.cipher = ssl
+            .current_cipher()
+            .map(|cipher| cipher.name().to_string());
         metadata.alpn = alpn.clone();
         metadata.peer_cert = ssl.peer_certificate().and_then(|cert| cert.to_der().ok());
         metadata.local_address = local_address;
         metadata.remote_address = remote_address;
         metadata.session_reused = false;
-        metadata.authorization_error = ssl.verify_result().err().map(|error| {
-            crate::impersonate::map_verify_error(error).to_string()
-        });
+        metadata.authorization_error = ssl
+            .verify_result()
+            .err()
+            .map(|error| crate::impersonate::map_verify_error(error).to_string());
     }
 
     let mut builder = client::Builder::new();
@@ -320,6 +786,7 @@ pub async fn run_session(
             return;
         }
     };
+    *state.send.lock().unwrap() = Some(send_request);
 
     info!("h2 session {} ready (alpn=h2)", id);
     emit_event(id, NET_EVENT_H2_READY, &[]);
@@ -328,18 +795,46 @@ pub async fn run_session(
     let connection_id = id;
     let connection_task = tokio::spawn(async move {
         if let Err(e) = connection.await {
-            debug!("h2 session {} connection ended: {}", connection_id, e);
+            if e.is_go_away() {
+                debug!("h2 session {} received GOAWAY: {}", connection_id, e);
+            } else {
+                debug!("h2 session {} connection ended: {}", connection_id, e);
+            }
         }
+        connection_state.send.lock().unwrap().take();
+        for entry in connection_state.requests.iter() {
+            let request_id = *entry.key();
+            emit_error(
+                connection_id,
+                Some(request_id),
+                "ERR_HTTP2_SESSION_CLOSED",
+                "http2 session closed with the stream still active",
+            );
+            entry.abort.abort();
+        }
+        connection_state.requests.clear();
         close_once(connection_id, &connection_state);
     });
 
     while let Some(command) = rx.recv().await {
-        match command {
-            SessionCommand::Shutdown => break,
+        if handle_command(&state, id, command) {
+            break;
         }
     }
 
-    drop(send_request);
+    state.send.lock().unwrap().take();
+    for entry in state.requests.iter() {
+        let request_id = *entry.key();
+        emit_error(
+            id,
+            Some(request_id),
+            "ERR_HTTP2_SESSION_CLOSED",
+            "http2 session was closed",
+        );
+        entry.abort.abort();
+    }
+    state.requests.clear();
+
     connection_task.abort();
     close_once(id, &state);
 }
