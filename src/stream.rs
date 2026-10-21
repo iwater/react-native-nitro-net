@@ -77,6 +77,10 @@ impl SharedClientTlsStream<TcpStream> {
 pub type NestedTlsIo = ClientTlsStream<TcpStream>;
 pub type SharedNestedTlsStream = SharedClientTlsStream<NestedTlsIo>;
 
+/// `impersonate` 路径的 BoringSSL 客户端流。
+#[cfg(feature = "impersonate")]
+pub type BtlsClientStream = tokio_btls::SslStream<TcpStream>;
+
 impl SharedClientTlsStream<NestedTlsIo> {
     pub fn local_addr(&self) -> String {
         let guard = self.inner.lock().ok();
@@ -250,6 +254,8 @@ pub enum NetReadHalf {
     SharedTlsClient(SharedClientTlsStream<TcpStream>),
     SharedTlsClientOverTls(SharedNestedTlsStream),
     SharedTlsServer(SharedServerTlsStream<TcpStream>),
+    #[cfg(feature = "impersonate")]
+    BtlsClient(tokio::io::ReadHalf<BtlsClientStream>),
     #[cfg(unix)]
     Unix(tokio::net::unix::OwnedReadHalf),
     #[cfg(unix)]
@@ -274,6 +280,8 @@ impl AsyncRead for NetReadHalf {
             NetReadHalf::TlsServer(r) => Pin::new(r).poll_read(cx, buf),
             NetReadHalf::SharedTlsClient(r) => Pin::new(r).poll_read(cx, buf),
             NetReadHalf::SharedTlsClientOverTls(r) => Pin::new(r).poll_read(cx, buf),
+            #[cfg(feature = "impersonate")]
+            NetReadHalf::BtlsClient(r) => Pin::new(r).poll_read(cx, buf),
             NetReadHalf::SharedTlsServer(r) => Pin::new(r).poll_read(cx, buf),
             #[cfg(unix)]
             NetReadHalf::Unix(r) => Pin::new(r).poll_read(cx, buf),
@@ -300,6 +308,8 @@ pub enum NetWriteHalf {
     SharedTlsClient(SharedClientTlsStream<TcpStream>),
     SharedTlsClientOverTls(SharedNestedTlsStream),
     SharedTlsServer(SharedServerTlsStream<TcpStream>),
+    #[cfg(feature = "impersonate")]
+    BtlsClient(tokio::io::WriteHalf<BtlsClientStream>),
     #[cfg(unix)]
     Unix(tokio::net::unix::OwnedWriteHalf),
     #[cfg(unix)]
@@ -324,6 +334,8 @@ impl AsyncWrite for NetWriteHalf {
             NetWriteHalf::TlsServer(w) => Pin::new(w).poll_write(cx, buf),
             NetWriteHalf::SharedTlsClient(w) => Pin::new(w).poll_write(cx, buf),
             NetWriteHalf::SharedTlsClientOverTls(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(feature = "impersonate")]
+            NetWriteHalf::BtlsClient(w) => Pin::new(w).poll_write(cx, buf),
             NetWriteHalf::SharedTlsServer(w) => Pin::new(w).poll_write(cx, buf),
             #[cfg(unix)]
             NetWriteHalf::Unix(w) => Pin::new(w).poll_write(cx, buf),
@@ -345,6 +357,8 @@ impl AsyncWrite for NetWriteHalf {
             NetWriteHalf::TlsServer(w) => Pin::new(w).poll_flush(cx),
             NetWriteHalf::SharedTlsClient(w) => Pin::new(w).poll_flush(cx),
             NetWriteHalf::SharedTlsClientOverTls(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(feature = "impersonate")]
+            NetWriteHalf::BtlsClient(w) => Pin::new(w).poll_flush(cx),
             NetWriteHalf::SharedTlsServer(w) => Pin::new(w).poll_flush(cx),
             #[cfg(unix)]
             NetWriteHalf::Unix(w) => Pin::new(w).poll_flush(cx),
@@ -366,6 +380,8 @@ impl AsyncWrite for NetWriteHalf {
             NetWriteHalf::TlsServer(w) => Pin::new(w).poll_shutdown(cx),
             NetWriteHalf::SharedTlsClient(w) => Pin::new(w).poll_shutdown(cx),
             NetWriteHalf::SharedTlsClientOverTls(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(feature = "impersonate")]
+            NetWriteHalf::BtlsClient(w) => Pin::new(w).poll_shutdown(cx),
             NetWriteHalf::SharedTlsServer(w) => Pin::new(w).poll_shutdown(cx),
             #[cfg(unix)]
             NetWriteHalf::Unix(w) => Pin::new(w).poll_shutdown(cx),
@@ -393,6 +409,10 @@ impl NetWriteHalf {
             NetWriteHalf::Tcp(w) => Some(f(w.as_ref())),
             NetWriteHalf::SharedTlsClient(s) => s.with_tcp_stream(f),
             NetWriteHalf::SharedTlsClientOverTls(s) => s.with_tcp_stream(f),
+            #[cfg(feature = "impersonate")]
+            // tokio 的 WriteHalf 没有 get_ref；impersonated 连接上的
+            // setNoDelay/keepalive 暂不生效（M1 登记）
+            NetWriteHalf::BtlsClient(_) => None,
             NetWriteHalf::SharedTlsServer(s) => s.with_tcp_stream(f),
             _ => None,
         }
@@ -411,6 +431,9 @@ pub enum NetStream {
     /// https 代理：TLS#2（源站）套在 TLS#1（代理）上
     SharedTlsClientOverTls(SharedNestedTlsStream),
     SharedTlsServer(SharedServerTlsStream<TcpStream>),
+    /// impersonate：BoringSSL 客户端流
+    #[cfg(feature = "impersonate")]
+    BtlsClient(BtlsClientStream),
     #[cfg(unix)]
     Unix(UnixStream),
     #[cfg(unix)]
@@ -441,6 +464,12 @@ impl NetStream {
                 .unwrap_or_default(),
             NetStream::SharedTlsClient(s) => s.local_addr(),
             NetStream::SharedTlsClientOverTls(s) => s.local_addr(),
+            #[cfg(feature = "impersonate")]
+            NetStream::BtlsClient(s) => s
+                .get_ref()
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default(),
             NetStream::SharedTlsServer(s) => s.local_addr(),
             #[cfg(unix)]
             NetStream::Unix(s) => s
@@ -485,6 +514,12 @@ impl NetStream {
                 .unwrap_or_default(),
             NetStream::SharedTlsClient(s) => s.peer_addr(),
             NetStream::SharedTlsClientOverTls(s) => s.peer_addr(),
+            #[cfg(feature = "impersonate")]
+            NetStream::BtlsClient(s) => s
+                .get_ref()
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default(),
             NetStream::SharedTlsServer(s) => s.peer_addr(),
             #[cfg(unix)]
             NetStream::Unix(s) => s
@@ -533,6 +568,11 @@ impl NetStream {
                 NetReadHalf::SharedTlsClientOverTls(s.clone()),
                 NetWriteHalf::SharedTlsClientOverTls(s),
             ),
+            #[cfg(feature = "impersonate")]
+            NetStream::BtlsClient(s) => {
+                let (r, w) = tokio::io::split(s);
+                (NetReadHalf::BtlsClient(r), NetWriteHalf::BtlsClient(w))
+            }
             NetStream::SharedTlsServer(s) => {
                 (NetReadHalf::SharedTlsServer(s.clone()), NetWriteHalf::SharedTlsServer(s))
             }

@@ -781,6 +781,36 @@ where
     }
 }
 
+/// TCP 建连（TLS / 代理路径共用）：解析 + 逐个地址尝试；失败自己 emit ERROR。
+async fn connect_tcp_for_tls(id: u32, connect_host: &str, connect_port: u16) -> Option<TcpStream> {
+    match tokio::net::lookup_host((connect_host, connect_port)).await {
+        Ok(addrs) => {
+            let mut last_error = None;
+            for addr in addrs {
+                debug!("Trying to connect TCP to {}", addr);
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => {
+                        debug!("Connected TCP to {}", addr);
+                        return Some(stream);
+                    }
+                    Err(e) => last_error = Some((addr, e)),
+                }
+            }
+            let err_msg = last_error
+                .map(|(addr, e)| format_node_error("connect", &addr.to_string(), &e))
+                .unwrap_or_else(|| "No addresses found".to_string());
+            error!("Failed to connect TCP for TLS to {}: {}", connect_host, err_msg);
+            emit_event(id, NET_EVENT_ERROR, err_msg.as_bytes());
+            None
+        }
+        Err(e) => {
+            error!("DNS resolution failed for {}: {}", connect_host, e);
+            emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
+            None
+        }
+    }
+}
+
 pub async fn handle_tls_socket_connection(
     id: u32,
     host: String,
@@ -805,46 +835,11 @@ pub async fn handle_tls_socket_connection(
     // 1. Resolve and Connect TCP（元组形式，理由见 handle_socket_connection）
     //    proxy 存在时先连代理；TLS 仍然以目标 host/SNI 握手。
     let (connect_host, connect_port) = match &proxy {
-        Some(p) => (p.host(), p.port()),
-        None => (host.as_str(), port),
+        Some(p) => (p.host().to_string(), p.port()),
+        None => (host.clone(), port),
     };
-
-    let tcp_stream = match tokio::net::lookup_host((connect_host, connect_port)).await {
-        Ok(addrs) => {
-            let mut last_error = None;
-            let mut connected_stream = None;
-
-            for addr in addrs {
-                debug!("Trying to connect TCP to {}", addr);
-                match TcpStream::connect(addr).await {
-                    Ok(stream) => {
-                        debug!("Connected TCP to {}", addr);
-                        connected_stream = Some(stream);
-                        break;
-                    }
-                    Err(e) => {
-                        last_error = Some((addr, e));
-                    }
-                }
-            }
-
-            match connected_stream {
-                Some(s) => s,
-                None => {
-                    let err_msg = last_error
-                        .map(|(addr, e)| format_node_error("connect", &addr.to_string(), &e))
-                        .unwrap_or_else(|| "No addresses found".to_string());
-                    error!("Failed to connect TCP for TLS to {}: {}", connect_host, err_msg);
-                    emit_event(id, NET_EVENT_ERROR, err_msg.as_bytes());
-                    return;
-                }
-            }
-        }
-        Err(e) => {
-            error!("DNS resolution failed for {}: {}", connect_host, e);
-            emit_event(id, NET_EVENT_ERROR, e.to_string().as_bytes());
-            return;
-        }
+    let Some(tcp_stream) = connect_tcp_for_tls(id, &connect_host, connect_port).await else {
+        return;
     };
 
     // 2. https 代理：先与代理做 TLS#1；后续 CONNECT 与源站握手都跑在它上面。
@@ -954,6 +949,120 @@ pub async fn handle_tls_socket_connection(
 
     // Trigger standard connect event
     emit_event(id, NET_EVENT_CONNECT, &[]);
+}
+
+// -----------------------------------------------------------------------------
+// impersonate（BoringSSL + Chrome profile）
+// -----------------------------------------------------------------------------
+
+#[cfg(feature = "impersonate")]
+fn record_btls_metadata(id: u32, ssl: &btls::ssl::SslRef) {
+    let protocol = ssl.version_str().replace('.', "_");
+    let cipher = ssl.current_cipher().map(|c| c.name().to_string());
+    let alpn = ssl
+        .selected_alpn_protocol()
+        .map(|p| String::from_utf8_lossy(p).to_string());
+    let peer_cert = ssl.peer_certificate().and_then(|c| c.to_der().ok());
+
+    if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
+        *ctx.protocol.lock().unwrap() = Some(protocol);
+        *ctx.cipher.lock().unwrap() = cipher;
+        *ctx.alpn.lock().unwrap() = alpn;
+        *ctx.peer_cert.lock().unwrap() = peer_cert;
+        // btls 没有 negotiated-sigalgs / ephemeral-key 的等价 getter（M1 登记为降级项）
+    }
+}
+
+/// 用 Chrome profile 连接：TCP →（可选代理握手）→ BoringSSL。
+///
+/// 服务端选中 h2 时（M1 没有 H2 引擎），在写任何 H1 字节前**重拨一次**、只 offer http/1.1；
+/// 重拨对上层透明（只 emit 一次 CONNECT）。
+#[cfg(feature = "impersonate")]
+pub async fn handle_tls_socket_connection_with_profile(
+    id: u32,
+    host: String,
+    port: u16,
+    server_name: String,
+    profile: crate::impersonate::TlsProfile,
+    opts: crate::impersonate::TlsOptions,
+    proxy: Option<ProxyConfig>,
+) {
+    let (connect_host, connect_port) = match &proxy {
+        Some(p) => (p.host().to_string(), p.port()),
+        None => (host.clone(), port),
+    };
+
+    let mut attempt = 0usize;
+    loop {
+        let Some(mut tcp) = connect_tcp_for_tls(id, &connect_host, connect_port).await else {
+            return;
+        };
+        if let Some(proxy) = &proxy {
+            if !connect_via_proxy(id, &mut tcp, &host, port, proxy).await {
+                return;
+            }
+        }
+
+        let mut attempt_opts = opts.clone();
+        attempt_opts.force_http1 = opts.force_http1 || attempt > 0;
+        let ssl = match crate::impersonate::build_ssl(&profile, &attempt_opts, &server_name, id) {
+            Ok(ssl) => ssl,
+            Err(e) => {
+                error!("profile build failed for socket {}: {}", id, e);
+                emit_event(id, NET_EVENT_ERROR, format!("TLS error: {}", e).as_bytes());
+                return;
+            }
+        };
+        let mut stream = match tokio_btls::SslStream::new(ssl, tcp) {
+            Ok(stream) => stream,
+            Err(e) => {
+                emit_event(id, NET_EVENT_ERROR, format!("TLS error: {}", e).as_bytes());
+                return;
+            }
+        };
+
+        let handshake = async { std::pin::Pin::new(&mut stream).connect().await };
+        match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                error!("BoringSSL handshake failed for socket {}: {}", id, e);
+                emit_event(id, NET_EVENT_ERROR, format!("TLS error: {}", e).as_bytes());
+                return;
+            }
+            Err(_) => {
+                error!(
+                    "BoringSSL handshake timed out for socket {} after {:?}",
+                    id, TLS_HANDSHAKE_TIMEOUT
+                );
+                emit_event(
+                    id,
+                    NET_EVENT_ERROR,
+                    format!("TLS handshake timed out after {:?}", TLS_HANDSHAKE_TIMEOUT).as_bytes(),
+                );
+                return;
+            }
+        }
+
+        let selected_h2 = matches!(stream.ssl().selected_alpn_protocol(), Some(p) if p == b"h2");
+        if selected_h2 && !attempt_opts.force_http1 {
+            debug!(
+                "socket {}: server selected h2; redialing with http/1.1 only",
+                id
+            );
+            attempt += 1;
+            drop(stream);
+            continue;
+        }
+
+        record_btls_metadata(id, stream.ssl());
+        // 复用标志：M1 不做 BoringSSL session 复用
+        if let Some(ctx) = SOCKET_MAP.get(&id) {
+            *ctx.is_session_reused.lock().unwrap() = false;
+        }
+        spawn_socket_tasks(id, NetStream::BtlsClient(stream));
+        emit_event(id, NET_EVENT_CONNECT, &[]);
+        return;
+    }
 }
 
 // -----------------------------------------------------------------------------

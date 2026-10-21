@@ -85,3 +85,130 @@ fn surfaces_invalid_fingerprint_values() {
         "invalid curves list must fail"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Task 4：真实握手（直连、h2→h1 重拨）
+// ---------------------------------------------------------------------------
+
+mod common;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::TlsAcceptor;
+
+use rust_c_net::{net_create_socket, net_destroy_socket, net_init, net_resume, net_write};
+
+fn server_config() -> Arc<ServerConfig> {
+    let certs = rustls_pemfile::certs(&mut include_bytes!("./fixtures/https_proxy/proxy.pem").as_ref())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = rustls_pemfile::private_key(&mut include_bytes!("./fixtures/https_proxy/proxy.key").as_ref())
+        .unwrap()
+        .unwrap();
+    let mut config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+    // 服务端偏好 h2：第一次选 h2，客户端重拨只 offer http/1.1 时选 h1
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Arc::new(config)
+}
+
+#[tokio::test]
+async fn h1_roundtrip_redials_when_server_selects_h2() {
+    let _guard = common::begin_event_test();
+    common::init_test_env();
+    unsafe { net_init(Some(common::mock_callback), std::ptr::null_mut()) };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = server_config();
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let counter = handshakes.clone();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = match TlsAcceptor::from(config.clone()).accept(tcp).await {
+                Ok(tls) => tls,
+                Err(_) => return,
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                // 客户端应在写 H1 之前断掉并重拨
+                continue;
+            }
+            let mut req = vec![0u8; 1024];
+            let n = match tls.read(&mut req).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            assert!(req[..n].starts_with(b"GET / HTTP/1.1"));
+            let _ = tls
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+                .await;
+            let _ = tls.shutdown().await;
+        }
+    });
+
+    let profile = parse_profile(PROFILE_JSON).unwrap();
+    let mut opts = parse_options(None).unwrap();
+    opts.ca = vec![include_str!("./fixtures/https_proxy/ca.pem").to_string()];
+
+    let id = net_create_socket();
+    rust_c_net::socket::handle_tls_socket_connection_with_profile(
+        id,
+        "127.0.0.1".to_string(),
+        port,
+        "localhost".to_string(),
+        profile,
+        opts,
+        None,
+    )
+    .await;
+
+    assert!(
+        common::wait_for_event(id, common::EVENT_CONNECT, 3000)
+            .await
+            .is_some(),
+        "profile handshake failed"
+    );
+    let mut alpn_buf = [0i8; 64];
+    let alpn_n = unsafe { rust_c_net::net_get_alpn(id, alpn_buf.as_mut_ptr(), alpn_buf.len()) };
+    assert!(alpn_n > 0, "ALPN should be reported");
+    let alpn = unsafe { std::ffi::CStr::from_ptr(alpn_buf.as_ptr()) }
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(alpn, "http/1.1", "redial should negotiate h1");
+    let connects = common::get_events()
+        .iter()
+        .filter(|e| e.id == id && e.event_type == common::EVENT_CONNECT)
+        .count();
+    assert_eq!(connects, 1, "redial must be transparent to the caller");
+
+    net_resume(id);
+    let req = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    unsafe { net_write(id, req.as_ptr(), req.len()) };
+    let data = common::wait_for_event(id, common::EVENT_DATA, 3000)
+        .await
+        .expect("no response over the redialed h1 connection");
+    assert!(String::from_utf8_lossy(&data.data).contains("hi"));
+    assert_eq!(
+        handshakes.load(Ordering::SeqCst),
+        2,
+        "server should see the h2 attempt and the h1 redial"
+    );
+
+    let mut buf = [0i8; 64];
+    let n = unsafe {
+        rust_c_net::net_get_protocol(id, buf.as_mut_ptr(), buf.len())
+    };
+    assert!(n > 0, "getProtocol should report the negotiated version");
+
+    net_destroy_socket(id);
+    server.abort();
+}
