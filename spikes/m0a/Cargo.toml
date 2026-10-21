@@ -12,7 +12,7 @@ name = "m0a_spike"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-btls = { version = "0.5.6", features = ["prefix-symbols"] }
+btls = "0.5.6"
 wreq-proto = "0.2.6"
 http2 = { version = "0.5.20", features = ["unstable"] }
 tokio = { version = "1", features = ["rt-multi-thread", "io-util", "macros"] }

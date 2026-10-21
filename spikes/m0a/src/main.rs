@@ -33,9 +33,10 @@ fn chrome_h2_options() -> Http2Options {
         .initial_connection_window_size(15_663_105u32)
         .headers_pseudo_order(
             PseudoOrder::builder()
+                // Chrome 实测顺序是 m,a,s,p（不是 m,s,a,p）
                 .push(PseudoId::Method)
-                .push(PseudoId::Scheme)
                 .push(PseudoId::Authority)
+                .push(PseudoId::Scheme)
                 .push(PseudoId::Path)
                 .build(),
         )
@@ -76,9 +77,10 @@ async fn capture_first_bytes() -> Result<Vec<u8>, Box<dyn Error>> {
         .initial_connection_window_size(15_663_105u32)
         .headers_pseudo_order(
             PseudoOrder::builder()
+                // Chrome 实测顺序是 m,a,s,p（不是 m,s,a,p）
                 .push(PseudoId::Method)
-                .push(PseudoId::Scheme)
                 .push(PseudoId::Authority)
+                .push(PseudoId::Scheme)
                 .push(PseudoId::Path)
                 .build(),
         )
