@@ -25,6 +25,8 @@ use crate::runtime::{
 use crate::socket::{
     handle_socket_connection, handle_tls_socket_connection, ProxyConfig, ProxyTlsConfig,
 };
+#[cfg(feature = "impersonate")]
+use crate::socket::handle_tls_socket_connection_with_profile;
 use crate::server::{handle_server_listen};
 use crate::http_parser::{HttpParserState, ParserMode};
 // 注意：`CallbackPtr` 这个别名在 FFI 签名里**刻意不用**（net_init 的参数是内联展开的
@@ -455,6 +457,110 @@ pub unsafe extern "C" fn net_connect_tls_with_https_proxy(
         )
         .await;
     });
+}
+
+/// 原生是否编译了 `impersonate` feature（JS 的 `isImpersonationAvailable()` 数据源）。
+#[no_mangle]
+pub extern "C" fn net_impersonation_available() -> bool {
+    cfg!(feature = "impersonate")
+}
+
+/// 用 Chrome profile（BoringSSL）建立 TLS 连接。
+///
+/// `profile_json` / `options_json` / `proxy_json` 都是 JSON 文本；`proxy_json` 为 null/空表示直连。
+/// 未编译 `impersonate` feature 时仍导出该符号，但直接 emit `ERR_IMPERSONATION_UNAVAILABLE`
+/// （JS 会先通过 `net_impersonation_available` 判断，这里是纵深防御）。
+///
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），且在本函数返回前不被释放或改写。
+#[no_mangle]
+pub unsafe extern "C" fn net_connect_tls_with_profile(
+    id: u32,
+    host: *const c_char,
+    port: c_int,
+    server_name: *const c_char,
+    profile_json: *const c_char,
+    options_json: *const c_char,
+    proxy_json: *const c_char,
+) {
+    if host.is_null() || profile_json.is_null() {
+        return;
+    }
+
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (port, server_name, options_json, proxy_json);
+        emit_event(
+            id,
+            NET_EVENT_ERROR,
+            b"ERR_IMPERSONATION_UNAVAILABLE: this native build was compiled without the impersonate feature",
+        );
+    }
+
+    #[cfg(feature = "impersonate")]
+    unsafe {
+        let host_str = CStr::from_ptr(host).to_string_lossy().into_owned();
+        if !(0..=65535).contains(&port) {
+            emit_event(
+                id,
+                NET_EVENT_ERROR,
+                format!("Invalid port: {}", port).as_bytes(),
+            );
+            return;
+        }
+        let sni = if server_name.is_null() {
+            host_str.clone()
+        } else {
+            CStr::from_ptr(server_name).to_string_lossy().into_owned()
+        };
+        let profile_text = CStr::from_ptr(profile_json).to_string_lossy().into_owned();
+        let options_text = if options_json.is_null() {
+            None
+        } else {
+            Some(CStr::from_ptr(options_json).to_string_lossy().into_owned())
+        };
+        let proxy_text = if proxy_json.is_null() {
+            None
+        } else {
+            Some(CStr::from_ptr(proxy_json).to_string_lossy().into_owned())
+        };
+
+        let profile = match crate::impersonate::parse_profile(&profile_text) {
+            Ok(profile) => profile,
+            Err(e) => {
+                emit_event(id, NET_EVENT_ERROR, format!("TLS error: {e}").as_bytes());
+                return;
+            }
+        };
+        let opts = match crate::impersonate::parse_options(options_text.as_deref()) {
+            Ok(opts) => opts,
+            Err(e) => {
+                emit_event(id, NET_EVENT_ERROR, format!("TLS error: {e}").as_bytes());
+                return;
+            }
+        };
+        let proxy = match crate::impersonate::parse_proxy(proxy_text.as_deref()) {
+            Ok(proxy) => proxy,
+            Err(e) => {
+                emit_event(id, NET_EVENT_ERROR, format!("TLS error: {e}").as_bytes());
+                return;
+            }
+        };
+
+        get_runtime().spawn(async move {
+            handle_tls_socket_connection_with_profile(
+                id,
+                host_str,
+                port as u16,
+                sni,
+                profile,
+                opts,
+                proxy,
+            )
+            .await;
+        });
+    }
 }
 
 /// 通过 SOCKS4/SOCKS5 代理建立 TLS 连接。

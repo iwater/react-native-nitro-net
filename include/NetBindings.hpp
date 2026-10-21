@@ -134,6 +134,26 @@ void net_connect_tls_with_https_proxy(uint32_t id,
                                       int proxy_reject_unauthorized,
                                       uint32_t proxy_secure_context_id);
 
+/// 原生是否编译了 `impersonate` feature（JS 的 `isImpersonationAvailable()` 数据源）。
+bool net_impersonation_available();
+
+/// 用 Chrome profile（BoringSSL）建立 TLS 连接。
+///
+/// `profile_json` / `options_json` / `proxy_json` 都是 JSON 文本；`proxy_json` 为 null/空表示直连。
+/// 未编译 `impersonate` feature 时仍导出该符号，但直接 emit `ERR_IMPERSONATION_UNAVAILABLE`
+/// （JS 会先通过 `net_impersonation_available` 判断，这里是纵深防御）。
+///
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），且在本函数返回前不被释放或改写。
+void net_connect_tls_with_profile(uint32_t id,
+                                  const char *host,
+                                  int port,
+                                  const char *server_name,
+                                  const char *profile_json,
+                                  const char *options_json,
+                                  const char *proxy_json);
+
 /// 通过 SOCKS4/SOCKS5 代理建立 TLS 连接。
 ///
 /// `secure_context_id == 0` 表示不使用自定义 SecureContext。

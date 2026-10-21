@@ -18,6 +18,7 @@ use btls::x509::store::X509StoreBuilder;
 use btls::x509::{X509VerifyError, X509};
 
 use crate::runtime::emit_event;
+use crate::socket::ProxyConfig;
 use crate::types::NET_EVENT_KEYLOG;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -86,6 +87,61 @@ impl Default for TlsOptions {
             force_http1: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ProxyKind {
+    Http,
+    Socks5,
+    Socks4,
+}
+
+/// JS → native 的代理描述（**不复用** `ProxyConfig`：它不是 serde，且 `https` 嵌套在 M1 不支持）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProxyJson {
+    k: ProxyKind,
+    host: String,
+    port: u16,
+    #[serde(default)]
+    authorization: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+/// 解析代理 JSON；`None`/空串表示直连。`https` 代理明确报不支持（不回退到 rustls）。
+pub fn parse_proxy(json: Option<&str>) -> Result<Option<ProxyConfig>, String> {
+    let Some(text) = json.filter(|t| !t.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let parsed: ProxyJson =
+        serde_json::from_str(text).map_err(|e| format!("invalid proxy json: {e}"))?;
+    if parsed.host.is_empty() || parsed.port == 0 {
+        return Err("proxy host/port must not be empty".to_string());
+    }
+    Ok(Some(match parsed.k {
+        ProxyKind::Http => ProxyConfig::HttpConnect {
+            host: parsed.host,
+            port: parsed.port,
+            authorization: parsed.authorization,
+        },
+        ProxyKind::Socks5 => ProxyConfig::Socks5 {
+            host: parsed.host,
+            port: parsed.port,
+            username: parsed.username,
+            password: parsed.password,
+        },
+        ProxyKind::Socks4 => ProxyConfig::Socks4 {
+            host: parsed.host,
+            port: parsed.port,
+            user_id: parsed.user_id,
+        },
+    }))
 }
 
 fn ssl_err(e: impl std::fmt::Display) -> String {
