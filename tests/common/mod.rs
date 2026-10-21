@@ -32,6 +32,7 @@ pub const EVENT_H2_TRAILERS: c_int = 23;
 pub const EVENT_H2_END: c_int = 24;
 pub const EVENT_H2_ERROR: c_int = 25;
 pub const EVENT_H2_CLOSE: c_int = 26;
+pub const EVENT_H2_GOAWAY: c_int = 27;
 
 /// 接收到的事件记录
 #[derive(Debug, Clone)]

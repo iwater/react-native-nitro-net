@@ -772,6 +772,32 @@ pub extern "C" fn net_http2_end(id: u32, request_id: u32) {
     }
 }
 
+/// # Safety
+///
+/// `json` 须指向以 NUL 结尾的有效字符串。
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_trailers(
+    id: u32,
+    request_id: u32,
+    json: *const c_char,
+) {
+    if json.is_null() {
+        return;
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        let json = CStr::from_ptr(json).to_string_lossy().into_owned();
+        crate::h2_session::dispatch(
+            id,
+            crate::h2_session::SessionCommand::Trailers { request_id, json },
+        );
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, request_id);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn net_http2_abort(id: u32, request_id: u32) {
     #[cfg(feature = "impersonate")]

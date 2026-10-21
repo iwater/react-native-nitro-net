@@ -235,6 +235,11 @@ async fn start_h2_server() -> u16 {
                     return;
                 }
 
+                if path == "/refuse" {
+                    respond.send_reset(http2::Reason::REFUSED_STREAM);
+                    return;
+                }
+
                 if path == "/trailers" {
                     if let Ok(mut send) = respond.send_response(response, false) {
                         let _ = send.send_data(Bytes::from_static(b"chunk"), false);
@@ -251,6 +256,20 @@ async fn start_h2_server() -> u16 {
                         Ok(chunk) => received.extend_from_slice(&chunk),
                         Err(_) => break,
                     }
+                }
+                let trailer = body
+                    .trailers()
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|trailers| {
+                        trailers
+                            .get("x-trailer")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_string)
+                    });
+                if let Some(trailer) = trailer {
+                    received = format!("trailer:{trailer}").into_bytes();
                 }
                 if let Ok(mut send) = respond.send_response(response, false) {
                     let _ = send.send_data(Bytes::from(received), true);
@@ -677,4 +696,102 @@ async fn ffi_exposes_the_h2_session_and_metadata() {
         .expect("FFI request should complete");
 
     rust_c_net::net_http2_destroy(id);
+}
+
+
+#[tokio::test]
+async fn client_trailers_reach_the_server() {
+    let _guard = init_events();
+    let port = start_h2_server().await;
+    let id = start_h2(port).await;
+
+    assert!(h2_session::dispatch(
+        id,
+        SessionCommand::Request {
+            request_id: 21,
+            json: json!({
+                "method": "POST",
+                "scheme": "https",
+                "authority": "localhost",
+                "path": "/echo",
+                "headers": [["content-type", "text/plain"]],
+                "endStream": false,
+            })
+            .to_string(),
+        },
+    ));
+    assert!(h2_session::dispatch(
+        id,
+        SessionCommand::Write {
+            request_id: 21,
+            data: b"abc".to_vec(),
+        },
+    ));
+    assert!(h2_session::dispatch(
+        id,
+        SessionCommand::Trailers {
+            request_id: 21,
+            json: r#"[["x-trailer","yes"]]"#.to_string(),
+        },
+    ));
+
+    common::wait_for_event(id, common::EVENT_H2_END, 3000)
+        .await
+        .expect("response end");
+    assert_eq!(data_for(id, 21), b"trailer:yes");
+    h2_session::destroy_session(id);
+}
+
+#[tokio::test]
+async fn refused_stream_maps_to_a_specific_code() {
+    let _guard = init_events();
+    let port = start_h2_server().await;
+    let id = start_h2(port).await;
+
+    dispatch_request(id, 22, "/refuse", true);
+    let error = common::wait_for_event(id, common::EVENT_H2_ERROR, 3000)
+        .await
+        .expect("REFUSED_STREAM should emit an error");
+    let parsed = event_json(&error);
+    assert_eq!(parsed["requestId"], 22);
+    assert_eq!(parsed["code"], "ERR_HTTP2_REFUSED_STREAM");
+    h2_session::destroy_session(id);
+}
+
+async fn start_goaway_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = server_config(&[b"h2"]);
+    tokio::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(tls) = TlsAcceptor::from(config).accept(tcp).await else {
+            return;
+        };
+        let Ok(mut connection) = server::handshake(tls).await else {
+            return;
+        };
+        // 不发响应，只发 GOAWAY：验证客户端的事件映射
+        connection.graceful_shutdown();
+        while connection.accept().await.is_some() {}
+    });
+    port
+}
+
+#[tokio::test]
+async fn goaway_is_reported_before_close() {
+    let _guard = init_events();
+    let port = start_goaway_server().await;
+    let id = start_h2(port).await;
+
+    let goaway = common::wait_for_event(id, common::EVENT_H2_GOAWAY, 3000)
+        .await
+        .expect("GOAWAY should be emitted");
+    let parsed = event_json(&goaway);
+    assert_eq!(parsed["code"], "ERR_HTTP2_GOAWAY");
+    common::wait_for_event(id, common::EVENT_H2_CLOSE, 3000)
+        .await
+        .expect("session should close after GOAWAY");
+    h2_session::destroy_session(id);
 }

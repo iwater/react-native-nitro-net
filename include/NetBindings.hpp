@@ -207,6 +207,11 @@ void net_http2_write(uint32_t id, uint32_t request_id, const uint8_t *data, uint
 
 void net_http2_end(uint32_t id, uint32_t request_id);
 
+/// # Safety
+///
+/// `json` 须指向以 NUL 结尾的有效字符串。
+void net_http2_trailers(uint32_t id, uint32_t request_id, const char *json);
+
 void net_http2_abort(uint32_t id, uint32_t request_id);
 
 /// # Safety

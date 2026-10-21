@@ -42,6 +42,7 @@ pub enum SessionCommand {
     Request { request_id: u32, json: String },
     Write { request_id: u32, data: Vec<u8> },
     End { request_id: u32 },
+    Trailers { request_id: u32, json: String },
     Abort { request_id: u32 },
     Shutdown,
 }
@@ -50,6 +51,7 @@ pub enum SessionCommand {
 enum BodyCommand {
     Data(Vec<u8>),
     End,
+    Trailers(Vec<(String, String)>),
     Abort,
 }
 
@@ -208,6 +210,27 @@ fn emit_request_data(id: u32, request_id: u32, data: &[u8]) {
     payload.extend_from_slice(&request_id.to_be_bytes());
     payload.extend_from_slice(data);
     emit_event(id, NET_EVENT_H2_DATA, &payload);
+}
+
+fn stream_error_code(error: &http2::Error) -> &'static str {
+    match error.reason() {
+        Some(Reason::REFUSED_STREAM) => "ERR_HTTP2_REFUSED_STREAM",
+        Some(Reason::CANCEL) => "ERR_HTTP2_STREAM_CANCELED",
+        _ => "ERR_HTTP2_STREAM_ERROR",
+    }
+}
+
+fn emit_goaway(id: u32, reason: Option<&str>, message: &str) {
+    let payload = serde_json::json!({
+        "code": "ERR_HTTP2_GOAWAY",
+        "reason": reason,
+        "message": message,
+    });
+    emit_event(
+        id,
+        crate::types::NET_EVENT_H2_GOAWAY,
+        payload.to_string().as_bytes(),
+    );
 }
 
 fn emit_request_end(id: u32, request_id: u32) {
@@ -503,6 +526,40 @@ async fn drive_body(
                 }
                 return;
             }
+            Some(BodyCommand::Trailers(headers)) => {
+                let mut trailers = http::HeaderMap::new();
+                for (name, value) in headers {
+                    let lower = name.to_ascii_lowercase();
+                    let Ok(name) = http::header::HeaderName::from_bytes(lower.as_bytes()) else {
+                        emit_error(
+                            session_id,
+                            Some(request_id),
+                            "ERR_INVALID_ARG_VALUE",
+                            format!("invalid trailer name: {lower}"),
+                        );
+                        return;
+                    };
+                    let Ok(value) = http::header::HeaderValue::from_str(&value) else {
+                        emit_error(
+                            session_id,
+                            Some(request_id),
+                            "ERR_INVALID_ARG_VALUE",
+                            format!("invalid trailer value for {lower}"),
+                        );
+                        return;
+                    };
+                    trailers.append(name, value);
+                }
+                if let Err(e) = stream.send_trailers(trailers) {
+                    emit_error(
+                        session_id,
+                        Some(request_id),
+                        "ERR_HTTP2_SEND_REQUEST",
+                        format!("failed to send trailers: {e}"),
+                    );
+                }
+                return;
+            }
             Some(BodyCommand::Abort) | None => {
                 stream.send_reset(Reason::CANCEL);
                 abort.abort();
@@ -530,12 +587,10 @@ async fn drive_response(
     let response = match response {
         Ok(response) => response,
         Err(e) => {
-            let code = if e.is_reset() {
-                "ERR_HTTP2_STREAM_ERROR"
-            } else if e.is_go_away() {
+            let code = if e.is_go_away() {
                 "ERR_HTTP2_GOAWAY_SESSION"
             } else {
-                "ERR_HTTP2_STREAM_ERROR"
+                stream_error_code(&e)
             };
             emit_error(
                 session_id,
@@ -580,7 +635,7 @@ async fn drive_response(
                 emit_error(
                     session_id,
                     Some(request_id),
-                    "ERR_HTTP2_STREAM_ERROR",
+                    stream_error_code(&e),
                     format!("http2 body failed: {e}"),
                 );
                 state.requests.remove(&request_id);
@@ -641,6 +696,34 @@ fn handle_command(state: &Arc<SessionState>, session_id: u32, command: SessionCo
                 .and_then(|handle| handle.body_tx.clone());
             if let Some(tx) = tx {
                 let _ = tx.send(BodyCommand::End);
+            }
+        }
+        SessionCommand::Trailers { request_id, json } => {
+            let parsed: Vec<(String, String)> = match serde_json::from_str(&json) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    emit_error(
+                        session_id,
+                        Some(request_id),
+                        "ERR_INVALID_ARG_VALUE",
+                        format!("invalid trailers json: {e}"),
+                    );
+                    return false;
+                }
+            };
+            let tx = state
+                .requests
+                .get(&request_id)
+                .and_then(|handle| handle.body_tx.clone());
+            if let Some(tx) = tx {
+                let _ = tx.send(BodyCommand::Trailers(parsed));
+            } else {
+                emit_error(
+                    session_id,
+                    Some(request_id),
+                    "ERR_HTTP2_TRAILERS_UNSUPPORTED",
+                    "trailers require a streaming request body",
+                );
             }
         }
         SessionCommand::Abort { request_id } => {
@@ -792,10 +875,20 @@ pub async fn run_session(
     let connection_state = state.clone();
     let connection_id = id;
     let connection_task = tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            if e.is_go_away() {
+        let ended = connection.await;
+        match &ended {
+            Ok(()) => {
+                // 平滑关闭：引擎把它报告为 Ok(())，对外仍按 GOAWAY 处理，
+                // 让 Agent 不再向这个 session 分配新请求。
+                debug!("h2 session {} closed gracefully", connection_id);
+                emit_goaway(connection_id, Some("NO_ERROR"), "connection closed gracefully");
+            }
+            Err(e) if e.is_go_away() => {
                 debug!("h2 session {} received GOAWAY: {}", connection_id, e);
-            } else {
+                let reason = e.reason().map(|reason| format!("{:?}", reason));
+                emit_goaway(connection_id, reason.as_deref(), &e.to_string());
+            }
+            Err(e) => {
                 debug!("h2 session {} connection ended: {}", connection_id, e);
             }
         }
