@@ -176,7 +176,7 @@ async fn test_tls_certificate_parsing() {
     assert!(info.get("valid_to").is_some());
     assert!(info.get("fingerprint").is_some());
     assert!(info.get("fingerprint256").is_some());
-    assert!(info.get("serial_number").is_some());
+    assert!(info.get("serialNumber").is_some());
 
     let subject = info.get("subject").unwrap().as_object().unwrap();
     assert_eq!(subject.get("CN").unwrap().as_str().unwrap(), "localhost");

@@ -127,7 +127,7 @@ async fn test_sni_dynamic_resolution() {
     let info1: serde_json::Value = serde_json::from_str(&json_str1).unwrap();
     let cn1 = info1["subject"]["CN"].as_str().unwrap();
     assert_eq!(cn1, "localhost");
-    assert!(info1.get("serial_number").is_some(), "SNI cert should have serial_number");
+    assert!(info1.get("serialNumber").is_some(), "SNI cert should have serialNumber");
 
     // 6. Connect Client 2 to 'test.local' (should get SNI cert)
     let client2_id = net_create_socket();
@@ -141,7 +141,7 @@ async fn test_sni_dynamic_resolution() {
     let info2: serde_json::Value = serde_json::from_str(&json_str2).unwrap();
     let cn2 = info2["subject"]["CN"].as_str().unwrap();
     assert_eq!(cn2, "test.local");
-    assert!(info2.get("serial_number").is_some(), "SNI cert should have serial_number");
+    assert!(info2.get("serialNumber").is_some(), "SNI cert should have serialNumber");
 
     println!("SNI Test PASSED: localhost -> {}, test.local -> {}", cn1, cn2);
 }
@@ -182,6 +182,6 @@ async fn test_sni_fallback_to_default() {
     
     // Should fallback to default cert (localhost)
     assert_eq!(cn, "localhost");
-    assert!(info.get("serial_number").is_some(), "Fallback cert should have serial_number");
+    assert!(info.get("serialNumber").is_some(), "Fallback cert should have serialNumber");
     println!("SNI Fallback Test PASSED: unknown.site -> {}", cn);
 }
