@@ -16,11 +16,12 @@ use http2::SendStream;
 use lazy_static::lazy_static;
 use log::{debug, error, info};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, Notify};
 
 use crate::impersonate::{Http2Profile, TlsOptions, TlsProfile};
 use crate::runtime::{emit_event, NEXT_ID};
-use crate::socket::{establish_profile_tls, ProxyConfig};
+use crate::socket::{establish_profile_tls, ProfileConnectError, ProfileTlsStream, ProxyConfig};
 use crate::types::{
     NET_EVENT_H2_CLOSE, NET_EVENT_H2_DATA, NET_EVENT_H2_DRAIN, NET_EVENT_H2_END,
     NET_EVENT_H2_ERROR, NET_EVENT_H2_HEADERS, NET_EVENT_H2_READY, NET_EVENT_H2_TRAILERS,
@@ -834,7 +835,11 @@ pub async fn run_session(
         Ok(stream) => stream,
         Err(err) => {
             error!("h2 session {}: TLS connect failed: {}", id, err.message());
-            let code = err.verify_code().unwrap_or("ERR_HTTP2_TLS_HANDSHAKE");
+            let code = match &err {
+                ProfileConnectError::ProxyTls(_) => "ERR_HTTP2_PROXY_TLS",
+                ProfileConnectError::Proxy(_) => "ERR_HTTP2_PROXY",
+                _ => err.verify_code().unwrap_or("ERR_HTTP2_TLS_HANDSHAKE"),
+            };
             emit_error(id, None, code, err.message());
             close_once(id, &state);
             return;
@@ -859,16 +864,8 @@ pub async fn run_session(
         return;
     }
 
-    let local_address = stream
-        .get_ref()
-        .local_addr()
-        .map(|address| address.to_string())
-        .unwrap_or_default();
-    let remote_address = stream
-        .get_ref()
-        .peer_addr()
-        .map(|address| address.to_string())
-        .unwrap_or_default();
+    let local_address = stream.local_addr();
+    let remote_address = stream.peer_addr();
     {
         let ssl = stream.ssl();
         let mut metadata = state.metadata.lock().unwrap();
@@ -893,6 +890,13 @@ pub async fn run_session(
         close_once(id, &state);
         return;
     }
+    // 两个具体流类型不同；装箱后统一交给 H2 引擎（元数据已在上面取完）。
+    trait H2Io: AsyncRead + AsyncWrite {}
+    impl<T: AsyncRead + AsyncWrite> H2Io for T {}
+    let stream: Box<dyn H2Io + Send + Unpin> = match stream {
+        ProfileTlsStream::Direct(stream) => Box::new(stream),
+        ProfileTlsStream::OverRustls(stream) => Box::new(stream),
+    };
     let (send_request, connection) = match builder.handshake::<_, Bytes>(stream).await {
         Ok(pair) => pair,
         Err(e) => {

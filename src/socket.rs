@@ -983,6 +983,8 @@ fn record_btls_metadata(id: u32, ssl: &btls::ssl::SslRef) {
 pub(crate) enum ProfileConnectError {
     Tcp(String),
     Proxy(String),
+    /// https 代理这一跳（TLS#1）的失败
+    ProxyTls(String),
     Build(String),
     Handshake {
         message: String,
@@ -995,7 +997,8 @@ pub(crate) enum ProfileConnectError {
 impl ProfileConnectError {
     pub(crate) fn message(&self) -> &str {
         match self {
-            Self::Tcp(m) | Self::Proxy(m) | Self::Build(m) | Self::Timeout(m) => m,
+            Self::Tcp(m) | Self::Proxy(m) | Self::ProxyTls(m) | Self::Build(m)
+            | Self::Timeout(m) => m,
             Self::Handshake { message, .. } => message,
         }
     }
@@ -1008,35 +1011,67 @@ impl ProfileConnectError {
     }
 }
 
-/// TCP →（可选代理握手）→ BoringSSL 握手。H1 与 H2 共用。
+/// Chrome TLS 流：直连，或 https 代理下的 TLS#2（套在 rustls TLS#1 上）。
 #[cfg(feature = "impersonate")]
-pub(crate) async fn establish_profile_tls(
-    id: u32,
-    host: &str,
-    port: u16,
-    server_name: &str,
-    profile: &crate::impersonate::TlsProfile,
-    opts: &crate::impersonate::TlsOptions,
-    proxy: Option<&ProxyConfig>,
-) -> Result<tokio_btls::SslStream<TcpStream>, ProfileConnectError> {
-    let (connect_host, connect_port) = match proxy {
-        Some(p) => (p.host().to_string(), p.port()),
-        None => (host.to_string(), port),
-    };
-    let mut tcp = connect_tcp_for_tls(&connect_host, connect_port)
-        .await
-        .map_err(ProfileConnectError::Tcp)?;
-    if let Some(proxy) = proxy {
-        connect_via_proxy(&mut tcp, host, port, proxy)
-            .await
-            .map_err(ProfileConnectError::Proxy)?;
+pub(crate) enum ProfileTlsStream {
+    Direct(tokio_btls::SslStream<TcpStream>),
+    OverRustls(tokio_btls::SslStream<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+#[cfg(feature = "impersonate")]
+impl ProfileTlsStream {
+    pub(crate) fn ssl(&self) -> &btls::ssl::SslRef {
+        match self {
+            Self::Direct(stream) => stream.ssl(),
+            Self::OverRustls(stream) => stream.ssl(),
+        }
     }
 
-    let ssl = crate::impersonate::build_ssl(profile, opts, server_name, id)
-        .map_err(ProfileConnectError::Build)?;
-    let mut stream = tokio_btls::SslStream::new(ssl, tcp)
-        .map_err(|e| ProfileConnectError::Build(e.to_string()))?;
+    pub(crate) fn local_addr(&self) -> String {
+        match self {
+            Self::Direct(stream) => stream
+                .get_ref()
+                .local_addr()
+                .map(|addr| addr.to_string())
+                .unwrap_or_default(),
+            Self::OverRustls(stream) => stream
+                .get_ref()
+                .get_ref()
+                .0
+                .local_addr()
+                .map(|addr| addr.to_string())
+                .unwrap_or_default(),
+        }
+    }
 
+    pub(crate) fn peer_addr(&self) -> String {
+        match self {
+            Self::Direct(stream) => stream
+                .get_ref()
+                .peer_addr()
+                .map(|addr| addr.to_string())
+                .unwrap_or_default(),
+            Self::OverRustls(stream) => stream
+                .get_ref()
+                .get_ref()
+                .0
+                .peer_addr()
+                .map(|addr| addr.to_string())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+#[cfg(feature = "impersonate")]
+async fn btls_profile_handshake<IO>(
+    ssl: btls::ssl::Ssl,
+    io: IO,
+) -> Result<tokio_btls::SslStream<IO>, ProfileConnectError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut stream = tokio_btls::SslStream::new(ssl, io)
+        .map_err(|e| ProfileConnectError::Build(e.to_string()))?;
     let handshake = async { std::pin::Pin::new(&mut stream).connect().await };
     match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
         Ok(Ok(())) => Ok(stream),
@@ -1058,10 +1093,95 @@ pub(crate) async fn establish_profile_tls(
     }
 }
 
+/// TCP →（可选代理握手）→ BoringSSL 握手。H1 与 H2 共用。
+///
+/// https 代理：TCP → **rustls** TLS#1（proxyTls）→ CONNECT → **btls** TLS#2（源站）。
+#[cfg(feature = "impersonate")]
+pub(crate) async fn establish_profile_tls(
+    id: u32,
+    host: &str,
+    port: u16,
+    server_name: &str,
+    profile: &crate::impersonate::TlsProfile,
+    opts: &crate::impersonate::TlsOptions,
+    proxy: Option<&ProxyConfig>,
+) -> Result<ProfileTlsStream, ProfileConnectError> {
+    let (connect_host, connect_port) = match proxy {
+        Some(p) => (p.host().to_string(), p.port()),
+        None => (host.to_string(), port),
+    };
+    let tcp = connect_tcp_for_tls(&connect_host, connect_port)
+        .await
+        .map_err(ProfileConnectError::Tcp)?;
+
+    if let Some(ProxyConfig::HttpsConnect { tls, .. }) = proxy {
+        let verification_error = Arc::new(std::sync::Mutex::new(None));
+        let Some(config) = build_client_config(
+            id,
+            tls.secure_context_id,
+            tls.reject_unauthorized,
+            false, // 代理跳不做 keylog（对外只暴露源站 TLS）
+            verification_error,
+            false, // 代理跳不复用会话
+        ) else {
+            return Err(ProfileConnectError::ProxyTls(
+                "Proxy TLS error: invalid secure context".to_string(),
+            ));
+        };
+        let Some(domain) = parse_server_name(&tls.server_name) else {
+            return Err(ProfileConnectError::ProxyTls(format!(
+                "Proxy TLS error: invalid server name {}",
+                tls.server_name
+            )));
+        };
+        let mut outer = match tokio::time::timeout(
+            TLS_HANDSHAKE_TIMEOUT,
+            TlsConnector::from(config).connect(domain, tcp),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
+                return Err(ProfileConnectError::ProxyTls(format!(
+                    "Proxy TLS error: {}",
+                    e
+                )))
+            }
+            Err(_) => {
+                return Err(ProfileConnectError::ProxyTls(format!(
+                    "Proxy TLS handshake timed out after {:?}",
+                    TLS_HANDSHAKE_TIMEOUT
+                )))
+            }
+        };
+        connect_via_proxy(&mut outer, host, port, proxy.unwrap())
+            .await
+            .map_err(ProfileConnectError::Proxy)?;
+        let ssl = crate::impersonate::build_ssl(profile, opts, server_name, id)
+            .map_err(ProfileConnectError::Build)?;
+        let inner = btls_profile_handshake(ssl, outer).await?;
+        return Ok(ProfileTlsStream::OverRustls(inner));
+    }
+
+    let mut tcp = tcp;
+    if let Some(proxy) = proxy {
+        connect_via_proxy(&mut tcp, host, port, proxy)
+            .await
+            .map_err(ProfileConnectError::Proxy)?;
+    }
+    let ssl = crate::impersonate::build_ssl(profile, opts, server_name, id)
+        .map_err(ProfileConnectError::Build)?;
+    Ok(ProfileTlsStream::Direct(
+        btls_profile_handshake(ssl, tcp).await?,
+    ))
+}
+
 #[cfg(feature = "impersonate")]
 fn h1_profile_error_text(err: &ProfileConnectError) -> String {
     match err {
-        ProfileConnectError::Tcp(m) | ProfileConnectError::Proxy(m) => m.clone(),
+        ProfileConnectError::Tcp(m) | ProfileConnectError::Proxy(m) | ProfileConnectError::ProxyTls(m) => {
+            m.clone()
+        }
         ProfileConnectError::Build(m) | ProfileConnectError::Handshake { message: m, .. } => {
             format!("TLS error: {}", m)
         }
@@ -1130,7 +1250,11 @@ pub async fn handle_tls_socket_connection_with_profile(
         if let Some(ctx) = SOCKET_MAP.get(&id) {
             *ctx.is_session_reused.lock().unwrap() = false;
         }
-        spawn_socket_tasks(id, NetStream::BtlsClient(stream));
+        let net_stream = match stream {
+            ProfileTlsStream::Direct(stream) => NetStream::BtlsClient(stream),
+            ProfileTlsStream::OverRustls(stream) => NetStream::BtlsClientOverTls(stream),
+        };
+        spawn_socket_tasks(id, net_stream);
         emit_event(id, NET_EVENT_CONNECT, &[]);
         return;
     }

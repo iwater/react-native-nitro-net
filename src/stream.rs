@@ -81,6 +81,10 @@ pub type SharedNestedTlsStream = SharedClientTlsStream<NestedTlsIo>;
 #[cfg(feature = "impersonate")]
 pub type BtlsClientStream = tokio_btls::SslStream<TcpStream>;
 
+/// impersonate + https 代理：BoringSSL TLS#2 套在 rustls TLS#1 上。
+#[cfg(feature = "impersonate")]
+pub type BtlsNestedClientStream = tokio_btls::SslStream<ClientTlsStream<TcpStream>>;
+
 impl SharedClientTlsStream<NestedTlsIo> {
     pub fn local_addr(&self) -> String {
         let guard = self.inner.lock().ok();
@@ -256,6 +260,8 @@ pub enum NetReadHalf {
     SharedTlsServer(SharedServerTlsStream<TcpStream>),
     #[cfg(feature = "impersonate")]
     BtlsClient(tokio::io::ReadHalf<BtlsClientStream>),
+    #[cfg(feature = "impersonate")]
+    BtlsClientOverTls(tokio::io::ReadHalf<BtlsNestedClientStream>),
     #[cfg(unix)]
     Unix(tokio::net::unix::OwnedReadHalf),
     #[cfg(unix)]
@@ -282,6 +288,8 @@ impl AsyncRead for NetReadHalf {
             NetReadHalf::SharedTlsClientOverTls(r) => Pin::new(r).poll_read(cx, buf),
             #[cfg(feature = "impersonate")]
             NetReadHalf::BtlsClient(r) => Pin::new(r).poll_read(cx, buf),
+            #[cfg(feature = "impersonate")]
+            NetReadHalf::BtlsClientOverTls(r) => Pin::new(r).poll_read(cx, buf),
             NetReadHalf::SharedTlsServer(r) => Pin::new(r).poll_read(cx, buf),
             #[cfg(unix)]
             NetReadHalf::Unix(r) => Pin::new(r).poll_read(cx, buf),
@@ -310,6 +318,8 @@ pub enum NetWriteHalf {
     SharedTlsServer(SharedServerTlsStream<TcpStream>),
     #[cfg(feature = "impersonate")]
     BtlsClient(tokio::io::WriteHalf<BtlsClientStream>),
+    #[cfg(feature = "impersonate")]
+    BtlsClientOverTls(tokio::io::WriteHalf<BtlsNestedClientStream>),
     #[cfg(unix)]
     Unix(tokio::net::unix::OwnedWriteHalf),
     #[cfg(unix)]
@@ -336,6 +346,8 @@ impl AsyncWrite for NetWriteHalf {
             NetWriteHalf::SharedTlsClientOverTls(w) => Pin::new(w).poll_write(cx, buf),
             #[cfg(feature = "impersonate")]
             NetWriteHalf::BtlsClient(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(feature = "impersonate")]
+            NetWriteHalf::BtlsClientOverTls(w) => Pin::new(w).poll_write(cx, buf),
             NetWriteHalf::SharedTlsServer(w) => Pin::new(w).poll_write(cx, buf),
             #[cfg(unix)]
             NetWriteHalf::Unix(w) => Pin::new(w).poll_write(cx, buf),
@@ -359,6 +371,8 @@ impl AsyncWrite for NetWriteHalf {
             NetWriteHalf::SharedTlsClientOverTls(w) => Pin::new(w).poll_flush(cx),
             #[cfg(feature = "impersonate")]
             NetWriteHalf::BtlsClient(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(feature = "impersonate")]
+            NetWriteHalf::BtlsClientOverTls(w) => Pin::new(w).poll_flush(cx),
             NetWriteHalf::SharedTlsServer(w) => Pin::new(w).poll_flush(cx),
             #[cfg(unix)]
             NetWriteHalf::Unix(w) => Pin::new(w).poll_flush(cx),
@@ -382,6 +396,8 @@ impl AsyncWrite for NetWriteHalf {
             NetWriteHalf::SharedTlsClientOverTls(w) => Pin::new(w).poll_shutdown(cx),
             #[cfg(feature = "impersonate")]
             NetWriteHalf::BtlsClient(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(feature = "impersonate")]
+            NetWriteHalf::BtlsClientOverTls(w) => Pin::new(w).poll_shutdown(cx),
             NetWriteHalf::SharedTlsServer(w) => Pin::new(w).poll_shutdown(cx),
             #[cfg(unix)]
             NetWriteHalf::Unix(w) => Pin::new(w).poll_shutdown(cx),
@@ -413,6 +429,8 @@ impl NetWriteHalf {
             // tokio 的 WriteHalf 没有 get_ref；impersonated 连接上的
             // setNoDelay/keepalive 暂不生效（M1 登记）
             NetWriteHalf::BtlsClient(_) => None,
+            #[cfg(feature = "impersonate")]
+            NetWriteHalf::BtlsClientOverTls(_) => None,
             NetWriteHalf::SharedTlsServer(s) => s.with_tcp_stream(f),
             _ => None,
         }
@@ -434,6 +452,9 @@ pub enum NetStream {
     /// impersonate：BoringSSL 客户端流
     #[cfg(feature = "impersonate")]
     BtlsClient(BtlsClientStream),
+    /// impersonate + https 代理：BoringSSL 套在 rustls 外层 TLS 上
+    #[cfg(feature = "impersonate")]
+    BtlsClientOverTls(BtlsNestedClientStream),
     #[cfg(unix)]
     Unix(UnixStream),
     #[cfg(unix)]
@@ -467,6 +488,14 @@ impl NetStream {
             #[cfg(feature = "impersonate")]
             NetStream::BtlsClient(s) => s
                 .get_ref()
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default(),
+            #[cfg(feature = "impersonate")]
+            NetStream::BtlsClientOverTls(s) => s
+                .get_ref()
+                .get_ref()
+                .0
                 .local_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_default(),
@@ -517,6 +546,14 @@ impl NetStream {
             #[cfg(feature = "impersonate")]
             NetStream::BtlsClient(s) => s
                 .get_ref()
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default(),
+            #[cfg(feature = "impersonate")]
+            NetStream::BtlsClientOverTls(s) => s
+                .get_ref()
+                .get_ref()
+                .0
                 .peer_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_default(),
@@ -572,6 +609,14 @@ impl NetStream {
             NetStream::BtlsClient(s) => {
                 let (r, w) = tokio::io::split(s);
                 (NetReadHalf::BtlsClient(r), NetWriteHalf::BtlsClient(w))
+            }
+            #[cfg(feature = "impersonate")]
+            NetStream::BtlsClientOverTls(s) => {
+                let (r, w) = tokio::io::split(s);
+                (
+                    NetReadHalf::BtlsClientOverTls(r),
+                    NetWriteHalf::BtlsClientOverTls(w),
+                )
             }
             NetStream::SharedTlsServer(s) => {
                 (NetReadHalf::SharedTlsServer(s.clone()), NetWriteHalf::SharedTlsServer(s))

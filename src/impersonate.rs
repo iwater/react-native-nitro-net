@@ -118,8 +118,25 @@ impl Default for TlsOptions {
 #[serde(rename_all = "lowercase")]
 enum ProxyKind {
     Http,
+    Https,
     Socks5,
     Socks4,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// https 代理这一跳的 TLS 配置（外层用 rustls + SecureContext，源站仍用 btls）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProxyTlsJson {
+    #[serde(default)]
+    server_name: Option<String>,
+    #[serde(default = "default_true")]
+    reject_unauthorized: bool,
+    #[serde(default)]
+    secure_context_id: Option<u32>,
 }
 
 /// JS → native 的代理描述（**不复用** `ProxyConfig`：它不是 serde，且 `https` 嵌套在 M1 不支持）。
@@ -137,6 +154,8 @@ struct ProxyJson {
     password: Option<String>,
     #[serde(default)]
     user_id: Option<String>,
+    #[serde(default)]
+    tls: Option<ProxyTlsJson>,
 }
 
 /// 解析代理 JSON；`None`/空串表示直连。`https` 代理明确报不支持（不回退到 rustls）。
@@ -155,6 +174,21 @@ pub fn parse_proxy(json: Option<&str>) -> Result<Option<ProxyConfig>, String> {
             port: parsed.port,
             authorization: parsed.authorization,
         },
+        ProxyKind::Https => {
+            let tls = parsed
+                .tls
+                .ok_or_else(|| "https proxy requires a tls object".to_string())?;
+            ProxyConfig::HttpsConnect {
+                host: parsed.host.clone(),
+                port: parsed.port,
+                authorization: parsed.authorization,
+                tls: crate::socket::ProxyTlsConfig {
+                    server_name: tls.server_name.unwrap_or_else(|| parsed.host.clone()),
+                    reject_unauthorized: tls.reject_unauthorized,
+                    secure_context_id: tls.secure_context_id,
+                },
+            }
+        }
         ProxyKind::Socks5 => ProxyConfig::Socks5 {
             host: parsed.host,
             port: parsed.port,
