@@ -1736,13 +1736,199 @@ pub unsafe extern "C" fn net_get_alpn(id: u32, buf: *mut c_char, len: usize) -> 
 struct CertInfo {
     subject: HashMap<String, String>,
     issuer: HashMap<String, String>,
+    subjectaltname: String,
+    ca: bool,
+    bits: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pubkey: Option<String>,
+    #[serde(rename = "asn1Curve", skip_serializing_if = "Option::is_none")]
+    asn1_curve: Option<String>,
+    #[serde(rename = "nistCurve", skip_serializing_if = "Option::is_none")]
+    nist_curve: Option<String>,
     valid_from: String,
     valid_to: String,
     fingerprint: String,
     fingerprint256: String,
-    #[allow(non_snake_case)]
+    fingerprint512: String,
+    /// Node 的字段名是 snake_case（`ext_key_usage`），值是 OID 字符串数组。
+    #[serde(rename = "ext_key_usage", skip_serializing_if = "Vec::is_empty")]
+    ext_key_usage: Vec<String>,
+    #[serde(rename = "serialNumber")]
     serial_number: String,
-    subjectaltname: String,
+    /// base64(DER)；JS 侧解码成 Buffer。
+    raw: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    modulus: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exponent: Option<String>,
+    /// Node: `{ "OCSP - URI": ["…"], "CA Issuers - URI": ["…"] }`
+    #[serde(rename = "infoAccess", skip_serializing_if = "HashMap::is_empty")]
+    info_access: HashMap<String, Vec<String>>,
+}
+
+fn read_der_tlv<'a>(data: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
+    let tag = *data.get(*pos)?;
+    *pos += 1;
+    let first_len = *data.get(*pos)? as usize;
+    *pos += 1;
+    let len = if first_len & 0x80 != 0 {
+        let count = first_len & 0x7f;
+        if count == 0 || count > 4 {
+            return None;
+        }
+        let mut value = 0usize;
+        for _ in 0..count {
+            value = (value << 8) | *data.get(*pos)? as usize;
+            *pos += 1;
+        }
+        value
+    } else {
+        first_len
+    };
+    let body = data.get(*pos..pos.checked_add(len)?)?;
+    *pos += len;
+    Some((tag, body))
+}
+
+fn parse_authority_info_access(value: &[u8]) -> HashMap<String, Vec<String>> {
+    let mut result: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pos = 0;
+    let Some((tag, sequence)) = read_der_tlv(value, &mut pos) else {
+        return result;
+    };
+    if tag != 0x30 {
+        return result;
+    }
+    let mut offset = 0;
+    while offset < sequence.len() {
+        let Some((tag, description)) = read_der_tlv(sequence, &mut offset) else {
+            break;
+        };
+        if tag != 0x30 {
+            break;
+        }
+        let mut inner = 0;
+        let Some((oid_tag, oid_bytes)) = read_der_tlv(description, &mut inner) else {
+            continue;
+        };
+        if oid_tag != 0x06 {
+            continue;
+        }
+        let Some((_location_tag, location)) = read_der_tlv(description, &mut inner) else {
+            continue;
+        };
+        let Some(oid) = decode_oid(oid_bytes) else {
+            continue;
+        };
+        let key = match oid.as_str() {
+            "1.3.6.1.5.5.7.48.1" => "OCSP - URI",
+            "1.3.6.1.5.5.7.48.2" => "CA Issuers - URI",
+            _ => continue,
+        };
+        result
+            .entry(key.to_string())
+            .or_default()
+            .push(String::from_utf8_lossy(location).to_string());
+    }
+    result
+}
+
+/// ASN.1 时间按 Node/OpenSSL 的形态输出：`Sep 26 22:49:11 2026 GMT`。
+fn node_asn1_time(value: x509_parser::time::ASN1Time) -> String {
+    if let Ok(rfc2822) = value.to_rfc2822() {
+        let parts: Vec<&str> = rfc2822.split_whitespace().collect();
+        if parts.len() >= 5 {
+            // "Sat, 26 Sep 2026 22:49:11 +0000"
+            return format!("{} {:>2} {} {} GMT", parts[2], parts[1], parts[4], parts[3]);
+        }
+    }
+    value.to_string()
+}
+
+/// 解析 AlgorithmIdentifier 参数里的命名曲线 OID（不解完整 DER，够用即可）。
+fn decode_oid(bytes: &[u8]) -> Option<String> {
+    let (&first, rest) = bytes.split_first()?;
+    let mut parts: Vec<u64> = vec![(first / 40) as u64, (first % 40) as u64];
+    let mut value: u64 = 0;
+    let mut pending = false;
+    for &byte in rest {
+        value = (value << 7) | (byte & 0x7f) as u64;
+        pending = true;
+        if byte & 0x80 == 0 {
+            parts.push(value);
+            value = 0;
+            pending = false;
+        }
+    }
+    if pending {
+        return None;
+    }
+    Some(
+        parts
+            .iter()
+            .map(|part| part.to_string())
+            .collect::<Vec<_>>()
+            .join("."),
+    )
+}
+
+fn curve_names(
+    algorithm: &x509_parser::x509::AlgorithmIdentifier<'_>,
+) -> (Option<String>, Option<String>) {
+    let Some(parameters) = algorithm.parameters.as_ref() else {
+        return (None, None);
+    };
+    let Some(oid) = decode_oid(parameters.as_bytes()) else {
+        return (None, None);
+    };
+    match oid.as_str() {
+        // P-256
+        "1.2.840.10045.3.1.7" => (Some("prime256v1".into()), Some("P-256".into())),
+        // P-384
+        "1.3.132.0.34" => (Some("secp384r1".into()), Some("P-384".into())),
+        // P-521
+        "1.3.132.0.35" => (Some("secp521r1".into()), Some("P-521".into())),
+        // P-224
+        "1.3.132.0.33" => (Some("secp224r1".into()), Some("P-224".into())),
+        // P-192
+        "1.2.840.10045.3.1.1" => (Some("prime192v1".into()), Some("P-192".into())),
+        // secp256k1 没有 NIST 名字
+        "1.3.132.0.10" => (Some("secp256k1".into()), None),
+        _ => (None, None),
+    }
+}
+
+fn extended_key_usage(cert: &X509Certificate) -> Vec<String> {
+    let Ok(Some(extension)) = cert.extended_key_usage() else {
+        return Vec::new();
+    };
+    let eku = extension.value;
+    let mut out = Vec::new();
+    if eku.any {
+        out.push("2.5.29.37.0".to_string());
+    }
+    if eku.server_auth {
+        out.push("1.3.6.1.5.5.7.3.1".to_string());
+    }
+    if eku.client_auth {
+        out.push("1.3.6.1.5.5.7.3.2".to_string());
+    }
+    if eku.code_signing {
+        out.push("1.3.6.1.5.5.7.3.3".to_string());
+    }
+    if eku.email_protection {
+        out.push("1.3.6.1.5.5.7.3.4".to_string());
+    }
+    if eku.time_stamping {
+        out.push("1.3.6.1.5.5.7.3.8".to_string());
+    }
+    if eku.ocsp_signing {
+        out.push("1.3.6.1.5.5.7.3.9".to_string());
+    }
+    for oid in &eku.other {
+        out.push(oid.to_id_string());
+    }
+    out
 }
 
 fn parse_name(name: &X509Name) -> HashMap<String, String> {
@@ -1784,6 +1970,7 @@ fn peer_certificate_json(der: &[u8]) -> Option<String> {
         der,
     ));
     let fingerprint256 = hex::encode_upper(ring::digest::digest(&ring::digest::SHA256, der));
+    let fingerprint512 = hex::encode_upper(ring::digest::digest(&ring::digest::SHA512, der));
     let mut sans = Vec::new();
     if let Ok(Some(extension)) = cert.subject_alternative_name() {
         for name in &extension.value.general_names {
@@ -1807,11 +1994,57 @@ fn peer_certificate_json(der: &[u8]) -> Option<String> {
             }
         }
     }
+    let spki = cert.public_key();
+    let parsed_key = spki.parsed().ok();
+    let bits = parsed_key.as_ref().map(|key| key.key_size()).unwrap_or(0);
+    let (asn1_curve, nist_curve) = if matches!(
+        parsed_key,
+        Some(x509_parser::public_key::PublicKey::EC(_))
+    ) {
+        curve_names(&spki.algorithm)
+    } else {
+        (None, None)
+    };
+    let (modulus, exponent) = match parsed_key {
+        Some(x509_parser::public_key::PublicKey::RSA(rsa)) => {
+            // Node 的 modulus 是去掉 ASN.1 符号前导零后的无符号大端整数
+            let modulus = rsa
+                .modulus
+                .strip_prefix(&[0u8][..])
+                .unwrap_or(rsa.modulus);
+            let exponent = rsa
+                .try_exponent()
+                .map(|value| format!("0x{:x}", value))
+                .unwrap_or_else(|_| hex::encode_upper(rsa.exponent));
+            (Some(hex::encode_upper(modulus)), Some(exponent))
+        }
+        _ => (None, None),
+    };
+    let mut info_access = HashMap::new();
+    for extension in cert.extensions() {
+        if extension.oid.to_id_string() == "1.3.6.1.5.5.7.1.1" {
+            info_access = parse_authority_info_access(extension.value);
+        }
+    }
+    let ca = cert
+        .basic_constraints()
+        .ok()
+        .flatten()
+        .map(|extension| extension.value.ca)
+        .unwrap_or(false);
+
+    use base64::Engine;
     let info = CertInfo {
         subject: parse_name(cert.subject()),
         issuer: parse_name(cert.issuer()),
-        valid_from: cert.validity().not_before.to_string(),
-        valid_to: cert.validity().not_after.to_string(),
+        subjectaltname: sans.join(", "),
+        ca,
+        bits,
+        pubkey: Some(base64::engine::general_purpose::STANDARD.encode(spki.raw)),
+        asn1_curve,
+        nist_curve,
+        valid_from: node_asn1_time(cert.validity().not_before),
+        valid_to: node_asn1_time(cert.validity().not_after),
         // 指纹串是 hex ASCII（每字节 0-9a-f），按 2 字节切分后每块必然是合法 UTF-8
         fingerprint: fingerprint
             .as_bytes()
@@ -1825,8 +2058,18 @@ fn peer_certificate_json(der: &[u8]) -> Option<String> {
             .map(|c| std::str::from_utf8(c).unwrap())
             .collect::<Vec<_>>()
             .join(":"),
-        serial_number: cert.raw_serial_as_string(),
-        subjectaltname: sans.join(", "),
+        fingerprint512: fingerprint512
+            .as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join(":"),
+        ext_key_usage: extended_key_usage(&cert),
+        serial_number: cert.raw_serial_as_string().replace(':', "").to_uppercase(),
+        raw: base64::engine::general_purpose::STANDARD.encode(der),
+        modulus,
+        exponent,
+        info_access,
     };
     serde_json::to_string(&info).ok()
 }
@@ -2593,4 +2836,61 @@ pub unsafe extern "C" fn net_get_interfaces(buf: *mut c_char, len: usize) -> usi
         return s_len;
     }
     0
+}
+
+#[cfg(test)]
+mod peer_certificate_tests {
+    use super::*;
+
+    fn fixture_der() -> Vec<u8> {
+        let pem = include_bytes!("../tests/fixtures/https_proxy/proxy.pem");
+        rustls_pemfile::certs(&mut pem.as_ref())
+            .next()
+            .expect("fixture should contain a certificate")
+            .expect("fixture certificate should parse")
+            .to_vec()
+    }
+
+    #[test]
+    fn parses_aia_uris() {
+        // SEQUENCE { SEQUENCE { OID 1.3.6.1.5.5.7.48.1, [6] "http://ocsp.test" } }
+        let der = [
+            0x30, 0x1e, 0x30, 0x1c, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01,
+            0x86, 0x10, b'h', b't', b't', b'p', b':', b'/', b'/', b'o', b'c', b's', b'p', b'.',
+            b't', b'e', b's', b't',
+        ];
+        let access = parse_authority_info_access(&der);
+        assert_eq!(
+            access.get("OCSP - URI").map(Vec::as_slice),
+            Some(&[String::from("http://ocsp.test")][..])
+        );
+    }
+
+    #[test]
+    fn emits_node_style_leaf_fields() {
+        let json = peer_certificate_json(&fixture_der()).expect("certificate json");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(value["subject"]["CN"], "localhost");
+        let serial = value["serialNumber"].as_str().unwrap();
+        assert!(!serial.contains(':'));
+        assert_eq!(serial, serial.to_uppercase());
+        // Node (OpenSSL) 的时间形态：Oct 20 18:31:45 2026 GMT
+        assert!(value["valid_from"].as_str().unwrap().ends_with(" GMT"));
+        assert!(value["valid_to"].as_str().unwrap().ends_with(" GMT"));
+        assert_eq!(
+            value["fingerprint512"].as_str().unwrap().split(':').count(),
+            64
+        );
+        assert_eq!(value["bits"], 2048);
+        assert_eq!(value["ca"], false);
+        assert_eq!(value["exponent"], "0x10001");
+        assert!(value["modulus"].as_str().unwrap().starts_with("AFED"));
+        assert!(value["raw"].is_string());
+        assert!(value["pubkey"].is_string());
+        // 无 EKU 的证书不应凭空生成空数组（Node 会省略该键）
+        assert!(value.get("ext_key_usage").is_none());
+        assert!(value.get("asn1Curve").is_none());
+        assert!(value.get("nistCurve").is_none());
+    }
 }
