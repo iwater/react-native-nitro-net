@@ -804,79 +804,128 @@ unsafe fn write_h2_string(value: Option<String>, buf: *mut c_char, len: usize) -
     }
 }
 
-macro_rules! h2_metadata_getter {
-    ($name:ident, $field:ident) => {
-        /// # Safety
-        ///
-        /// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
-        #[cfg(feature = "impersonate")]
-        #[no_mangle]
-        pub unsafe extern "C" fn $name(id: u32, buf: *mut c_char, len: usize) -> usize {
-            let value = crate::h2_session::session_metadata(id)
-                .and_then(|metadata| metadata.$field);
-            write_h2_string(value, buf, len)
-        }
-
-        #[cfg(not(feature = "impersonate"))]
-        #[no_mangle]
-        pub unsafe extern "C" fn $name(id: u32, buf: *mut c_char, len: usize) -> usize {
-            let _ = (id, buf, len);
-            0
-        }
-    };
+/// # Safety
+///
+/// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_get_protocol(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    #[cfg(feature = "impersonate")]
+    {
+        let value =
+            crate::h2_session::session_metadata(id).and_then(|metadata| metadata.protocol);
+        write_h2_string(value, buf, len)
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
 }
 
-h2_metadata_getter!(net_http2_get_protocol, protocol);
-h2_metadata_getter!(net_http2_get_cipher, cipher);
-h2_metadata_getter!(net_http2_get_alpn, alpn);
-h2_metadata_getter!(net_http2_get_authorization_error, authorization_error);
+/// # Safety
+///
+/// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_get_cipher(id: u32, buf: *mut c_char, len: usize) -> usize {
+    #[cfg(feature = "impersonate")]
+    {
+        let value = crate::h2_session::session_metadata(id).and_then(|metadata| metadata.cipher);
+        write_h2_string(value, buf, len)
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
+}
 
-#[cfg(feature = "impersonate")]
+/// # Safety
+///
+/// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_get_alpn(id: u32, buf: *mut c_char, len: usize) -> usize {
+    #[cfg(feature = "impersonate")]
+    {
+        let value = crate::h2_session::session_metadata(id).and_then(|metadata| metadata.alpn);
+        write_h2_string(value, buf, len)
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
+}
+
+/// # Safety
+///
+/// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_get_authorization_error(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    #[cfg(feature = "impersonate")]
+    {
+        let value = crate::h2_session::session_metadata(id)
+            .and_then(|metadata| metadata.authorization_error);
+        write_h2_string(value, buf, len)
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
+}
+
+/// # Safety
+///
+/// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
 #[no_mangle]
 pub unsafe extern "C" fn net_http2_get_local_address(
     id: u32,
     buf: *mut c_char,
     len: usize,
 ) -> usize {
-    let value = crate::h2_session::session_metadata(id)
-        .map(|metadata| metadata.local_address)
-        .filter(|value| !value.is_empty());
-    write_h2_string(value, buf, len)
+    #[cfg(feature = "impersonate")]
+    {
+        let value = crate::h2_session::session_metadata(id)
+            .map(|metadata| metadata.local_address)
+            .filter(|value| !value.is_empty());
+        write_h2_string(value, buf, len)
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
 }
 
-#[cfg(not(feature = "impersonate"))]
-#[no_mangle]
-pub unsafe extern "C" fn net_http2_get_local_address(
-    id: u32,
-    buf: *mut c_char,
-    len: usize,
-) -> usize {
-    let _ = (id, buf, len);
-    0
-}
-
-#[cfg(feature = "impersonate")]
-#[no_mangle]
-pub unsafe extern "C" fn net_http2_get_remote_address(
-    id: u32,
-    buf: *mut c_char,
-    len: usize,
-) -> usize {
-    let value = crate::h2_session::session_metadata(id)
-        .map(|metadata| metadata.remote_address)
-        .filter(|value| !value.is_empty());
-    write_h2_string(value, buf, len)
-}
-
-#[cfg(not(feature = "impersonate"))]
+/// # Safety
+///
+/// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
 #[no_mangle]
 pub unsafe extern "C" fn net_http2_get_remote_address(
     id: u32,
     buf: *mut c_char,
     len: usize,
 ) -> usize {
-    let _ = (id, buf, len);
-    0
+    #[cfg(feature = "impersonate")]
+    {
+        let value = crate::h2_session::session_metadata(id)
+            .map(|metadata| metadata.remote_address)
+            .filter(|value| !value.is_empty());
+        write_h2_string(value, buf, len)
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
 }
 
 /// 通过 SOCKS4/SOCKS5 代理建立 TLS 连接。
@@ -1693,6 +1742,7 @@ struct CertInfo {
     fingerprint256: String,
     #[allow(non_snake_case)]
     serial_number: String,
+    subjectaltname: String,
 }
 
 fn parse_name(name: &X509Name) -> HashMap<String, String> {
@@ -1734,6 +1784,29 @@ fn peer_certificate_json(der: &[u8]) -> Option<String> {
         der,
     ));
     let fingerprint256 = hex::encode_upper(ring::digest::digest(&ring::digest::SHA256, der));
+    let mut sans = Vec::new();
+    if let Ok(Some(extension)) = cert.subject_alternative_name() {
+        for name in &extension.value.general_names {
+            match name {
+                GeneralName::DNSName(dns) => sans.push(format!("DNS:{dns}")),
+                GeneralName::IPAddress(bytes) => {
+                    if bytes.len() == 4 {
+                        sans.push(format!(
+                            "IP Address:{}.{}.{}.{}",
+                            bytes[0], bytes[1], bytes[2], bytes[3]
+                        ));
+                    } else if bytes.len() == 16 {
+                        let mut octets = [0u8; 16];
+                        octets.copy_from_slice(bytes);
+                        sans.push(format!("IP Address:{}", std::net::Ipv6Addr::from(octets)));
+                    }
+                }
+                GeneralName::RFC822Name(mail) => sans.push(format!("email:{mail}")),
+                GeneralName::URI(uri) => sans.push(format!("URI:{uri}")),
+                _ => {}
+            }
+        }
+    }
     let info = CertInfo {
         subject: parse_name(cert.subject()),
         issuer: parse_name(cert.issuer()),
@@ -1753,6 +1826,7 @@ fn peer_certificate_json(der: &[u8]) -> Option<String> {
             .collect::<Vec<_>>()
             .join(":"),
         serial_number: cert.raw_serial_as_string(),
+        subjectaltname: sans.join(", "),
     };
     serde_json::to_string(&info).ok()
 }
@@ -1782,28 +1856,24 @@ pub unsafe extern "C" fn net_get_peer_certificate_json(id: u32, buf: *mut c_char
 /// # Safety
 ///
 /// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
-#[cfg(feature = "impersonate")]
 #[no_mangle]
 pub unsafe extern "C" fn net_http2_get_peer_certificate_json(
     id: u32,
     buf: *mut c_char,
     len: usize,
 ) -> usize {
-    let json = crate::h2_session::session_metadata(id)
-        .and_then(|metadata| metadata.peer_cert)
-        .and_then(|der| peer_certificate_json(&der));
-    write_h2_string(json, buf, len)
-}
-
-#[cfg(not(feature = "impersonate"))]
-#[no_mangle]
-pub unsafe extern "C" fn net_http2_get_peer_certificate_json(
-    id: u32,
-    buf: *mut c_char,
-    len: usize,
-) -> usize {
-    let _ = (id, buf, len);
-    0
+    #[cfg(feature = "impersonate")]
+    {
+        let json = crate::h2_session::session_metadata(id)
+            .and_then(|metadata| metadata.peer_cert)
+            .and_then(|der| peer_certificate_json(&der));
+        write_h2_string(json, buf, len)
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
 }
 
 #[no_mangle]

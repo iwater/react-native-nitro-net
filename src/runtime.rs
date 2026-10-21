@@ -111,6 +111,9 @@ lazy_static! {
 /// 回调指针只在 `net_init*` 时安装、运行期不变，因此拷贝出来再调用是安全的。
 pub fn emit_event(id: u32, event_type: c_int, data: &[u8]) {
     let cb_opt = { *GLOBAL_CALLBACK.lock().unwrap() };
+    if cb_opt.is_none() {
+        log::warn!("emit_event({}, type={}) with no callback installed", id, event_type);
+    }
     if let Some((cb, context_ptr)) = cb_opt {
         let data_ptr = if data.is_empty() {
             std::ptr::null()

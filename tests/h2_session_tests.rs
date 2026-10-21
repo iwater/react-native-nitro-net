@@ -218,42 +218,44 @@ async fn start_h2_server() -> u16 {
             let Ok((request, mut respond)) = result else {
                 break;
             };
-            let path = request.uri().path().to_string();
-            let mut body = request.into_body();
-            let response = http::Response::builder()
-                .status(200)
-                .header("content-type", "text/plain")
-                .body(())
-                .unwrap();
+            tokio::spawn(async move {
+                let path = request.uri().path().to_string();
+                let mut body = request.into_body();
+                let response = http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/plain")
+                    .body(())
+                    .unwrap();
 
-            if path == "/slow" {
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                if path == "/slow" {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    if let Ok(mut send) = respond.send_response(response, false) {
+                        let _ = send.send_data(Bytes::from_static(b"late"), true);
+                    }
+                    return;
+                }
+
+                if path == "/trailers" {
+                    if let Ok(mut send) = respond.send_response(response, false) {
+                        let _ = send.send_data(Bytes::from_static(b"chunk"), false);
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("x-trailer", http::HeaderValue::from_static("yes"));
+                        let _ = send.send_trailers(trailers);
+                    }
+                    return;
+                }
+
+                let mut received = Vec::new();
+                while let Some(chunk) = body.data().await {
+                    match chunk {
+                        Ok(chunk) => received.extend_from_slice(&chunk),
+                        Err(_) => break,
+                    }
+                }
                 if let Ok(mut send) = respond.send_response(response, false) {
-                    let _ = send.send_data(Bytes::from_static(b"late"), true);
+                    let _ = send.send_data(Bytes::from(received), true);
                 }
-                continue;
-            }
-
-            if path == "/trailers" {
-                if let Ok(mut send) = respond.send_response(response, false) {
-                    let _ = send.send_data(Bytes::from_static(b"chunk"), false);
-                    let mut trailers = http::HeaderMap::new();
-                    trailers.insert("x-trailer", http::HeaderValue::from_static("yes"));
-                    let _ = send.send_trailers(trailers);
-                }
-                continue;
-            }
-
-            let mut received = Vec::new();
-            while let Some(chunk) = body.data().await {
-                match chunk {
-                    Ok(chunk) => received.extend_from_slice(&chunk),
-                    Err(_) => break,
-                }
-            }
-            if let Ok(mut send) = respond.send_response(response, false) {
-                let _ = send.send_data(Bytes::from(received), true);
-            }
+            });
         }
     });
     port

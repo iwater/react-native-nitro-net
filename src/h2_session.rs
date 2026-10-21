@@ -679,6 +679,7 @@ pub async fn run_session(
         return;
     };
 
+    info!("h2 session {} connecting host={} sni={}", id, host, server_name);
     let Some(http2) = profile.http2.clone() else {
         emit_error(
             id,

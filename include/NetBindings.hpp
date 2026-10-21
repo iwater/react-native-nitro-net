@@ -209,12 +209,34 @@ void net_http2_end(uint32_t id, uint32_t request_id);
 
 void net_http2_abort(uint32_t id, uint32_t request_id);
 
+/// # Safety
+///
+/// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
+uintptr_t net_http2_get_protocol(uint32_t id, char *buf, uintptr_t len);
+
+/// # Safety
+///
+/// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
+uintptr_t net_http2_get_cipher(uint32_t id, char *buf, uintptr_t len);
+
+/// # Safety
+///
+/// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
+uintptr_t net_http2_get_alpn(uint32_t id, char *buf, uintptr_t len);
+
+/// # Safety
+///
+/// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
+uintptr_t net_http2_get_authorization_error(uint32_t id, char *buf, uintptr_t len);
+
+/// # Safety
+///
+/// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
 uintptr_t net_http2_get_local_address(uint32_t id, char *buf, uintptr_t len);
 
-uintptr_t net_http2_get_local_address(uint32_t id, char *buf, uintptr_t len);
-
-uintptr_t net_http2_get_remote_address(uint32_t id, char *buf, uintptr_t len);
-
+/// # Safety
+///
+/// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
 uintptr_t net_http2_get_remote_address(uint32_t id, char *buf, uintptr_t len);
 
 /// 通过 SOCKS4/SOCKS5 代理建立 TLS 连接。
@@ -395,8 +417,6 @@ uintptr_t net_get_peer_certificate_json(uint32_t id, char *buf, uintptr_t len);
 /// # Safety
 ///
 /// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
-uintptr_t net_http2_get_peer_certificate_json(uint32_t id, char *buf, uintptr_t len);
-
 uintptr_t net_http2_get_peer_certificate_json(uint32_t id, char *buf, uintptr_t len);
 
 bool net_http2_is_session_reused(uint32_t id);
