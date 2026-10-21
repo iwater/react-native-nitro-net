@@ -51,6 +51,8 @@ constexpr static const int NET_EVENT_H2_GOAWAY = 27;
 
 constexpr static const int NET_EVENT_H2_KEYLOG = 28;
 
+constexpr static const int NET_EVENT_H2_DRAIN = 29;
+
 extern "C" {
 
 /// # Safety
@@ -203,7 +205,7 @@ void net_http2_request(uint32_t id,
 /// # Safety
 ///
 /// `data` 须指向有效内存，且将在本函数返回前被拷贝。
-void net_http2_write(uint32_t id, uint32_t request_id, const uint8_t *data, uintptr_t len);
+bool net_http2_write(uint32_t id, uint32_t request_id, const uint8_t *data, uintptr_t len);
 
 void net_http2_end(uint32_t id, uint32_t request_id);
 

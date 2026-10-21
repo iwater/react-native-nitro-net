@@ -732,9 +732,9 @@ pub unsafe extern "C" fn net_http2_write(
     request_id: u32,
     data: *const u8,
     len: usize,
-) {
+) -> bool {
     if data.is_null() && len > 0 {
-        return;
+        return false;
     }
     #[cfg(feature = "impersonate")]
     {
@@ -743,17 +743,12 @@ pub unsafe extern "C" fn net_http2_write(
         } else {
             std::slice::from_raw_parts(data, len).to_vec()
         };
-        crate::h2_session::dispatch(
-            id,
-            crate::h2_session::SessionCommand::Write {
-                request_id,
-                data: bytes,
-            },
-        );
+        crate::h2_session::try_write(id, request_id, bytes)
     }
     #[cfg(not(feature = "impersonate"))]
     {
         let _ = (id, request_id);
+        false
     }
 }
 

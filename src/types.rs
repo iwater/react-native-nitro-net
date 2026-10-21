@@ -36,6 +36,7 @@ pub const NET_EVENT_H2_ERROR: c_int = 25; // JSON
 pub const NET_EVENT_H2_CLOSE: c_int = 26; // 空
 pub const NET_EVENT_H2_GOAWAY: c_int = 27; // JSON
 pub const NET_EVENT_H2_KEYLOG: c_int = 28; // 原始行
+pub const NET_EVENT_H2_DRAIN: c_int = 29; // u32 BE requestId：body 通道恢复可写
 
 // -----------------------------------------------------------------------------
 // Thread-Safe Pointer Wrapper

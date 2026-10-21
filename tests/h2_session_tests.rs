@@ -379,14 +379,8 @@ async fn post_body_is_streamed_and_echoed() {
             .to_string(),
         },
     ));
-    assert!(h2_session::dispatch(id, SessionCommand::Write {
-        request_id: 7,
-        data: b"abc".to_vec(),
-    }));
-    assert!(h2_session::dispatch(id, SessionCommand::Write {
-        request_id: 7,
-        data: b"def".to_vec(),
-    }));
+    assert!(h2_session::try_write(id, 7, b"abc".to_vec()));
+    assert!(h2_session::try_write(id, 7, b"def".to_vec()));
     assert!(h2_session::dispatch(id, SessionCommand::End { request_id: 7 }));
 
     common::wait_for_event(id, common::EVENT_H2_END, 3000)
@@ -720,13 +714,7 @@ async fn client_trailers_reach_the_server() {
             .to_string(),
         },
     ));
-    assert!(h2_session::dispatch(
-        id,
-        SessionCommand::Write {
-            request_id: 21,
-            data: b"abc".to_vec(),
-        },
-    ));
+    assert!(h2_session::try_write(id, 21, b"abc".to_vec()));
     assert!(h2_session::dispatch(
         id,
         SessionCommand::Trailers {
@@ -794,4 +782,10 @@ async fn goaway_is_reported_before_close() {
         .await
         .expect("session should close after GOAWAY");
     h2_session::destroy_session(id);
+}
+
+
+#[test]
+fn writing_to_an_unknown_stream_is_rejected() {
+    assert!(!h2_session::try_write(u32::MAX, 999, b"x".to_vec()));
 }

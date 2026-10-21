@@ -22,8 +22,8 @@ use crate::impersonate::{Http2Profile, TlsOptions, TlsProfile};
 use crate::runtime::{emit_event, NEXT_ID};
 use crate::socket::{establish_profile_tls, ProxyConfig};
 use crate::types::{
-    NET_EVENT_H2_CLOSE, NET_EVENT_H2_DATA, NET_EVENT_H2_END, NET_EVENT_H2_ERROR,
-    NET_EVENT_H2_HEADERS, NET_EVENT_H2_READY, NET_EVENT_H2_TRAILERS,
+    NET_EVENT_H2_CLOSE, NET_EVENT_H2_DATA, NET_EVENT_H2_DRAIN, NET_EVENT_H2_END,
+    NET_EVENT_H2_ERROR, NET_EVENT_H2_HEADERS, NET_EVENT_H2_READY, NET_EVENT_H2_TRAILERS,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -40,6 +40,7 @@ pub struct H2Metadata {
 
 pub enum SessionCommand {
     Request { request_id: u32, json: String },
+    /// 仅用于「请求还没被命令循环处理」时的首包；其余写入直接走 `try_write`。
     Write { request_id: u32, data: Vec<u8> },
     End { request_id: u32 },
     Trailers { request_id: u32, json: String },
@@ -83,8 +84,10 @@ impl AbortSignal {
 }
 
 struct RequestHandle {
-    body_tx: Option<mpsc::UnboundedSender<BodyCommand>>,
+    body_tx: Option<mpsc::Sender<BodyCommand>>,
     abort: Arc<AbortSignal>,
+    /// `try_write` 因通道满返回 false 时置位；body task 消费一条后发 DRAIN。
+    blocked: Arc<AtomicBool>,
 }
 
 struct SessionState {
@@ -136,6 +139,29 @@ pub fn session_metadata(id: u32) -> Option<H2Metadata> {
     H2_SESSION_MAP
         .get(&id)
         .map(|state| state.metadata.lock().unwrap().clone())
+}
+
+/// 把 body 字节直接投递到请求的有界通道。返回 false 表示暂时不可写（等 DRAIN）。
+pub fn try_write(id: u32, request_id: u32, data: Vec<u8>) -> bool {
+    let Some(state) = H2_SESSION_MAP.get(&id).map(|entry| entry.clone()) else {
+        return false;
+    };
+    if let Some(handle) = state.requests.get(&request_id) {
+        let Some(tx) = handle.body_tx.as_ref() else {
+            return false;
+        };
+        return match tx.try_send(BodyCommand::Data(data)) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                handle.blocked.store(true, Ordering::SeqCst);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        };
+    }
+    // 请求命令还在队列里（JS 在 request() 之后同步 write）：走同一条有序命令通道，
+    // 命令循环会先处理 Request、再处理 Write。
+    dispatch(id, SessionCommand::Write { request_id, data })
 }
 
 pub fn dispatch(id: u32, command: SessionCommand) -> bool {
@@ -231,6 +257,10 @@ fn emit_goaway(id: u32, reason: Option<&str>, message: &str) {
         crate::types::NET_EVENT_H2_GOAWAY,
         payload.to_string().as_bytes(),
     );
+}
+
+fn emit_request_drain(id: u32, request_id: u32) {
+    emit_event(id, NET_EVENT_H2_DRAIN, &request_id.to_be_bytes());
 }
 
 fn emit_request_end(id: u32, request_id: u32) {
@@ -424,10 +454,12 @@ fn handle_request(state: &Arc<SessionState>, session_id: u32, request_id: u32, t
     };
 
     let abort = AbortSignal::new();
+    let blocked = Arc::new(AtomicBool::new(false));
     let (body_tx, body_rx) = if end_stream {
         (None, None)
     } else {
-        let (tx, rx) = mpsc::unbounded_channel();
+        // 有界通道：满了就让 JS 侧 `write()` 返回 false，等 DRAIN 再继续。
+        let (tx, rx) = mpsc::channel(8);
         (Some(tx), Some(rx))
     };
     state.requests.insert(
@@ -435,6 +467,7 @@ fn handle_request(state: &Arc<SessionState>, session_id: u32, request_id: u32, t
         RequestHandle {
             body_tx,
             abort: abort.clone(),
+            blocked: blocked.clone(),
         },
     );
 
@@ -455,6 +488,7 @@ fn handle_request(state: &Arc<SessionState>, session_id: u32, request_id: u32, t
                 send_stream,
                 rx,
                 abort,
+                blocked,
             ));
         }
         None => drop(send_stream),
@@ -465,8 +499,9 @@ async fn drive_body(
     session_id: u32,
     request_id: u32,
     mut stream: SendStream<Bytes>,
-    mut rx: mpsc::UnboundedReceiver<BodyCommand>,
+    mut rx: mpsc::Receiver<BodyCommand>,
     abort: Arc<AbortSignal>,
+    blocked: Arc<AtomicBool>,
 ) {
     let mut pending: Option<Bytes> = None;
     loop {
@@ -509,7 +544,11 @@ async fn drive_body(
             continue;
         }
 
-        match rx.recv().await {
+        let command = rx.recv().await;
+        if blocked.swap(false, Ordering::SeqCst) {
+            emit_request_drain(session_id, request_id);
+        }
+        match command {
             Some(BodyCommand::Data(data)) => {
                 if !data.is_empty() {
                     pending = Some(Bytes::from(data));
@@ -668,25 +707,22 @@ async fn drive_response(
     state.requests.remove(&request_id);
 }
 
-fn handle_command(state: &Arc<SessionState>, session_id: u32, command: SessionCommand) -> bool {
+async fn handle_command(state: &Arc<SessionState>, session_id: u32, command: SessionCommand) -> bool {
     match command {
         SessionCommand::Request { request_id, json } => {
             handle_request(state, session_id, request_id, &json)
         }
         SessionCommand::Write { request_id, data } => {
-            let tx = state
-                .requests
-                .get(&request_id)
-                .and_then(|handle| handle.body_tx.clone());
-            if let Some(tx) = tx {
-                let _ = tx.send(BodyCommand::Data(data));
-            } else {
-                emit_error(
-                    session_id,
-                    Some(request_id),
-                    "ERR_HTTP2_STREAM_CLOSED",
-                    "stream is already ended or closed",
-                );
+            if let Some(handle) = state.requests.get(&request_id) {
+                if let Some(tx) = handle.body_tx.as_ref() {
+                    match tx.try_send(BodyCommand::Data(data)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            handle.blocked.store(true, Ordering::SeqCst);
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {}
+                    }
+                }
             }
         }
         SessionCommand::End { request_id } => {
@@ -695,7 +731,7 @@ fn handle_command(state: &Arc<SessionState>, session_id: u32, command: SessionCo
                 .get(&request_id)
                 .and_then(|handle| handle.body_tx.clone());
             if let Some(tx) = tx {
-                let _ = tx.send(BodyCommand::End);
+                let _ = tx.send(BodyCommand::End).await;
             }
         }
         SessionCommand::Trailers { request_id, json } => {
@@ -716,7 +752,7 @@ fn handle_command(state: &Arc<SessionState>, session_id: u32, command: SessionCo
                 .get(&request_id)
                 .and_then(|handle| handle.body_tx.clone());
             if let Some(tx) = tx {
-                let _ = tx.send(BodyCommand::Trailers(parsed));
+                let _ = tx.send(BodyCommand::Trailers(parsed)).await;
             } else {
                 emit_error(
                     session_id,
@@ -729,7 +765,7 @@ fn handle_command(state: &Arc<SessionState>, session_id: u32, command: SessionCo
         SessionCommand::Abort { request_id } => {
             if let Some(handle) = state.requests.get(&request_id) {
                 if let Some(tx) = &handle.body_tx {
-                    let _ = tx.send(BodyCommand::Abort);
+                    let _ = tx.send(BodyCommand::Abort).await;
                 }
                 handle.abort.abort();
             }
@@ -911,7 +947,7 @@ pub async fn run_session(
     emit_event(id, NET_EVENT_H2_READY, &[]);
 
     while let Some(command) = rx.recv().await {
-        if handle_command(&state, id, command) {
+        if handle_command(&state, id, command).await {
             break;
         }
     }
