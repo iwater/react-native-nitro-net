@@ -600,3 +600,79 @@ async fn first_frames_and_header_order_match_the_captured_reference() {
 
     h2_session::destroy_session(id);
 }
+
+// ---------------------------------------------------------------------------
+// Task 5：C ABI
+// ---------------------------------------------------------------------------
+
+use std::ffi::{CStr, CString};
+
+#[tokio::test]
+async fn ffi_exposes_the_h2_session_and_metadata() {
+    let _guard = init_events();
+    let port = start_h2_server().await;
+
+    let id = rust_c_net::net_create_http2_session();
+    assert!(id > 0, "feature build must allocate a session id");
+    assert!(rust_c_net::net_http2_available());
+
+    let host = CString::new("127.0.0.1").unwrap();
+    let sni = CString::new("localhost").unwrap();
+    let profile = CString::new(PROFILE_JSON).unwrap();
+    let options = CString::new(
+        json!({ "ca": [include_str!("./fixtures/https_proxy/ca.pem")] }).to_string(),
+    )
+    .unwrap();
+    unsafe {
+        rust_c_net::net_http2_connect(
+            id,
+            host.as_ptr(),
+            port as i32,
+            sni.as_ptr(),
+            profile.as_ptr(),
+            options.as_ptr(),
+            std::ptr::null(),
+        );
+    }
+    common::wait_for_event(id, common::EVENT_H2_READY, 3000)
+        .await
+        .expect("FFI connect should become ready");
+
+    let mut buf = [0i8; 256];
+    let n = unsafe { rust_c_net::net_http2_get_alpn(id, buf.as_mut_ptr(), buf.len()) };
+    assert!(n > 0);
+    assert_eq!(
+        unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(),
+        "h2"
+    );
+
+    let n = unsafe { rust_c_net::net_http2_get_protocol(id, buf.as_mut_ptr(), buf.len()) };
+    assert!(n > 0);
+    let protocol = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap().to_string();
+    assert_eq!(protocol, "TLSv1_3");
+
+    let n = unsafe { rust_c_net::net_http2_get_cipher(id, buf.as_mut_ptr(), buf.len()) };
+    assert!(n > 0);
+    assert!(!unsafe { rust_c_net::net_http2_is_session_reused(id) });
+
+    let mut cert_buf = vec![0i8; 8192];
+    let n = unsafe {
+        rust_c_net::net_http2_get_peer_certificate_json(
+            id,
+            cert_buf.as_mut_ptr(),
+            cert_buf.len(),
+        )
+    };
+    assert!(n > 0, "peer certificate JSON should be available");
+    let cert = unsafe { CStr::from_ptr(cert_buf.as_ptr()) }.to_str().unwrap();
+    assert!(cert.contains("\"subject\"") && cert.contains("CN"), "cert json: {cert}");
+
+    let json = request_json("GET", "/", true);
+    let c_json = CString::new(json).unwrap();
+    unsafe { rust_c_net::net_http2_request(id, 42, c_json.as_ptr()) };
+    common::wait_for_event(id, common::EVENT_H2_END, 3000)
+        .await
+        .expect("FFI request should complete");
+
+    rust_c_net::net_http2_destroy(id);
+}

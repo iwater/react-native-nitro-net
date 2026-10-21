@@ -1721,57 +1721,104 @@ fn parse_name(name: &X509Name) -> HashMap<String, String> {
 ///
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），
 /// 且在本函数返回前不被释放或改写 —— 违反即 UB。
+fn peer_certificate_json(der: &[u8]) -> Option<String> {
+    let (_, cert) = match parse_x509_certificate(der) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            error!("Failed to parse certificate: {:?}", e);
+            return None;
+        }
+    };
+    let fingerprint = hex::encode_upper(ring::digest::digest(
+        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        der,
+    ));
+    let fingerprint256 = hex::encode_upper(ring::digest::digest(&ring::digest::SHA256, der));
+    let info = CertInfo {
+        subject: parse_name(cert.subject()),
+        issuer: parse_name(cert.issuer()),
+        valid_from: cert.validity().not_before.to_string(),
+        valid_to: cert.validity().not_after.to_string(),
+        // 指纹串是 hex ASCII（每字节 0-9a-f），按 2 字节切分后每块必然是合法 UTF-8
+        fingerprint: fingerprint
+            .as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join(":"),
+        fingerprint256: fingerprint256
+            .as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join(":"),
+        serial_number: cert.raw_serial_as_string(),
+    };
+    serde_json::to_string(&info).ok()
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn net_get_peer_certificate_json(id: u32, buf: *mut c_char, len: usize) -> usize {
     if let Some(ctx) = SOCKET_MAP.get(&id) {
         let cert_guard = ctx.peer_cert.lock().unwrap();
         if let Some(der) = &*cert_guard {
-            match parse_x509_certificate(der) {
-                Ok((_, cert)) => {
-                    let subject = parse_name(cert.subject());
-                    let issuer = parse_name(cert.issuer());
-                    
-                    let valid_from = cert.validity().not_before.to_string();
-                    let valid_to = cert.validity().not_after.to_string();
-                    
-                    let fingerprint = hex::encode_upper(ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, der));
-                    let fingerprint256 = hex::encode_upper(ring::digest::digest(&ring::digest::SHA256, der));
-                    
-                    let serial_number = cert.raw_serial_as_string();
-
-                    let info = CertInfo {
-                        subject,
-                        issuer,
-                        valid_from,
-                        valid_to,
-                        // 指纹串是 hex ASCII（每字节 0-9a-f），按 2 字节切分后每块必然是合法 UTF-8
-                        fingerprint: fingerprint.as_bytes().chunks(2)
-                            .map(|c| std::str::from_utf8(c).unwrap())
-                            .collect::<Vec<_>>().join(":"),
-                        fingerprint256: fingerprint256.as_bytes().chunks(2)
-                            .map(|c| std::str::from_utf8(c).unwrap())
-                            .collect::<Vec<_>>().join(":"),
-                        serial_number,
-                    };
-
-                    if let Ok(json) = serde_json::to_string(&info) {
-                        let s_len = json.len();
-                        if !buf.is_null() && len > s_len {
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(json.as_ptr() as *const c_char, buf, s_len);
-                                *buf.add(s_len) = 0;
-                            }
-                        }
-                        return s_len;
+            if let Some(json) = peer_certificate_json(der) {
+                let s_len = json.len();
+                if !buf.is_null() && len > s_len {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(json.as_ptr() as *const c_char, buf, s_len);
+                        *buf.add(s_len) = 0;
                     }
                 }
-                Err(e) => {
-                    error!("Failed to parse certificate: {:?}", e);
-                }
+                return s_len;
             }
         }
     }
     0
+}
+
+/// H2 session 的叶子证书（Node 形态 JSON）；没有证书或解析失败返回 0。
+///
+/// # Safety
+///
+/// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
+#[cfg(feature = "impersonate")]
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_get_peer_certificate_json(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    let json = crate::h2_session::session_metadata(id)
+        .and_then(|metadata| metadata.peer_cert)
+        .and_then(|der| peer_certificate_json(&der));
+    write_h2_string(json, buf, len)
+}
+
+#[cfg(not(feature = "impersonate"))]
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_get_peer_certificate_json(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    let _ = (id, buf, len);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn net_http2_is_session_reused(id: u32) -> bool {
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_session::session_metadata(id)
+            .map(|metadata| metadata.session_reused)
+            .unwrap_or(false)
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = id;
+        false
+    }
 }
 
 /// # Safety
