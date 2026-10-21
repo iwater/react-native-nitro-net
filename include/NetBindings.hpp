@@ -33,6 +33,24 @@ constexpr static const int NET_EVENT_OCSP = 11;
 
 constexpr static const int NET_EVENT_BUSY = 12;
 
+constexpr static const int NET_EVENT_H2_READY = 20;
+
+constexpr static const int NET_EVENT_H2_HEADERS = 21;
+
+constexpr static const int NET_EVENT_H2_DATA = 22;
+
+constexpr static const int NET_EVENT_H2_TRAILERS = 23;
+
+constexpr static const int NET_EVENT_H2_END = 24;
+
+constexpr static const int NET_EVENT_H2_ERROR = 25;
+
+constexpr static const int NET_EVENT_H2_CLOSE = 26;
+
+constexpr static const int NET_EVENT_H2_GOAWAY = 27;
+
+constexpr static const int NET_EVENT_H2_KEYLOG = 28;
+
 extern "C" {
 
 /// # Safety
@@ -153,6 +171,35 @@ void net_connect_tls_with_profile(uint32_t id,
                                   const char *profile_json,
                                   const char *options_json,
                                   const char *proxy_json);
+
+/// H2 session 能力探测（feature 编译 + 引擎可用）。
+bool net_http2_available();
+
+/// 创建一个 H2 session 句柄；未编译 feature 时返回 0。
+uint32_t net_create_http2_session();
+
+void net_http2_destroy(uint32_t id);
+
+/// 建立 H2 session：TCP →（可选代理）→ BoringSSL → ALPN 必须是 h2 → H2 引擎。
+///
+/// # Safety
+///
+/// 指针参数须指向有效内存（字符串以 NUL 结尾），且在本函数返回前不被释放或改写。
+void net_http2_connect(uint32_t id,
+                       const char *host,
+                       int port,
+                       const char *server_name,
+                       const char *profile_json,
+                       const char *options_json,
+                       const char *proxy_json);
+
+uintptr_t net_http2_get_local_address(uint32_t id, char *buf, uintptr_t len);
+
+uintptr_t net_http2_get_local_address(uint32_t id, char *buf, uintptr_t len);
+
+uintptr_t net_http2_get_remote_address(uint32_t id, char *buf, uintptr_t len);
+
+uintptr_t net_http2_get_remote_address(uint32_t id, char *buf, uintptr_t len);
 
 /// 通过 SOCKS4/SOCKS5 代理建立 TLS 连接。
 ///
