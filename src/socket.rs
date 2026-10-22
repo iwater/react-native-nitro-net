@@ -972,7 +972,10 @@ fn record_btls_metadata(id: u32, ssl: &btls::ssl::SslRef) {
         *ctx.cipher.lock().unwrap() = cipher;
         *ctx.alpn.lock().unwrap() = alpn;
         *ctx.peer_cert.lock().unwrap() = peer_cert;
-        // btls 没有 negotiated-sigalgs / ephemeral-key 的等价 getter（M1 登记为降级项）
+        // profile 路径此处不填 sigalgs/ephemeral：btls 的安全包装没暴露对应 getter，
+        // 但底层是可取的（`SslRef::curve()`、`SSL_get_shared_sigalgs`，后者见生成的
+        // btls-sys bindings；Android 因 prefix-symbols 改名，只能经 bindings 调用）。
+        // 属「未接线」而非「上游不可能」，排期见 react-native-nitro-net/docs/m3_implementation_plan.md T3。
     }
 }
 
