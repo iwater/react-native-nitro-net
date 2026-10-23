@@ -19,7 +19,7 @@ use btls::x509::{X509VerifyError, X509};
 
 use crate::runtime::emit_event;
 use crate::socket::ProxyConfig;
-use crate::types::NET_EVENT_KEYLOG;
+use crate::types::{NET_EVENT_H2_KEYLOG, NET_EVENT_KEYLOG};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -417,11 +417,32 @@ fn add_bundled_roots(store: &mut X509StoreBuilder) -> Result<(), String> {
 }
 
 /// 构建一条 Chrome profile 的客户端 SSL 对象。握手由调用方（tokio-btls）完成。
+/// keylog 行的投递目标。**两个通道共用 `emit_event(id, ..)`，但事件号不共享一套枚举**：
+/// socket 侧是 `NET_EVENT_KEYLOG = 10`，session 侧是 `NET_EVENT_H2_KEYLOG = 28`。
+/// 用错号的表现是「JS 一行都收不到」——H2 的 keylog 就是这么静默失效的（#61）：
+/// 同一个 `id` 在两条通道上都是合法编号，发错通道只会落进 JS 的
+/// `default: unhandled session event` 分支。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeylogSink {
+    Socket,
+    Session,
+}
+
+impl KeylogSink {
+    fn event(self) -> std::os::raw::c_int {
+        match self {
+            KeylogSink::Socket => NET_EVENT_KEYLOG,
+            KeylogSink::Session => NET_EVENT_H2_KEYLOG,
+        }
+    }
+}
+
 pub fn build_ssl(
     profile: &TlsProfile,
     opts: &TlsOptions,
     server_name: &str,
     socket_id: u32,
+    keylog_sink: KeylogSink,
 ) -> Result<Ssl, String> {
     let force_http1 = opts.force_http1;
     let mut builder = SslConnector::bare_builder(SslMethod::tls()).map_err(ssl_err)?;
@@ -498,8 +519,9 @@ pub fn build_ssl(
     });
 
     if opts.keylog {
+        let keylog_event = keylog_sink.event();
         builder.set_keylog_callback(move |_ssl, line| {
-            emit_event(socket_id, NET_EVENT_KEYLOG, line.as_bytes());
+            emit_event(socket_id, keylog_event, line.as_bytes());
         });
     }
 

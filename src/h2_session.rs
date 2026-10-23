@@ -852,6 +852,9 @@ pub async fn run_session(
         &profile,
         &opts,
         proxy.as_ref(),
+        // H2 的 keylog 必须走 session 事件通道（#61）：id 相同但事件号不同，
+        // 用 socket 那套号会被 JS 当成未知事件丢掉。
+        crate::impersonate::KeylogSink::Session,
     )
     .await
     {

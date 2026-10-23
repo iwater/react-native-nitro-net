@@ -1108,6 +1108,7 @@ pub(crate) async fn establish_profile_tls(
     profile: &crate::impersonate::TlsProfile,
     opts: &crate::impersonate::TlsOptions,
     proxy: Option<&ProxyConfig>,
+    keylog_sink: crate::impersonate::KeylogSink,
 ) -> Result<ProfileTlsStream, ProfileConnectError> {
     let (connect_host, connect_port) = match proxy {
         Some(p) => (p.host().to_string(), p.port()),
@@ -1160,7 +1161,7 @@ pub(crate) async fn establish_profile_tls(
         connect_via_proxy(&mut outer, host, port, proxy.unwrap())
             .await
             .map_err(ProfileConnectError::Proxy)?;
-        let ssl = crate::impersonate::build_ssl(profile, opts, server_name, id)
+        let ssl = crate::impersonate::build_ssl(profile, opts, server_name, id, keylog_sink)
             .map_err(ProfileConnectError::Build)?;
         let inner = btls_profile_handshake(ssl, outer).await?;
         return Ok(ProfileTlsStream::OverRustls(inner));
@@ -1172,7 +1173,7 @@ pub(crate) async fn establish_profile_tls(
             .await
             .map_err(ProfileConnectError::Proxy)?;
     }
-    let ssl = crate::impersonate::build_ssl(profile, opts, server_name, id)
+    let ssl = crate::impersonate::build_ssl(profile, opts, server_name, id, keylog_sink)
         .map_err(ProfileConnectError::Build)?;
     Ok(ProfileTlsStream::Direct(
         btls_profile_handshake(ssl, tcp).await?,
@@ -1218,6 +1219,8 @@ pub async fn handle_tls_socket_connection_with_profile(
             &profile,
             &attempt_opts,
             proxy.as_ref(),
+            // H1 这一支发的是 socket 事件通道的 keylog 号
+            crate::impersonate::KeylogSink::Socket,
         )
         .await
         {
