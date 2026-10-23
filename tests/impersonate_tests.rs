@@ -449,3 +449,51 @@ async fn client_hello_matches_the_captured_chrome_reference() {
     );
     assert!(hello.ext.contains_key(&0xfe0d), "ECH grease must be present");
 }
+
+
+/// T1：profile（btls）连接上的 socket 选项必须真的落到 TCP 上。
+///
+/// 之前 `NetWriteHalf::BtlsClient` 走 `tokio::io::split`，`WriteHalf` 拿不到底层
+/// `TcpStream` ⇒ `with_tcp_stream()` 返回 None ⇒ `setNoDelay`/`setKeepAlive`/`set_linger`
+/// 在 impersonated 连接上**静默失效**（reset 退化成优雅关闭）。
+/// 现在改用 `SharedBtlsStream`（`SslStream::get_ref()` 可穿透），判据是：**在这一层
+/// 设了之后立刻读回**，三个值都必须变。
+#[tokio::test]
+async fn btls_write_half_reaches_the_tcp_stream() {
+    use rust_c_net::stream::NetStream;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept = tokio::spawn(async move { listener.accept().await });
+
+    let profile = parse_profile(PROFILE_JSON).unwrap();
+    let opts = parse_options(None).unwrap();
+    let ssl = build_ssl(&profile, &opts, "localhost", 1, rust_c_net::impersonate::KeylogSink::Socket)
+        .unwrap();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    // 不需要完成握手：只验证 split 之后写半边仍能拿到底层 TCP 并作用选项。
+    let stream = tokio_btls::SslStream::new(ssl, tcp).unwrap();
+    let (_read, write) = NetStream::BtlsClient(stream).into_split();
+
+    let observed = write.with_tcp_stream(|tcp| {
+        tcp.set_nodelay(true).unwrap();
+        let sock = socket2::SockRef::from(tcp);
+        let nodelay = sock.nodelay().unwrap();
+        sock.set_keepalive(true).unwrap();
+        let keepalive = sock.keepalive().unwrap();
+        sock.set_linger(Some(std::time::Duration::from_secs(0))).unwrap();
+        let linger = sock.linger().unwrap();
+        (nodelay, keepalive, linger)
+    });
+
+    let (nodelay, keepalive, linger) =
+        observed.expect("btls 变体的 with_tcp_stream 不能再返回 None");
+    assert!(nodelay, "set_nodelay 之后 getsockopt(TCP_NODELAY) 必须为真");
+    assert!(keepalive, "set_keepalive 之后 getsockopt(SO_KEEPALIVE) 必须为真");
+    assert_eq!(
+        linger,
+        Some(std::time::Duration::from_secs(0)),
+        "set_linger(0) 之后 getsockopt(SO_LINGER) 必须读回 0（reset 依赖它）"
+    );
+    accept.abort();
+}

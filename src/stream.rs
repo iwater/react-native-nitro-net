@@ -85,6 +85,84 @@ pub type BtlsClientStream = tokio_btls::SslStream<TcpStream>;
 #[cfg(feature = "impersonate")]
 pub type BtlsNestedClientStream = tokio_btls::SslStream<ClientTlsStream<TcpStream>>;
 
+/// btls（impersonate）客户端的共享包装，与 `SharedClientTlsStream` 同构。
+///
+/// 为什么不用 `tokio::io::split`：tokio 的 `WriteHalf` **没有 `get_ref()`**，
+/// 而 `setNoDelay`/`setKeepAlive`/`set_linger` 必须作用在底层 `TcpStream` 上 ——
+/// profile 连接上这三项此前一直静默失效（T1）。`tokio_btls::SslStream::get_ref()`
+/// 能拿到 TCP，所以这里换成 `Arc<Mutex<SslStream>>`（读写串行化，与 rustls 的
+/// Shared 变体同一套设计；btls 在 H1 上本来就是单写单读，锁竞争不是瓶颈）。
+#[cfg(feature = "impersonate")]
+pub struct SharedBtlsStream<IO> {
+    inner: Arc<Mutex<tokio_btls::SslStream<IO>>>,
+}
+
+#[cfg(feature = "impersonate")]
+impl<IO> Clone for SharedBtlsStream<IO> {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+#[cfg(feature = "impersonate")]
+impl<IO> SharedBtlsStream<IO> {
+    pub fn new(stream: tokio_btls::SslStream<IO>) -> Self {
+        Self { inner: Arc::new(Mutex::new(stream)) }
+    }
+}
+
+#[cfg(feature = "impersonate")]
+impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for SharedBtlsStream<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::other("Poisoned mutex"))?;
+        Pin::new(&mut *guard).poll_read(cx, buf)
+    }
+}
+
+#[cfg(feature = "impersonate")]
+impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SharedBtlsStream<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::other("Poisoned mutex"))?;
+        Pin::new(&mut *guard).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::other("Poisoned mutex"))?;
+        Pin::new(&mut *guard).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut guard = self.inner.lock().map_err(|_| std::io::Error::other("Poisoned mutex"))?;
+        Pin::new(&mut *guard).poll_shutdown(cx)
+    }
+}
+
+#[cfg(feature = "impersonate")]
+impl SharedBtlsStream<TcpStream> {
+    /// 直连的 impersonated 连接：`SslStream::get_ref()` 就是 TCP。
+    pub fn with_tcp_stream<R>(&self, f: impl FnOnce(&TcpStream) -> R) -> Option<R> {
+        let guard = self.inner.lock().ok()?;
+        Some(f(guard.get_ref()))
+    }
+}
+
+#[cfg(feature = "impersonate")]
+impl SharedBtlsStream<ClientTlsStream<TcpStream>> {
+    /// impersonate + https 代理：穿透两层（btls over rustls）拿到最初的 TCP。
+    pub fn with_tcp_stream<R>(&self, f: impl FnOnce(&TcpStream) -> R) -> Option<R> {
+        let guard = self.inner.lock().ok()?;
+        Some(f(guard.get_ref().get_ref().0))
+    }
+}
+
 impl SharedClientTlsStream<NestedTlsIo> {
     pub fn local_addr(&self) -> String {
         let guard = self.inner.lock().ok();
@@ -253,21 +331,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SharedServerTlsStream<IO
 
 pub enum NetReadHalf {
     Tcp(tokio::net::tcp::OwnedReadHalf),
-    TlsClient(tokio::io::ReadHalf<ClientTlsStream<TcpStream>>),
-    TlsServer(tokio::io::ReadHalf<ServerTlsStream<TcpStream>>),
     SharedTlsClient(SharedClientTlsStream<TcpStream>),
     SharedTlsClientOverTls(SharedNestedTlsStream),
     SharedTlsServer(SharedServerTlsStream<TcpStream>),
     #[cfg(feature = "impersonate")]
-    BtlsClient(tokio::io::ReadHalf<BtlsClientStream>),
+    BtlsClient(SharedBtlsStream<TcpStream>),
     #[cfg(feature = "impersonate")]
-    BtlsClientOverTls(tokio::io::ReadHalf<BtlsNestedClientStream>),
+    BtlsClientOverTls(SharedBtlsStream<ClientTlsStream<TcpStream>>),
     #[cfg(unix)]
     Unix(tokio::net::unix::OwnedReadHalf),
     #[cfg(unix)]
-    TlsClientUnix(tokio::io::ReadHalf<ClientTlsStream<UnixStream>>),
     #[cfg(unix)]
-    TlsServerUnix(tokio::io::ReadHalf<ServerTlsStream<UnixStream>>),
     #[cfg(unix)]
     SharedTlsClientUnix(SharedClientTlsStream<UnixStream>),
     #[cfg(unix)]
@@ -282,8 +356,6 @@ impl AsyncRead for NetReadHalf {
     ) -> Poll<std::io::Result<()>> {
         match &mut *self {
             NetReadHalf::Tcp(r) => Pin::new(r).poll_read(cx, buf),
-            NetReadHalf::TlsClient(r) => Pin::new(r).poll_read(cx, buf),
-            NetReadHalf::TlsServer(r) => Pin::new(r).poll_read(cx, buf),
             NetReadHalf::SharedTlsClient(r) => Pin::new(r).poll_read(cx, buf),
             NetReadHalf::SharedTlsClientOverTls(r) => Pin::new(r).poll_read(cx, buf),
             #[cfg(feature = "impersonate")]
@@ -294,9 +366,7 @@ impl AsyncRead for NetReadHalf {
             #[cfg(unix)]
             NetReadHalf::Unix(r) => Pin::new(r).poll_read(cx, buf),
             #[cfg(unix)]
-            NetReadHalf::TlsClientUnix(r) => Pin::new(r).poll_read(cx, buf),
             #[cfg(unix)]
-            NetReadHalf::TlsServerUnix(r) => Pin::new(r).poll_read(cx, buf),
             #[cfg(unix)]
             NetReadHalf::SharedTlsClientUnix(r) => Pin::new(r).poll_read(cx, buf),
             #[cfg(unix)]
@@ -311,21 +381,17 @@ impl AsyncRead for NetReadHalf {
 
 pub enum NetWriteHalf {
     Tcp(tokio::net::tcp::OwnedWriteHalf),
-    TlsClient(tokio::io::WriteHalf<ClientTlsStream<TcpStream>>),
-    TlsServer(tokio::io::WriteHalf<ServerTlsStream<TcpStream>>),
     SharedTlsClient(SharedClientTlsStream<TcpStream>),
     SharedTlsClientOverTls(SharedNestedTlsStream),
     SharedTlsServer(SharedServerTlsStream<TcpStream>),
     #[cfg(feature = "impersonate")]
-    BtlsClient(tokio::io::WriteHalf<BtlsClientStream>),
+    BtlsClient(SharedBtlsStream<TcpStream>),
     #[cfg(feature = "impersonate")]
-    BtlsClientOverTls(tokio::io::WriteHalf<BtlsNestedClientStream>),
+    BtlsClientOverTls(SharedBtlsStream<ClientTlsStream<TcpStream>>),
     #[cfg(unix)]
     Unix(tokio::net::unix::OwnedWriteHalf),
     #[cfg(unix)]
-    TlsClientUnix(tokio::io::WriteHalf<ClientTlsStream<UnixStream>>),
     #[cfg(unix)]
-    TlsServerUnix(tokio::io::WriteHalf<ServerTlsStream<UnixStream>>),
     #[cfg(unix)]
     SharedTlsClientUnix(SharedClientTlsStream<UnixStream>),
     #[cfg(unix)]
@@ -340,8 +406,6 @@ impl AsyncWrite for NetWriteHalf {
     ) -> Poll<std::io::Result<usize>> {
         match &mut *self {
             NetWriteHalf::Tcp(w) => Pin::new(w).poll_write(cx, buf),
-            NetWriteHalf::TlsClient(w) => Pin::new(w).poll_write(cx, buf),
-            NetWriteHalf::TlsServer(w) => Pin::new(w).poll_write(cx, buf),
             NetWriteHalf::SharedTlsClient(w) => Pin::new(w).poll_write(cx, buf),
             NetWriteHalf::SharedTlsClientOverTls(w) => Pin::new(w).poll_write(cx, buf),
             #[cfg(feature = "impersonate")]
@@ -352,9 +416,7 @@ impl AsyncWrite for NetWriteHalf {
             #[cfg(unix)]
             NetWriteHalf::Unix(w) => Pin::new(w).poll_write(cx, buf),
             #[cfg(unix)]
-            NetWriteHalf::TlsClientUnix(w) => Pin::new(w).poll_write(cx, buf),
             #[cfg(unix)]
-            NetWriteHalf::TlsServerUnix(w) => Pin::new(w).poll_write(cx, buf),
             #[cfg(unix)]
             NetWriteHalf::SharedTlsClientUnix(w) => Pin::new(w).poll_write(cx, buf),
             #[cfg(unix)]
@@ -365,8 +427,6 @@ impl AsyncWrite for NetWriteHalf {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match &mut *self {
             NetWriteHalf::Tcp(w) => Pin::new(w).poll_flush(cx),
-            NetWriteHalf::TlsClient(w) => Pin::new(w).poll_flush(cx),
-            NetWriteHalf::TlsServer(w) => Pin::new(w).poll_flush(cx),
             NetWriteHalf::SharedTlsClient(w) => Pin::new(w).poll_flush(cx),
             NetWriteHalf::SharedTlsClientOverTls(w) => Pin::new(w).poll_flush(cx),
             #[cfg(feature = "impersonate")]
@@ -377,9 +437,7 @@ impl AsyncWrite for NetWriteHalf {
             #[cfg(unix)]
             NetWriteHalf::Unix(w) => Pin::new(w).poll_flush(cx),
             #[cfg(unix)]
-            NetWriteHalf::TlsClientUnix(w) => Pin::new(w).poll_flush(cx),
             #[cfg(unix)]
-            NetWriteHalf::TlsServerUnix(w) => Pin::new(w).poll_flush(cx),
             #[cfg(unix)]
             NetWriteHalf::SharedTlsClientUnix(w) => Pin::new(w).poll_flush(cx),
             #[cfg(unix)]
@@ -390,8 +448,6 @@ impl AsyncWrite for NetWriteHalf {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match &mut *self {
             NetWriteHalf::Tcp(w) => Pin::new(w).poll_shutdown(cx),
-            NetWriteHalf::TlsClient(w) => Pin::new(w).poll_shutdown(cx),
-            NetWriteHalf::TlsServer(w) => Pin::new(w).poll_shutdown(cx),
             NetWriteHalf::SharedTlsClient(w) => Pin::new(w).poll_shutdown(cx),
             NetWriteHalf::SharedTlsClientOverTls(w) => Pin::new(w).poll_shutdown(cx),
             #[cfg(feature = "impersonate")]
@@ -402,9 +458,7 @@ impl AsyncWrite for NetWriteHalf {
             #[cfg(unix)]
             NetWriteHalf::Unix(w) => Pin::new(w).poll_shutdown(cx),
             #[cfg(unix)]
-            NetWriteHalf::TlsClientUnix(w) => Pin::new(w).poll_shutdown(cx),
             #[cfg(unix)]
-            NetWriteHalf::TlsServerUnix(w) => Pin::new(w).poll_shutdown(cx),
             #[cfg(unix)]
             NetWriteHalf::SharedTlsClientUnix(w) => Pin::new(w).poll_shutdown(cx),
             #[cfg(unix)]
@@ -426,13 +480,18 @@ impl NetWriteHalf {
             NetWriteHalf::SharedTlsClient(s) => s.with_tcp_stream(f),
             NetWriteHalf::SharedTlsClientOverTls(s) => s.with_tcp_stream(f),
             #[cfg(feature = "impersonate")]
-            // tokio 的 WriteHalf 没有 get_ref；impersonated 连接上的
-            // setNoDelay/keepalive 暂不生效（M1 登记）
-            NetWriteHalf::BtlsClient(_) => None,
+            NetWriteHalf::BtlsClient(s) => s.with_tcp_stream(f),
             #[cfg(feature = "impersonate")]
-            NetWriteHalf::BtlsClientOverTls(_) => None,
+            NetWriteHalf::BtlsClientOverTls(s) => s.with_tcp_stream(f),
             NetWriteHalf::SharedTlsServer(s) => s.with_tcp_stream(f),
-            _ => None,
+            // 非 TCP 承载（unix domain）返回 None。这里**不留 `_` 兜底**：
+            // 将来新增任何承载变体都必须在这里显式表态，别让「忘记接线」变成静默 no-op（T1）。
+            #[cfg(unix)]
+            NetWriteHalf::Unix(_) => None,
+            #[cfg(unix)]
+            NetWriteHalf::SharedTlsClientUnix(_) => None,
+            #[cfg(unix)]
+            NetWriteHalf::SharedTlsServerUnix(_) => None,
         }
     }
 }
@@ -443,8 +502,6 @@ impl NetWriteHalf {
 
 pub enum NetStream {
     Tcp(TcpStream),
-    TlsClient(ClientTlsStream<TcpStream>),
-    TlsServer(ServerTlsStream<TcpStream>),
     SharedTlsClient(SharedClientTlsStream<TcpStream>),
     /// https 代理：TLS#2（源站）套在 TLS#1（代理）上
     SharedTlsClientOverTls(SharedNestedTlsStream),
@@ -458,9 +515,7 @@ pub enum NetStream {
     #[cfg(unix)]
     Unix(UnixStream),
     #[cfg(unix)]
-    TlsClientUnix(ClientTlsStream<UnixStream>),
     #[cfg(unix)]
-    TlsServerUnix(ServerTlsStream<UnixStream>),
     #[cfg(unix)]
     SharedTlsClientUnix(SharedClientTlsStream<UnixStream>),
     #[cfg(unix)]
@@ -471,18 +526,6 @@ impl NetStream {
     pub fn local_addr(&self) -> String {
         match self {
             NetStream::Tcp(s) => s.local_addr().map(|a| a.to_string()).unwrap_or_default(),
-            NetStream::TlsClient(s) => s
-                .get_ref()
-                .0
-                .local_addr()
-                .map(|a| a.to_string())
-                .unwrap_or_default(),
-            NetStream::TlsServer(s) => s
-                .get_ref()
-                .0
-                .local_addr()
-                .map(|a| a.to_string())
-                .unwrap_or_default(),
             NetStream::SharedTlsClient(s) => s.local_addr(),
             NetStream::SharedTlsClientOverTls(s) => s.local_addr(),
             #[cfg(feature = "impersonate")]
@@ -506,19 +549,7 @@ impl NetStream {
                 .map(|a| format!("{:?}", a))
                 .unwrap_or_default(),
             #[cfg(unix)]
-            NetStream::TlsClientUnix(s) => s
-                .get_ref()
-                .0
-                .local_addr()
-                .map(|a| format!("{:?}", a))
-                .unwrap_or_default(),
             #[cfg(unix)]
-            NetStream::TlsServerUnix(s) => s
-                .get_ref()
-                .0
-                .local_addr()
-                .map(|a| format!("{:?}", a))
-                .unwrap_or_default(),
             #[cfg(unix)]
             NetStream::SharedTlsClientUnix(s) => s.local_addr(),
             #[cfg(unix)]
@@ -529,18 +560,6 @@ impl NetStream {
     pub fn peer_addr(&self) -> String {
         match self {
             NetStream::Tcp(s) => s.peer_addr().map(|a| a.to_string()).unwrap_or_default(),
-            NetStream::TlsClient(s) => s
-                .get_ref()
-                .0
-                .peer_addr()
-                .map(|a| a.to_string())
-                .unwrap_or_default(),
-            NetStream::TlsServer(s) => s
-                .get_ref()
-                .0
-                .peer_addr()
-                .map(|a| a.to_string())
-                .unwrap_or_default(),
             NetStream::SharedTlsClient(s) => s.peer_addr(),
             NetStream::SharedTlsClientOverTls(s) => s.peer_addr(),
             #[cfg(feature = "impersonate")]
@@ -564,19 +583,7 @@ impl NetStream {
                 .map(|a| format!("{:?}", a))
                 .unwrap_or_default(),
             #[cfg(unix)]
-            NetStream::TlsClientUnix(s) => s
-                .get_ref()
-                .0
-                .peer_addr()
-                .map(|a| format!("{:?}", a))
-                .unwrap_or_default(),
             #[cfg(unix)]
-            NetStream::TlsServerUnix(s) => s
-                .get_ref()
-                .0
-                .peer_addr()
-                .map(|a| format!("{:?}", a))
-                .unwrap_or_default(),
             #[cfg(unix)]
             NetStream::SharedTlsClientUnix(s) => s.peer_addr(),
             #[cfg(unix)]
@@ -590,14 +597,6 @@ impl NetStream {
                 let (r, w) = s.into_split();
                 (NetReadHalf::Tcp(r), NetWriteHalf::Tcp(w))
             }
-            NetStream::TlsClient(s) => {
-                let (r, w) = tokio::io::split(s);
-                (NetReadHalf::TlsClient(r), NetWriteHalf::TlsClient(w))
-            }
-            NetStream::TlsServer(s) => {
-                let (r, w) = tokio::io::split(s);
-                (NetReadHalf::TlsServer(r), NetWriteHalf::TlsServer(w))
-            }
             NetStream::SharedTlsClient(s) => {
                 (NetReadHalf::SharedTlsClient(s.clone()), NetWriteHalf::SharedTlsClient(s))
             }
@@ -607,15 +606,15 @@ impl NetStream {
             ),
             #[cfg(feature = "impersonate")]
             NetStream::BtlsClient(s) => {
-                let (r, w) = tokio::io::split(s);
-                (NetReadHalf::BtlsClient(r), NetWriteHalf::BtlsClient(w))
+                let shared = SharedBtlsStream::new(s);
+                (NetReadHalf::BtlsClient(shared.clone()), NetWriteHalf::BtlsClient(shared))
             }
             #[cfg(feature = "impersonate")]
             NetStream::BtlsClientOverTls(s) => {
-                let (r, w) = tokio::io::split(s);
+                let shared = SharedBtlsStream::new(s);
                 (
-                    NetReadHalf::BtlsClientOverTls(r),
-                    NetWriteHalf::BtlsClientOverTls(w),
+                    NetReadHalf::BtlsClientOverTls(shared.clone()),
+                    NetWriteHalf::BtlsClientOverTls(shared),
                 )
             }
             NetStream::SharedTlsServer(s) => {
@@ -627,15 +626,7 @@ impl NetStream {
                 (NetReadHalf::Unix(r), NetWriteHalf::Unix(w))
             }
             #[cfg(unix)]
-            NetStream::TlsClientUnix(s) => {
-                let (r, w) = tokio::io::split(s);
-                (NetReadHalf::TlsClientUnix(r), NetWriteHalf::TlsClientUnix(w))
-            }
             #[cfg(unix)]
-            NetStream::TlsServerUnix(s) => {
-                let (r, w) = tokio::io::split(s);
-                (NetReadHalf::TlsServerUnix(r), NetWriteHalf::TlsServerUnix(w))
-            }
             #[cfg(unix)]
             NetStream::SharedTlsClientUnix(s) => {
                 (NetReadHalf::SharedTlsClientUnix(s.clone()), NetWriteHalf::SharedTlsClientUnix(s))
