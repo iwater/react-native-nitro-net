@@ -537,7 +537,7 @@ async fn capture_verified_chain(
     ca: Option<&str>,
     reject_unauthorized: bool,
 ) -> (Option<Vec<Vec<u8>>>, Option<(i32, u32)>) {
-    use rust_c_net::impersonate::{KeylogSink, VerificationSink};
+    use rust_c_net::impersonate::{KeylogSink, TlsCaptureSink};
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
 
@@ -549,7 +549,7 @@ async fn capture_verified_chain(
     if let Some(ca) = ca {
         opts.ca = vec![ca.to_string()];
     }
-    let sink: VerificationSink = Arc::new(Mutex::new(Default::default()));
+    let sink: TlsCaptureSink = Arc::new(Mutex::new(Default::default()));
     let ssl = build_ssl(
         &profile,
         &opts,
@@ -609,18 +609,20 @@ async fn verified_chain_includes_the_trust_store_root() {
 
     // node/OpenSSL 的最终码会把「叶层 20」收敛成 21（实测 openssl s_client）；
     // 链上更高层的 20 保持原样。这条是 `authorizationError` / H2 错误码的共同判据。
-    use rust_c_net::impersonate::{map_verify_failure, VerificationCapture};
-    let leaf_level = VerificationCapture {
+    use rust_c_net::impersonate::{map_verify_failure, TlsCapture};
+    let leaf_level = TlsCapture {
         chain: None,
         failure: Some((X509VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY, 0)),
+        ..Default::default()
     };
     assert_eq!(
         map_verify_failure(&leaf_level),
         Some("UNABLE_TO_VERIFY_LEAF_SIGNATURE")
     );
-    let higher_level = VerificationCapture {
+    let higher_level = TlsCapture {
         chain: None,
         failure: Some((X509VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY, 1)),
+        ..Default::default()
     };
     assert_eq!(
         map_verify_failure(&higher_level),
@@ -633,14 +635,14 @@ async fn verified_chain_includes_the_trust_store_root() {
 /// 本应失败的连接放行 —— 这是比链形状更严重的假绿。
 #[tokio::test]
 async fn rejected_verification_still_aborts_the_handshake() {
-    use rust_c_net::impersonate::{map_verify_failure, KeylogSink, VerificationSink};
+    use rust_c_net::impersonate::{map_verify_failure, KeylogSink, TlsCaptureSink};
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
 
     let (port, server) = spawn_leaf_server().await;
     let profile = parse_profile(PROFILE_JSON).unwrap();
     let opts = parse_options(None).unwrap(); // 默认 reject_unauthorized=true，且不带 ca
-    let sink: VerificationSink = Arc::new(Mutex::new(Default::default()));
+    let sink: TlsCaptureSink = Arc::new(Mutex::new(Default::default()));
     let ssl = build_ssl(
         &profile,
         &opts,
@@ -673,4 +675,138 @@ async fn rejected_verification_still_aborts_the_handshake() {
     drop(capture);
     drop(client);
     let _ = server.await;
+}
+
+/// T2 门禁：btls 的客户端会话复用必须跨上下文可用，且能经 DER 字节往返。
+///
+/// 我们的拓扑是每条连接 `build_ssl` 一个新上下文；JS 的 `getSession()/setSession()`
+/// 还要经过字节往返。服务端同时用 `HandshakeKind::Resumed` 做独立对照，避免只信
+/// 客户端的 `session_reused()` 自证。
+///
+/// 关键前提（实测踩过两次）：rustls 服务端默认 ticketer 是 `NeverProducesTickets`，
+/// 必须显式装 `rustls::crypto::ring::Ticketer`；BoringSSL 客户端默认缓存模式是 SERVER，
+/// 必须设 `SslSessionCacheMode::CLIENT`，否则 TLS1.3 票据既不回调也不入缓存。
+#[tokio::test]
+async fn session_reuse_works_across_contexts_and_der() {
+    use btls::ssl::SslSession;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut LEAF_PEM.as_bytes())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let key: PrivateKeyDer<'static> =
+        rustls_pemfile::private_key(&mut LEAF_KEY.as_bytes()).unwrap().unwrap();
+    let mut server_config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+    server_config.send_tls13_tickets = 4;
+    // rustls 的默认 ticketer 是 NeverProducesTickets ⇒ 不发票据、根本谈不上复用。
+    server_config.ticketer = rustls::crypto::ring::Ticketer::new().unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let resumed = Arc::new(AtomicUsize::new(0));
+    let resumed_srv = resumed.clone();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else { break };
+            let acceptor = acceptor.clone();
+            let resumed = resumed_srv.clone();
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(tcp).await else { return };
+                if stream.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed) {
+                    resumed.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut buf = [0u8; 1];
+                if stream.read_exact(&mut buf).await.is_ok() {
+                    let _ = stream.write_all(b"ok").await;
+                    let _ = stream.flush().await;
+                }
+                // 保持连接，让 TLS1.3 的 NewSessionTicket 到达客户端
+                let _ = stream.read(&mut buf).await;
+            });
+        }
+    });
+
+    async fn once(
+        port: u16,
+        session: Option<&SslSession>,
+        via_der: bool,
+    ) -> (bool, Option<SslSession>, bool) {
+        let profile = parse_profile(PROFILE_JSON).unwrap();
+        let mut opts = parse_options(None).unwrap();
+        opts.ca = vec![CA_PEM.to_string()];
+        let sink: rust_c_net::impersonate::TlsCaptureSink =
+            Arc::new(Mutex::new(Default::default()));
+        let sink_out = sink.clone();
+        let mut ssl = build_ssl(
+            &profile,
+            &opts,
+            "localhost",
+            1,
+            rust_c_net::impersonate::KeylogSink::Socket,
+            Some(sink),
+        )
+        .unwrap();
+        let mut injected = false;
+        if let Some(sess) = session {
+            let to_set = if via_der {
+                let der = sess.to_der().unwrap();
+                SslSession::from_bytes(&der, ssl.ssl_context()).unwrap()
+            } else {
+                sess.clone()
+            };
+            unsafe { ssl.set_session(&to_set) }.unwrap();
+            injected = true;
+        }
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut stream = tokio_btls::SslStream::new(ssl, tcp).unwrap();
+        Pin::new(&mut stream).connect().await.unwrap();
+        stream.write_all(b"x").await.unwrap();
+        let mut buf = [0u8; 2];
+        let _ = stream.read_exact(&mut buf).await;
+        let reused = stream.ssl().session_reused();
+        // TLS1.3 票据可能在握手后才到；再等一小会儿让 SSL_read 处理完
+        let mut extra = [0u8; 1];
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            stream.read(&mut extra),
+        )
+        .await;
+        let next = sink_out.lock().unwrap().session.clone();
+        (reused, next, injected)
+    }
+
+    let (reused1, session1, _) = once(port, None, false).await;
+    assert!(!reused1, "第一条连接不可能复用");
+    let session1 = session1.expect("首次握手必须经 new-session 回调拿到 session");
+    assert_eq!(
+        session1.protocol_version(),
+        btls::ssl::SslVersion::TLS1_3,
+        "本判据针对 Chrome profile 默认的 TLS 1.3"
+    );
+    let der = session1.to_der().expect("session 必须可 DER 序列化");
+    assert!(der.len() > 500, "session DER 太小，票据可能没到: {} bytes", der.len());
+
+    let (reused_raw, _, injected_raw) = once(port, Some(&session1), false).await;
+    assert!(injected_raw);
+    assert!(reused_raw, "同一 SslSession 跨新上下文注入必须被接受并复用");
+
+    let (reused_der, _, injected_der) = once(port, Some(&session1), true).await;
+    assert!(injected_der);
+    assert!(reused_der, "DER 往返后的 session 也必须能复用（JS getSession/setSession 的形态）");
+
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        resumed.load(Ordering::SeqCst),
+        2,
+        "服务端必须独立看到两次 Resumed（客户端 session_reused 的自证不算）"
+    );
+    server.abort();
 }

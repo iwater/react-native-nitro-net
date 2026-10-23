@@ -13,7 +13,7 @@ use btls::pkey::PKey;
 use btls::pkcs12::Pkcs12;
 use btls::ssl::{
     CertificateCompressionAlgorithm, CertificateCompressor, Ssl, SslConnector, SslMethod,
-    SslVerifyMode,
+    SslSession, SslSessionCacheMode, SslVerifyMode,
 };
 use btls::x509::store::X509StoreBuilder;
 use btls::x509::{X509VerifyError, X509};
@@ -366,7 +366,7 @@ pub fn map_verify_error(result: X509VerifyError) -> &'static str {
 /// BoringSSL 在「叶的签发者找不到」时只报 20；OpenSSL/node 会把它收敛成最终的 21
 /// （实测 `openssl s_client`：先打印 num=20，最后 `Verify return code: 21`）。
 /// 深度 0 = 失败发生在叶层；链上更高层失败（如中间证书缺签发者）OpenSSL 保持 20。
-pub fn map_verify_failure(capture: &VerificationCapture) -> Option<&'static str> {
+pub fn map_verify_failure(capture: &TlsCapture) -> Option<&'static str> {
     let (error, depth) = capture.failure?;
     if error == X509VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY && depth == 0 {
         Some("UNABLE_TO_VERIFY_LEAF_SIGNATURE")
@@ -456,19 +456,25 @@ impl KeylogSink {
     }
 }
 
-/// 握手期间捕获的校验结果：验证成功时是已验证链（DER，叶在前）；失败时是错误码 + 深度。
+/// 握手期间捕获的 TLS 结果：验证成功时是已验证链（DER，叶在前）；失败时是错误码 + 深度；
+/// `session` 是 BoringSSL 通过 new-session 回调交付的**票据 session**。
 ///
 /// 为什么还要深度：BoringSSL 对「叶的签发者找不到」只报 20
 /// （UNABLE_TO_GET_ISSUER_CERT_LOCALLY），而 node/OpenSSL 的**最终**码是 21
 /// （UNABLE_TO_VERIFY_LEAF_SIGNATURE，实测 `openssl s_client` 先打印 20 再以 21 收尾）；
 /// 链上更高层失败时 OpenSSL 保持 20。深度是这个区分的唯一可靠依据。
+///
+/// 为什么 session 不能从 `SSL_get_session` 拿：TLS 1.3 的 NewSessionTicket 到达后，
+/// BoringSSL 只把新 session 交给 `new_session_cb`，不写回 `SSL_get_session`
+/// （`tls13_client.cc::tls13_process_new_session_ticket`），所以必须装回调捕获。
 #[derive(Default)]
-pub struct VerificationCapture {
+pub struct TlsCapture {
     pub chain: Option<Vec<Vec<u8>>>,
     pub failure: Option<(X509VerifyError, u32)>,
+    pub session: Option<SslSession>,
 }
 
-pub type VerificationSink = Arc<Mutex<VerificationCapture>>;
+pub type TlsCaptureSink = Arc<Mutex<TlsCapture>>;
 
 pub fn build_ssl(
     profile: &TlsProfile,
@@ -476,7 +482,7 @@ pub fn build_ssl(
     server_name: &str,
     socket_id: u32,
     keylog_sink: KeylogSink,
-    verification: Option<VerificationSink>,
+    verification: Option<TlsCaptureSink>,
 ) -> Result<Ssl, String> {
     let force_http1 = opts.force_http1;
     let mut builder = SslConnector::bare_builder(SslMethod::tls()).map_err(ssl_err)?;
@@ -546,6 +552,13 @@ pub fn build_ssl(
     }
 
     builder.set_cert_store(store.build());
+    // BoringSSL 客户端的默认缓存模式是 SERVER（`internal.h` 的 `session_cache_mode` 初值），
+    // 于是 TLS1.3 的 NewSessionTicket 既不回调也不入缓存 —— node 的 getSession/isSessionReused
+    // 语义要求客户端模式。NO_INTERNAL：不要一份我们无法管理的进程内缓存，session 只经
+    // new-session 回调交给上层。
+    builder.set_session_cache_mode(
+        SslSessionCacheMode::CLIENT | SslSessionCacheMode::NO_INTERNAL,
+    );
     builder.set_verify(if opts.reject_unauthorized {
         SslVerifyMode::PEER
     } else {
@@ -560,6 +573,7 @@ pub fn build_ssl(
     // BoringSSL 在 SSL_VERIFY_NONE 下**也会**调用这个回调（verify_ret <= 0 只是非致命，
     // 见 ssl_x509.cc 的 session_verify_cert_chain），所以 rejectUnauthorized:false 时同样
     // 能补齐根。返回值必须等于默认实现的结果，否则会改变握手失败语义。
+    let session_sink = verification.clone();
     if let Some(sink) = verification {
         builder.set_cert_verify_callback(move |ctx| {
             let verified = ctx.verify_cert().unwrap_or(false);
@@ -581,6 +595,14 @@ pub fn build_ssl(
                 capture.failure = Some((error, ctx.error_depth()));
             }
             verified
+        });
+    }
+
+    if let Some(sink) = session_sink {
+        builder.set_new_session_callback(move |_, session| {
+            if let Ok(mut capture) = sink.lock() {
+                capture.session = Some(session);
+            }
         });
     }
 
