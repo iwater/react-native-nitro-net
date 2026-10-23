@@ -192,6 +192,7 @@ pub extern "C" fn net_create_socket() -> u32 {
         is_session_reused: Arc::new(Mutex::new(false)),
         sni: Arc::new(Mutex::new(None)),
         last_session: Arc::new(Mutex::new(None)),
+        pending_session: Arc::new(Mutex::new(None)),
         keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ephemeral_key_info: Arc::new(Mutex::new(None)),
         shared_sigalgs: Arc::new(Mutex::new(None)),
@@ -2323,6 +2324,7 @@ pub unsafe extern "C" fn net_connect_unix(id: u32, path: *const c_char) {
         is_session_reused: Arc::new(Mutex::new(false)),
         sni: Arc::new(Mutex::new(None)),
         last_session: Arc::new(Mutex::new(None)),
+        pending_session: Arc::new(Mutex::new(None)),
         keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ephemeral_key_info: Arc::new(Mutex::new(None)),
         shared_sigalgs: Arc::new(Mutex::new(None)),
@@ -2387,6 +2389,7 @@ pub unsafe extern "C" fn net_connect_unix_tls(
         is_session_reused: Arc::new(Mutex::new(false)),
         sni: Arc::new(Mutex::new(Some(sni_str.clone()))),
         last_session: Arc::new(Mutex::new(None)),
+        pending_session: Arc::new(Mutex::new(None)),
         keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ephemeral_key_info: Arc::new(Mutex::new(None)),
         shared_sigalgs: Arc::new(Mutex::new(None)),
@@ -2452,6 +2455,7 @@ pub unsafe extern "C" fn net_connect_unix_tls_with_context(
         is_session_reused: Arc::new(Mutex::new(false)),
         sni: Arc::new(Mutex::new(Some(sni_str.clone()))),
         last_session: Arc::new(Mutex::new(None)),
+        pending_session: Arc::new(Mutex::new(None)),
         keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ephemeral_key_info: Arc::new(Mutex::new(None)),
         shared_sigalgs: Arc::new(Mutex::new(None)),
@@ -2551,13 +2555,11 @@ pub extern "C" fn net_is_session_reused(id: u32) -> bool {
     false
 }
 
-/// 读取本 socket 关联的 session 数据。
+/// 读取本 socket 关联的 session DER。
 ///
-/// **注意：rustls 0.23 不暴露 session 的序列化。** 会话值是 (ticket, secret) 对，
-/// secret 由 rustls 内部持有、不会序列化成字节，因此这里无法像 Node 那样交出一个
-/// 可复用的 session Buffer。没有真实数据时返回 0，**不再返回伪造的 dummy**
-/// （假实现比没有更糟，见 R-M2）。要复用会话请依赖 rustls 自己的会话缓存
-/// （`runtime::CLIENT_SESSION_STORE`）：同一 host 的后续连接会自动命中。
+/// impersonated（btls）连接：返回握手后的 session；票据到达后是**可复用**的票据 session
+/// （T2，§1.24）。默认 rustls 连接：rustls 0.23 不把 session 序列化成字节，返回 0；
+/// 复用由 `runtime::CLIENT_SESSION_STORE` 内部完成（#67 记录该字节语义的缺口）。
 /// # Safety
 ///
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），
@@ -2591,11 +2593,35 @@ pub unsafe extern "C" fn net_get_session(id: u32, buf: *mut u8, len: usize) -> u
 /// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
 pub unsafe extern "C" fn net_set_session(id: u32, ticket: *const u8, len: usize) {
-    if ticket.is_null() || len == 0 { return; }
-    error!(
-        "net_set_session: unsupported by rustls 0.23 (cannot inject a session from raw bytes); ignoring {} bytes for id={}",
-        len, id
-    );
+    if ticket.is_null() || len == 0 {
+        return;
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        let Some(ctx) = SOCKET_MAP.get(&id) else { return };
+        // node 的 setSession 只在握手前有效；连接开始后（tx 已建立）同样忽略。
+        // 注入在 `establish_profile_tls` 里消费，握手完成后由真实 session 覆盖。
+        debug!("net_set_session id={} len={} tx_none={}", id, len, ctx.tx.is_none());
+        if ctx.tx.is_none() {
+            let bytes = unsafe { std::slice::from_raw_parts(ticket, len) }.to_vec();
+            *ctx.pending_session.lock().unwrap() = Some(bytes);
+            debug!("net_set_session stored for id={}", id);
+            return;
+        }
+        error!(
+            "net_set_session: socket {} is already connecting/connected; ignoring {} bytes",
+            id, len
+        );
+        return;
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = id;
+        error!(
+            "net_set_session: unsupported by rustls 0.23 (cannot inject a session from raw bytes); ignoring {} bytes",
+            len
+        );
+    }
 }
 
 /// # Safety

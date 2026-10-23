@@ -86,6 +86,7 @@ fn profile_without_http2_still_parses_for_h1() {
         1,
         rust_c_net::impersonate::KeylogSink::Socket,
         None,
+        None,
     )
     .expect("h1-only profile must still build an SSL object");
 }
@@ -128,15 +129,15 @@ fn maps_verify_results_to_node_codes() {
 fn builds_ssl_for_the_chrome_profile() {
     let profile = parse_profile(PROFILE_JSON).unwrap();
     let opts = parse_options(None).unwrap();
-    build_ssl(&profile, &opts, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None).expect("build_ssl should accept the profile");
+    build_ssl(&profile, &opts, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None, None).expect("build_ssl should accept the profile");
 
     let mut no_verify = opts.clone();
     no_verify.reject_unauthorized = false;
-    build_ssl(&profile, &no_verify, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None).expect("rejectUnauthorized=false should build");
+    build_ssl(&profile, &no_verify, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None, None).expect("rejectUnauthorized=false should build");
 
     let mut h1_only = opts.clone();
     h1_only.force_http1 = true;
-    build_ssl(&profile, &h1_only, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None).expect("force_http1 should build");
+    build_ssl(&profile, &h1_only, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None, None).expect("force_http1 should build");
 }
 
 #[test]
@@ -148,14 +149,14 @@ fn surfaces_invalid_fingerprint_values() {
     let mut broken = profile.clone();
     broken.tls.cipher_list = "NOT-A-CIPHER".to_string();
     assert!(
-        build_ssl(&broken, &opts, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None).is_err(),
+        build_ssl(&broken, &opts, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None, None).is_err(),
         "invalid cipher list must fail"
     );
 
     let mut broken = profile;
     broken.tls.curves_list = "NOT-A-CURVE".to_string();
     assert!(
-        build_ssl(&broken, &opts, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None).is_err(),
+        build_ssl(&broken, &opts, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None, None).is_err(),
         "invalid curves list must fail"
     );
 }
@@ -384,7 +385,7 @@ async fn capture_hello(profile: &rust_c_net::impersonate::TlsProfile) -> Vec<u8>
     });
 
     let opts = parse_options(None).unwrap();
-    let ssl = build_ssl(profile, &opts, "localhost", 1, rust_c_net::impersonate::KeylogSink::Socket, None).unwrap();
+    let ssl = build_ssl(profile, &opts, "localhost", 1, rust_c_net::impersonate::KeylogSink::Socket, None, None).unwrap();
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -469,7 +470,7 @@ async fn btls_write_half_reaches_the_tcp_stream() {
 
     let profile = parse_profile(PROFILE_JSON).unwrap();
     let opts = parse_options(None).unwrap();
-    let ssl = build_ssl(&profile, &opts, "localhost", 1, rust_c_net::impersonate::KeylogSink::Socket, None)
+    let ssl = build_ssl(&profile, &opts, "localhost", 1, rust_c_net::impersonate::KeylogSink::Socket, None, None)
         .unwrap();
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     // 不需要完成握手：只验证 split 之后写半边仍能拿到底层 TCP 并作用选项。
@@ -557,6 +558,7 @@ async fn capture_verified_chain(
         1,
         KeylogSink::Socket,
         Some(sink.clone()),
+        None,
     )
     .unwrap();
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -650,6 +652,7 @@ async fn rejected_verification_still_aborts_the_handshake() {
         1,
         KeylogSink::Socket,
         Some(sink.clone()),
+        None,
     )
     .unwrap();
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -752,6 +755,7 @@ async fn session_reuse_works_across_contexts_and_der() {
             1,
             rust_c_net::impersonate::KeylogSink::Socket,
             Some(sink),
+            None,
         )
         .unwrap();
         let mut injected = false;

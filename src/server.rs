@@ -233,6 +233,9 @@ pub async fn handle_server_listen(
                                                     .map(|b| String::from_utf8_lossy(b).into_owned());
                                                 let peer_cert_bytes = session.peer_certificates()
                                                     .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()));
+                                                // 服务端也要如实报告会话复用（node 的 server TLSSocket 有该属性）
+                                                let resumed = session.handshake_kind()
+                                                    == Some(tokio_rustls::rustls::HandshakeKind::Resumed);
 
                                                 let (tx, rx) = mpsc::channel::<SocketCommand>(32);
                                                 let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
@@ -260,9 +263,10 @@ pub async fn handle_server_listen(
                                                     alpn: Arc::new(Mutex::new(alpn)),
                                                     peer_cert: Arc::new(Mutex::new(peer_cert_bytes)),
                                                     peer_cert_chain: Arc::new(Mutex::new(None)),
-                                                    is_session_reused: Arc::new(Mutex::new(false)),
+                                                    is_session_reused: Arc::new(Mutex::new(resumed)),
                                                     sni: Arc::new(Mutex::new(None)),
                                                     last_session: Arc::new(Mutex::new(None)),
+                                                    pending_session: Arc::new(Mutex::new(None)),
                                                     keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                                                     ephemeral_key_info: Arc::new(Mutex::new(None)),
                                                     shared_sigalgs: Arc::new(Mutex::new(None)),
@@ -329,6 +333,7 @@ pub async fn handle_server_listen(
                                     is_session_reused: Arc::new(Mutex::new(false)),
                                     sni: Arc::new(Mutex::new(None)),
                                     last_session: Arc::new(Mutex::new(None)),
+        pending_session: Arc::new(Mutex::new(None)),
                                     keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                                     ephemeral_key_info: Arc::new(Mutex::new(None)),
                                     shared_sigalgs: Arc::new(Mutex::new(None)),
@@ -451,6 +456,7 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32, sec
                                     is_session_reused: Arc::new(Mutex::new(false)),
                                     sni: Arc::new(Mutex::new(None)),
                                     last_session: Arc::new(Mutex::new(None)),
+        pending_session: Arc::new(Mutex::new(None)),
                                     keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                                     ephemeral_key_info: Arc::new(Mutex::new(None)),
                                     shared_sigalgs: Arc::new(Mutex::new(None)),
@@ -480,6 +486,8 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32, sec
                                                     // Phase 13 metadata
                                                     let ephemeral = session.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name()));
                                                     let sigalgs = session.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
+                                                    let resumed = session.handshake_kind()
+                                                        == Some(rustls::HandshakeKind::Resumed);
 
                                                     let shared_stream = crate::stream::SharedServerTlsStream::<tokio::net::UnixStream>::new(tls_stream);
 
@@ -490,6 +498,7 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32, sec
                                                         *ctx.peer_cert.lock().unwrap() = peer_cert;
                                                         *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
                                                         *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
+                                                        *ctx.is_session_reused.lock().unwrap() = resumed;
                                                         *ctx.shared_tls_stream.lock().unwrap() = Some(crate::context::TlsStreamRef::ServerUnix(shared_stream.clone()));
                                                     }
 
@@ -680,6 +689,7 @@ pub async fn handle_server_listen_handle(id: u32, fd: std::os::unix::io::RawFd, 
                                     is_session_reused: Arc::new(Mutex::new(false)),
                                     sni: Arc::new(Mutex::new(None)),
                                     last_session: Arc::new(Mutex::new(None)),
+        pending_session: Arc::new(Mutex::new(None)),
                                     keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                                     ephemeral_key_info: Arc::new(Mutex::new(None)),
                                     shared_sigalgs: Arc::new(Mutex::new(None)),

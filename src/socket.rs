@@ -645,6 +645,10 @@ fn record_client_tls_metadata(id: u32, session: &tokio_rustls::rustls::ClientCon
         *ctx.peer_cert_chain.lock().unwrap() = peer_certs;
         *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
         *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
+        // rustls 0.23 导不出可复用的 session 字节：getSession() 在默认路径返回 undefined，
+        // setSession() 的输入也不会被使用。清掉两个槽，避免把注入值当成真实 session。
+        *ctx.last_session.lock().unwrap() = None;
+        *ctx.pending_session.lock().unwrap() = None;
     }
 }
 
@@ -1001,6 +1005,15 @@ fn record_btls_metadata(
         });
 
     if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
+        // node 在 secureConnect 时 getSession 就已非空（尚无票据的那份 session）；
+        // 票据到达后 new-session 回调会用带票的 DER 覆盖。若回调已先写入则不覆盖。
+        {
+            let mut slot = ctx.last_session.lock().unwrap();
+            if slot.is_none() {
+                *slot = ssl.session().and_then(|session| session.to_der().ok());
+            }
+        }
+        *ctx.is_session_reused.lock().unwrap() = ssl.session_reused();
         *ctx.protocol.lock().unwrap() = Some(protocol);
         *ctx.cipher.lock().unwrap() = cipher;
         *ctx.alpn.lock().unwrap() = alpn;
@@ -1154,7 +1167,18 @@ pub(crate) async fn establish_profile_tls(
     proxy: Option<&ProxyConfig>,
     keylog_sink: crate::impersonate::KeylogSink,
     verification: &crate::impersonate::TlsCaptureSink,
+    session_out: Option<crate::impersonate::SessionSink>,
 ) -> Result<ProfileTlsStream, ProfileConnectError> {
+    // setSession 的注入值要**晚读**：JS 的 'socket' 事件在 createConnection 返回后才发，
+    // 而 createConnection 已经同步启动了本函数。TCP/代理握手之后、内层 TLS 握手之前
+    // 再取，既让 'socket' 处理器赶得上，也不会跨重拨复用。
+    let take_pending_session = || {
+        SOCKET_MAP
+            .get(&id)
+            .and_then(|ctx| ctx.pending_session.lock().ok().and_then(|mut slot| slot.take()))
+    };
+    debug!("establish_profile_tls id={} pending_session_at_entry={}", id,
+        SOCKET_MAP.get(&id).and_then(|ctx| ctx.pending_session.lock().ok().map(|s| s.is_some())).unwrap_or(false));
     let (connect_host, connect_port) = match proxy {
         Some(p) => (p.host().to_string(), p.port()),
         None => (host.to_string(), port),
@@ -1206,15 +1230,20 @@ pub(crate) async fn establish_profile_tls(
         connect_via_proxy(&mut outer, host, port, proxy.unwrap())
             .await
             .map_err(ProfileConnectError::Proxy)?;
-        let ssl = crate::impersonate::build_ssl(
+        let pending_session = take_pending_session();
+        let mut ssl = crate::impersonate::build_ssl(
             profile,
             opts,
             server_name,
             id,
             keylog_sink,
             Some(verification.clone()),
+            session_out.clone(),
         )
         .map_err(ProfileConnectError::Build)?;
+        if let Some(der) = pending_session {
+            apply_profile_session(&mut ssl, der)?;
+        }
         let inner = btls_profile_handshake(ssl, outer, verification).await?;
         return Ok(ProfileTlsStream::OverRustls(inner));
     }
@@ -1225,18 +1254,44 @@ pub(crate) async fn establish_profile_tls(
             .await
             .map_err(ProfileConnectError::Proxy)?;
     }
-    let ssl = crate::impersonate::build_ssl(
+    let pending_session = take_pending_session();
+    let mut ssl = crate::impersonate::build_ssl(
         profile,
         opts,
         server_name,
         id,
         keylog_sink,
         Some(verification.clone()),
+        session_out,
     )
     .map_err(ProfileConnectError::Build)?;
+    if let Some(der) = pending_session {
+        apply_profile_session(&mut ssl, der)?;
+    }
     Ok(ProfileTlsStream::Direct(
         btls_profile_handshake(ssl, tcp, verification).await?,
     ))
+}
+
+/// 把 `setSession` 注入的 DER 装进尚未握手的 Ssl。
+///
+/// 内容非法时在**建连阶段**报错（node 的垃圾 session 也是在握手期失败；错误码不同，
+/// 已登记）。必须在 `connect()` 之前调用。
+#[cfg(feature = "impersonate")]
+fn apply_profile_session(
+    ssl: &mut btls::ssl::Ssl,
+    der: Vec<u8>,
+) -> Result<(), ProfileConnectError> {
+    let session = btls::ssl::SslSession::from_bytes(&der, ssl.ssl_context()).map_err(|error| {
+        ProfileConnectError::Handshake {
+            message: format!("invalid TLS session: {error}"),
+            verify_code: None,
+        }
+    })?;
+    unsafe { ssl.set_session(&session) }.map_err(|error| ProfileConnectError::Handshake {
+        message: format!("set_session failed: {error}"),
+        verify_code: None,
+    })
 }
 
 #[cfg(feature = "impersonate")]
@@ -1269,6 +1324,9 @@ pub async fn handle_tls_socket_connection_with_profile(
     let mut attempt = 0usize;
     let verification: crate::impersonate::TlsCaptureSink =
         Arc::new(std::sync::Mutex::new(Default::default()));
+    // 票据 session 的落点与 ctx 共用：new-session 回调一有票就写，getSession 直接读
+    let session_out: Option<crate::impersonate::SessionSink> =
+        SOCKET_MAP.get(&id).map(|ctx| ctx.last_session.clone());
     loop {
         // 重拨（h2→h1）会重新握手：上一跳的链/错误不能留给下一跳
         *verification.lock().unwrap() = Default::default();
@@ -1285,6 +1343,7 @@ pub async fn handle_tls_socket_connection_with_profile(
             // H1 这一支发的是 socket 事件通道的 keylog 号
             crate::impersonate::KeylogSink::Socket,
             &verification,
+            session_out.clone(),
         )
         .await
         {
@@ -1316,10 +1375,6 @@ pub async fn handle_tls_socket_connection_with_profile(
         }
 
         record_btls_metadata(id, stream.ssl(), &verification);
-        // 复用标志：M1 不做 BoringSSL session 复用
-        if let Some(ctx) = SOCKET_MAP.get(&id) {
-            *ctx.is_session_reused.lock().unwrap() = false;
-        }
         let net_stream = match stream {
             ProfileTlsStream::Direct(stream) => NetStream::BtlsClient(stream),
             ProfileTlsStream::OverRustls(stream) => NetStream::BtlsClientOverTls(stream),

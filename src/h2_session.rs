@@ -861,6 +861,7 @@ pub async fn run_session(
         // 用 socket 那套号会被 JS 当成未知事件丢掉。
         crate::impersonate::KeylogSink::Session,
         &verification,
+        None,
     )
     .await
     {
@@ -920,7 +921,7 @@ pub async fn run_session(
             .or_else(|| metadata.peer_cert.clone().map(|leaf| vec![leaf]));
         metadata.local_address = local_address;
         metadata.remote_address = remote_address;
-        metadata.session_reused = false;
+        metadata.session_reused = ssl.session_reused();
         metadata.authorization_error = capture
             .as_ref()
             .and_then(|capture| crate::impersonate::map_verify_failure(capture))

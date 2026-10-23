@@ -55,7 +55,10 @@ pub struct SocketContext {
     pub peer_cert_chain: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
     pub is_session_reused: Arc<Mutex<bool>>,
     pub sni: Arc<Mutex<Option<String>>>,
+    /// 最近一次**已完成握手**得到的 session（DER）。getSession 读这里。
     pub last_session: Arc<Mutex<Option<Vec<u8>>>>,
+    /// setSession 写入、下一次握手前消费的 session（DER）。getSession 不读这里。
+    pub pending_session: Arc<Mutex<Option<Vec<u8>>>>,
     pub keylog_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub ephemeral_key_info: Arc<Mutex<Option<String>>>,
     pub shared_sigalgs: Arc<Mutex<Option<String>>>,

@@ -476,6 +476,9 @@ pub struct TlsCapture {
 
 pub type TlsCaptureSink = Arc<Mutex<TlsCapture>>;
 
+/// 会话 DER 的落点：握手回调写入（票据到达后覆盖），FFI 的 getSession 读取。
+pub type SessionSink = Arc<Mutex<Option<Vec<u8>>>>;
+
 pub fn build_ssl(
     profile: &TlsProfile,
     opts: &TlsOptions,
@@ -483,6 +486,7 @@ pub fn build_ssl(
     socket_id: u32,
     keylog_sink: KeylogSink,
     verification: Option<TlsCaptureSink>,
+    session_out: Option<SessionSink>,
 ) -> Result<Ssl, String> {
     let force_http1 = opts.force_http1;
     let mut builder = SslConnector::bare_builder(SslMethod::tls()).map_err(ssl_err)?;
@@ -600,6 +604,13 @@ pub fn build_ssl(
 
     if let Some(sink) = session_sink {
         builder.set_new_session_callback(move |_, session| {
+            if let Some(out) = &session_out {
+                if let Ok(der) = session.to_der() {
+                    if let Ok(mut slot) = out.lock() {
+                        *slot = Some(der);
+                    }
+                }
+            }
             if let Ok(mut capture) = sink.lock() {
                 capture.session = Some(session);
             }
