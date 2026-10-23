@@ -230,3 +230,17 @@ macro_rules! assert_event_data {
         }
     };
 }
+
+/// 证书 FFI（`net_get_peer_certificate_json` / H2 同名接口）从 2026-10-23 起返回
+/// **JSON 数组**：leaf 在前，后面是对端下发的中继/根（为 `getPeerCertificate(true)`
+/// 的 `issuerCertificate` 链服务）。这些用例只关心叶子证书，统一取第一个元素。
+pub fn peer_cert_leaf(json: &str) -> serde_json::Value {
+    let value: serde_json::Value = serde_json::from_str(json).expect("certificate json");
+    match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .next()
+            .expect("certificate chain must not be empty"),
+        other => other,
+    }
+}

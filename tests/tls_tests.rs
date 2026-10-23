@@ -168,7 +168,7 @@ async fn test_tls_certificate_parsing() {
     println!("Certificate JSON: {}", json_str);
 
     // 6. Verify JSON content
-    let info: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    let info = common::peer_cert_leaf(&json_str);
     
     assert!(info.get("subject").is_some());
     assert!(info.get("issuer").is_some());

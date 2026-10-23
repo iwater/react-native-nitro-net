@@ -124,7 +124,7 @@ async fn test_sni_dynamic_resolution() {
     let mut json_buf = [0i8; 8192];
     unsafe { net_get_peer_certificate_json(client1_id, json_buf.as_mut_ptr(), json_buf.len()); }
     let json_str1 = unsafe { CStr::from_ptr(json_buf.as_ptr()).to_string_lossy() };
-    let info1: serde_json::Value = serde_json::from_str(&json_str1).unwrap();
+    let info1 = common::peer_cert_leaf(&json_str1);
     let cn1 = info1["subject"]["CN"].as_str().unwrap();
     assert_eq!(cn1, "localhost");
     assert!(info1.get("serialNumber").is_some(), "SNI cert should have serialNumber");
@@ -138,7 +138,7 @@ async fn test_sni_dynamic_resolution() {
 
     unsafe { net_get_peer_certificate_json(client2_id, json_buf.as_mut_ptr(), json_buf.len()); }
     let json_str2 = unsafe { CStr::from_ptr(json_buf.as_ptr()).to_string_lossy() };
-    let info2: serde_json::Value = serde_json::from_str(&json_str2).unwrap();
+    let info2 = common::peer_cert_leaf(&json_str2);
     let cn2 = info2["subject"]["CN"].as_str().unwrap();
     assert_eq!(cn2, "test.local");
     assert!(info2.get("serialNumber").is_some(), "SNI cert should have serialNumber");
@@ -177,7 +177,7 @@ async fn test_sni_fallback_to_default() {
     let mut json_buf = [0i8; 8192];
     unsafe { net_get_peer_certificate_json(client_id, json_buf.as_mut_ptr(), json_buf.len()); }
     let json_str = unsafe { CStr::from_ptr(json_buf.as_ptr()).to_string_lossy() };
-    let info: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    let info = common::peer_cert_leaf(&json_str);
     let cn = info["subject"]["CN"].as_str().unwrap();
     
     // Should fallback to default cert (localhost)
