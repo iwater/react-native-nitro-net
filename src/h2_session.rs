@@ -33,6 +33,9 @@ pub struct H2Metadata {
     pub cipher: Option<String>,
     pub alpn: Option<String>,
     pub peer_cert: Option<Vec<u8>>,
+    /// 对端下发的链（leaf 在前）。node 的 detailed 链用**已验证链**（含信任库补齐），
+    /// 这里只有对端给的那截 —— 服务端下发完整链时一致，否则少一级（#64）。
+    pub peer_cert_chain: Option<Vec<Vec<u8>>>,
     pub local_address: String,
     pub remote_address: String,
     pub session_reused: bool,
@@ -901,6 +904,11 @@ pub async fn run_session(
             .map(|cipher| cipher.name().to_string());
         metadata.alpn = alpn.clone();
         metadata.peer_cert = ssl.peer_certificate().and_then(|cert| cert.to_der().ok());
+        metadata.peer_cert_chain = ssl
+            .peer_cert_chain()
+            .map(|stack| stack.iter().filter_map(|c| c.to_der().ok()).collect::<Vec<_>>())
+            .filter(|v| !v.is_empty())
+            .or_else(|| metadata.peer_cert.clone().map(|leaf| vec![leaf]));
         metadata.local_address = local_address;
         metadata.remote_address = remote_address;
         metadata.session_reused = false;

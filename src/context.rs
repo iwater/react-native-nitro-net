@@ -49,6 +49,10 @@ pub struct SocketContext {
     pub cipher: Arc<Mutex<Option<String>>>,
     pub alpn: Arc<Mutex<Option<String>>>,
     pub peer_cert: Arc<Mutex<Option<Vec<u8>>>>,
+    /// 对端**下发**的证书链（leaf 在前）。node 的 `getPeerCertificate(true)` 用的是
+    /// **已验证链**（还会用信任库补齐根），这里只有对端给的那截 —— 服务端下发完整链时
+    /// 与 node 逐项一致；只发 leaf 时我们会少一级（登记在 #64）。
+    pub peer_cert_chain: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
     pub is_session_reused: Arc<Mutex<bool>>,
     pub sni: Arc<Mutex<Option<String>>>,
     pub last_session: Arc<Mutex<Option<Vec<u8>>>>,

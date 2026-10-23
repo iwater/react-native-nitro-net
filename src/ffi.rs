@@ -188,6 +188,7 @@ pub extern "C" fn net_create_socket() -> u32 {
         cipher: Arc::new(Mutex::new(None)),
         alpn: Arc::new(Mutex::new(None)),
         peer_cert: Arc::new(Mutex::new(None)),
+        peer_cert_chain: Arc::new(Mutex::new(None)),
         is_session_reused: Arc::new(Mutex::new(false)),
         sni: Arc::new(Mutex::new(None)),
         last_session: Arc::new(Mutex::new(None)),
@@ -2111,12 +2112,29 @@ fn peer_certificate_json(der: &[u8]) -> Option<String> {
     serde_json::to_string(&info).ok()
 }
 
+/// 对端下发的证书链 → JSON **数组**（leaf 在前）。
+///
+/// 为什么是数组而不是嵌套的 `issuerCertificate`：node 的 detailed 链在**根上自引用**，
+/// JSON 表达不了环；数组交给 JS 组装，根的自引用由 JS 建。
+fn peer_certificate_chain_json(chain: &[Vec<u8>]) -> Option<String> {
+    let mut items = Vec::with_capacity(chain.len());
+    for der in chain {
+        let json = peer_certificate_json(der)?;
+        items.push(serde_json::from_str::<serde_json::Value>(&json).ok()?);
+    }
+    serde_json::to_string(&items).ok()
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn net_get_peer_certificate_json(id: u32, buf: *mut c_char, len: usize) -> usize {
     if let Some(ctx) = SOCKET_MAP.get(&id) {
-        let cert_guard = ctx.peer_cert.lock().unwrap();
-        if let Some(der) = &*cert_guard {
-            if let Some(json) = peer_certificate_json(der) {
+        let chain_guard = ctx.peer_cert_chain.lock().unwrap();
+        let chain = chain_guard.clone().or_else(|| {
+            ctx.peer_cert.lock().unwrap().clone().map(|leaf| vec![leaf])
+        });
+        drop(chain_guard);
+        if let Some(chain) = chain {
+            if let Some(json) = peer_certificate_chain_json(&chain) {
                 let s_len = json.len();
                 if !buf.is_null() && len > s_len {
                     unsafe {
@@ -2144,9 +2162,12 @@ pub unsafe extern "C" fn net_http2_get_peer_certificate_json(
 ) -> usize {
     #[cfg(feature = "impersonate")]
     {
-        let json = crate::h2_session::session_metadata(id)
-            .and_then(|metadata| metadata.peer_cert)
-            .and_then(|der| peer_certificate_json(&der));
+        let json = crate::h2_session::session_metadata(id).and_then(|metadata| {
+            metadata
+                .peer_cert_chain
+                .or_else(|| metadata.peer_cert.map(|leaf| vec![leaf]))
+                .and_then(|chain| peer_certificate_chain_json(&chain))
+        });
         write_h2_string(json, buf, len)
     }
     #[cfg(not(feature = "impersonate"))]
@@ -2298,6 +2319,7 @@ pub unsafe extern "C" fn net_connect_unix(id: u32, path: *const c_char) {
         cipher: Arc::new(Mutex::new(None)),
         alpn: Arc::new(Mutex::new(None)),
         peer_cert: Arc::new(Mutex::new(None)),
+        peer_cert_chain: Arc::new(Mutex::new(None)),
         is_session_reused: Arc::new(Mutex::new(false)),
         sni: Arc::new(Mutex::new(None)),
         last_session: Arc::new(Mutex::new(None)),
@@ -2361,6 +2383,7 @@ pub unsafe extern "C" fn net_connect_unix_tls(
         cipher: Arc::new(Mutex::new(None)),
         alpn: Arc::new(Mutex::new(None)),
         peer_cert: Arc::new(Mutex::new(None)),
+        peer_cert_chain: Arc::new(Mutex::new(None)),
         is_session_reused: Arc::new(Mutex::new(false)),
         sni: Arc::new(Mutex::new(Some(sni_str.clone()))),
         last_session: Arc::new(Mutex::new(None)),
@@ -2425,6 +2448,7 @@ pub unsafe extern "C" fn net_connect_unix_tls_with_context(
         cipher: Arc::new(Mutex::new(None)),
         alpn: Arc::new(Mutex::new(None)),
         peer_cert: Arc::new(Mutex::new(None)),
+        peer_cert_chain: Arc::new(Mutex::new(None)),
         is_session_reused: Arc::new(Mutex::new(false)),
         sni: Arc::new(Mutex::new(Some(sni_str.clone()))),
         last_session: Arc::new(Mutex::new(None)),

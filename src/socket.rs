@@ -625,10 +625,10 @@ fn record_client_tls_metadata(id: u32, session: &tokio_rustls::rustls::ClientCon
     let alpn = session
         .alpn_protocol()
         .map(|p| String::from_utf8_lossy(p).to_string());
-    let peer_cert = session
+    let peer_certs: Option<Vec<Vec<u8>>> = session
         .peer_certificates()
-        .and_then(|certs| certs.first())
-        .map(|c| c.as_ref().to_vec());
+        .map(|certs| certs.iter().map(|c| c.as_ref().to_vec()).collect());
+    let peer_cert = peer_certs.as_ref().and_then(|certs| certs.first().cloned());
     let ephemeral = session
         .negotiated_key_exchange_group()
         .map(|g| format!("{:?}", g.name()));
@@ -642,6 +642,7 @@ fn record_client_tls_metadata(id: u32, session: &tokio_rustls::rustls::ClientCon
         *ctx.cipher.lock().unwrap() = Some(cipher);
         *ctx.alpn.lock().unwrap() = alpn;
         *ctx.peer_cert.lock().unwrap() = peer_cert;
+        *ctx.peer_cert_chain.lock().unwrap() = peer_certs;
         *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
         *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
     }
@@ -966,12 +967,19 @@ fn record_btls_metadata(id: u32, ssl: &btls::ssl::SslRef) {
         .selected_alpn_protocol()
         .map(|p| String::from_utf8_lossy(p).to_string());
     let peer_cert = ssl.peer_certificate().and_then(|c| c.to_der().ok());
+    // 对端**下发**的链（`SSL_get_peer_cert_chain`）。没有时退回单张 leaf。
+    let peer_cert_chain: Option<Vec<Vec<u8>>> = ssl
+        .peer_cert_chain()
+        .map(|stack| stack.iter().filter_map(|c| c.to_der().ok()).collect::<Vec<_>>())
+        .filter(|v| !v.is_empty())
+        .or_else(|| peer_cert.clone().map(|leaf| vec![leaf]));
 
     if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
         *ctx.protocol.lock().unwrap() = Some(protocol);
         *ctx.cipher.lock().unwrap() = cipher;
         *ctx.alpn.lock().unwrap() = alpn;
         *ctx.peer_cert.lock().unwrap() = peer_cert;
+        *ctx.peer_cert_chain.lock().unwrap() = peer_cert_chain;
         // profile 路径此处不填 sigalgs/ephemeral：btls 的安全包装没暴露对应 getter，
         // 但底层是可取的（`SslRef::curve()`、`SSL_get_shared_sigalgs`，后者见生成的
         // btls-sys bindings；Android 因 prefix-symbols 改名，只能经 bindings 调用）。
