@@ -244,3 +244,30 @@ pub fn peer_cert_leaf(json: &str) -> serde_json::Value {
         other => other,
     }
 }
+
+/// 当前进程打开的 fd 数（macOS 用 /dev/fd，Linux 用 /proc/self/fd）。
+pub fn open_fd_count() -> usize {
+    std::fs::read_dir("/dev/fd")
+        .or_else(|_| std::fs::read_dir("/proc/self/fd"))
+        .map(|d| d.count())
+        .unwrap_or(0)
+}
+
+/// 等到 fd 数**降到阈值以下**（或超时），返回最后一次观测值。
+///
+/// 为什么要轮询：destroy 之后 reader 任务退出、fd 释放是**异步**的，采样一次容易
+/// 撞上尚未回收的瞬间。真正的泄漏不会随时间降下来，所以「等到低于阈值」不会放过
+/// 真问题。
+///
+/// 注意：`open_fd_count()` 读的是**进程级**资源，同进程内的并行用例会干扰计数。
+/// fd 计数型用例统一放在 `tests/fd_ownership_tests.rs`（独立二进制 = 独立进程），
+/// 不要再放回 `socket_tests` 这类多用例并行的文件里。
+pub async fn wait_for_fd_count_below(limit: usize, timeout: std::time::Duration) -> usize {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut count = open_fd_count();
+    while count >= limit && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        count = open_fd_count();
+    }
+    count
+}
