@@ -40,6 +40,10 @@ pub struct H2Metadata {
     pub remote_address: String,
     pub session_reused: bool,
     pub authorization_error: Option<String>,
+    /// node `getEphemeralKeyInfo()` 形状的 JSON（T3）
+    pub ephemeral_key_info: Option<String>,
+    /// node 客户端 `getSharedSigalgs()` 为 []；这里存 JSON 数组串
+    pub shared_sigalgs: Option<String>,
 }
 
 pub enum SessionCommand {
@@ -101,6 +105,8 @@ struct SessionState {
     close_emitted: AtomicBool,
     send: Mutex<Option<client::SendRequest<Bytes>>>,
     requests: DashMap<u32, RequestHandle>,
+    /// TLS 流的共享句柄：`exportKeyingMaterial` 在握手后才能取（T3）
+    tls_stream: Mutex<Option<crate::stream::SharedProfileTls>>,
 }
 
 lazy_static! {
@@ -129,6 +135,7 @@ pub fn register_session(id: u32) {
             close_emitted: AtomicBool::new(false),
             send: Mutex::new(None),
             requests: DashMap::new(),
+            tls_stream: Mutex::new(None),
         }),
     );
 }
@@ -137,6 +144,23 @@ pub fn destroy_session(id: u32) {
     if let Some((_, state)) = H2_SESSION_MAP.remove(&id) {
         let _ = state.tx.try_send(SessionCommand::Shutdown);
     }
+}
+
+/// T3：H2 session 的 `exportKeyingMaterial`（必须在握手完成后）。
+pub fn export_keying_material(
+    id: u32,
+    out: &mut [u8],
+    label: &str,
+    context: Option<&[u8]>,
+) -> Result<(), String> {
+    let Some(state) = H2_SESSION_MAP.get(&id).map(|entry| entry.clone()) else {
+        return Err("session not found".to_string());
+    };
+    let guard = state.tls_stream.lock().unwrap();
+    let Some(stream) = guard.as_ref() else {
+        return Err("TLS stream is not available yet".to_string());
+    };
+    stream.export_keying_material(out, label, context)
 }
 
 pub fn session_metadata(id: u32) -> Option<H2Metadata> {
@@ -922,6 +946,9 @@ pub async fn run_session(
         metadata.local_address = local_address;
         metadata.remote_address = remote_address;
         metadata.session_reused = ssl.session_reused();
+        metadata.ephemeral_key_info = ssl.curve_name().map(crate::socket::ephemeral_key_info_json);
+        // node 客户端实测 getSharedSigalgs() 为 []（共享 sigalgs 仅服务端有值）
+        metadata.shared_sigalgs = Some("[]".to_string());
         metadata.authorization_error = capture
             .as_ref()
             .and_then(|capture| crate::impersonate::map_verify_failure(capture))
@@ -941,13 +968,20 @@ pub async fn run_session(
         close_once(id, &state);
         return;
     }
-    // 两个具体流类型不同；装箱后统一交给 H2 引擎（元数据已在上面取完）。
+    // 两个具体流类型不同；统一包成共享句柄（EKM 需要握手后再访问 Ssl），
+    // 一份给 H2 引擎、一份留在 state 里。
     trait H2Io: AsyncRead + AsyncWrite {}
     impl<T: AsyncRead + AsyncWrite> H2Io for T {}
-    let stream: Box<dyn H2Io + Send + Unpin> = match stream {
-        ProfileTlsStream::Direct(stream) => Box::new(stream),
-        ProfileTlsStream::OverRustls(stream) => Box::new(stream),
+    let shared = match stream {
+        ProfileTlsStream::Direct(stream) => {
+            crate::stream::SharedProfileTls::Direct(crate::stream::SharedBtlsStream::new(stream))
+        }
+        ProfileTlsStream::OverRustls(stream) => crate::stream::SharedProfileTls::OverRustls(
+            crate::stream::SharedBtlsStream::new(stream),
+        ),
     };
+    *state.tls_stream.lock().unwrap() = Some(shared.clone());
+    let stream: Box<dyn H2Io + Send + Unpin> = Box::new(shared);
     let (send_request, connection) = match builder.handshake::<_, Bytes>(stream).await {
         Ok(pair) => pair,
         Err(e) => {
@@ -984,6 +1018,7 @@ pub async fn run_session(
             }
         }
         connection_state.send.lock().unwrap().take();
+        connection_state.tls_stream.lock().unwrap().take();
         for entry in connection_state.requests.iter() {
             let request_id = *entry.key();
             emit_error(

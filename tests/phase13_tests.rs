@@ -120,14 +120,14 @@ async fn test_unix_tls_connection() {
     let len = unsafe { net_get_ephemeral_key_info(client_id, ephemeral_buf.as_mut_ptr(), ephemeral_buf.len()) };
     let ephemeral_str = unsafe { CStr::from_ptr(ephemeral_buf.as_ptr()).to_string_lossy() };
     println!("Ephemeral Key Info: {}", ephemeral_str);
-    // Since it's a local connection with RSA keys (from TEST_KEY), it might not have DH ephemeral?
-    // Actually rustls 0.21 prefers ECDHE.
+    assert!(ephemeral_str.contains("\"type\":\"ECDH\""), "ephemeral 必须是 node 形状: {ephemeral_str}");
 
     let mut sigalgs_buf = [0i8; 1024];
     let len2 = unsafe { net_get_shared_sigalgs(client_id, sigalgs_buf.as_mut_ptr(), sigalgs_buf.len()) };
     let sigalgs_str = unsafe { CStr::from_ptr(sigalgs_buf.as_ptr()).to_string_lossy() };
     println!("Shared Sigalgs: {}", sigalgs_str);
-    assert!(!sigalgs_str.is_empty(), "Shared sigalgs should not be empty");
+    // T3：node 客户端实测 `getSharedSigalgs()` 返回 []（OpenSSL 的共享 sigalgs 仅服务端有值）
+    assert_eq!(sigalgs_str, "[]", "客户端 shared sigalgs 应为空数组");
 
     net_close(client_id);
     let _ = std::fs::remove_file(&socket_path);
@@ -195,16 +195,12 @@ async fn test_advanced_inspection_tcp() {
     // 只钉一个等于另一半仍然没覆盖。都只钉"非空"而不钉具体值：X25519 / 套件名取决于
     // rustls 的默认 provider，钉死具体字符串会在升级时变成噪声失败。
     //
-    // 本地实测值（2026-09-21）：ephemeral = "X25519"，sigalgs = "TLS13_AES_256_GCM_SHA384"。
-    //
-    // ⚠️⚠️ **`sigalgs` 这个 getter 的语义是错的，但本用例刻意照原样断言非空**——
-    // `socket.rs:305` 填进去的是 `session.negotiated_cipher_suite()`，也就是**协商出的
-    // 密码套件**，不是共享签名算法（后者 rustls 0.23 没有对等的公开 API）。
-    // 所以这个值必然非空、且与 `net_get_cipher` 同源。R4 只负责把用例搬回本地跑起来，
-    // **不**顺手改语义：改它需要产品决策（改名 / 改文档 / 找替代 API），已登记为遗留项。
-    // 后人看到 `TLS13_AES_256_GCM_SHA384` 别误以为"sigalgs 就该长这样"。
-    assert!(!ephemeral.is_empty(), "Ephemeral key info should not be empty");
-    assert!(!sigalgs.is_empty(), "Shared sigalgs should not be empty");
+    // T3（2026-10-23）：
+    // - ephemeral 改成 node 的 `{type:'ECDH', name, size}` JSON 形状（此前是裸组名）；
+    // - sigalgs 改成 node 客户端的实测值 `[]`（此前填的是协商套件名，语义是错的）。
+    assert!(ephemeral.contains("\"type\":\"ECDH\""), "ephemeral 必须是 node 形状: {ephemeral}");
+    assert!(ephemeral.contains("\"size\":"), "ephemeral 必须带 size: {ephemeral}");
+    assert_eq!(sigalgs, "[]", "客户端 shared sigalgs 与 node 一样是空数组");
 
     net_close(id);
 }

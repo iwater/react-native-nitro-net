@@ -475,7 +475,8 @@ async fn btls_write_half_reaches_the_tcp_stream() {
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     // 不需要完成握手：只验证 split 之后写半边仍能拿到底层 TCP 并作用选项。
     let stream = tokio_btls::SslStream::new(ssl, tcp).unwrap();
-    let (_read, write) = NetStream::BtlsClient(stream).into_split();
+    let (_read, write) =
+        NetStream::BtlsClient(rust_c_net::stream::SharedBtlsStream::new(stream)).into_split();
 
     let observed = write.with_tcp_stream(|tcp| {
         tcp.set_nodelay(true).unwrap();
@@ -812,5 +813,87 @@ async fn session_reuse_works_across_contexts_and_der() {
         2,
         "服务端必须独立看到两次 Resumed（客户端 session_reused 的自证不算）"
     );
+    server.abort();
+}
+
+/// T3：impersonated 连接的 `exportKeyingMaterial` 必须与服务端导出**同一份字节**，
+/// 且同一连接同一 label/context 确定、不同 label 不同。用 rustls 服务端做对照。
+#[tokio::test]
+async fn export_keying_material_matches_the_server() {
+    use rust_c_net::impersonate::{KeylogSink, TlsCaptureSink};
+    use rust_c_net::stream::{SharedBtlsStream, SharedProfileTls};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const LABEL: &str = "EXPERIMENTAL-t3";
+    const CONTEXT: &[u8] = b"t3-context";
+
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut LEAF_PEM.as_bytes())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let key: PrivateKeyDer<'static> =
+        rustls_pemfile::private_key(&mut LEAF_KEY.as_bytes()).unwrap().unwrap();
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(tcp).await.unwrap();
+        let mut exported = [0u8; 32];
+        stream
+            .get_ref()
+            .1
+            .export_keying_material(&mut exported, LABEL.as_bytes(), Some(CONTEXT))
+            .unwrap();
+        stream.write_all(&exported).await.unwrap();
+        stream.flush().await.unwrap();
+    });
+
+    let profile = parse_profile(PROFILE_JSON).unwrap();
+    let mut opts = parse_options(None).unwrap();
+    opts.ca = vec![CA_PEM.to_string()];
+    let sink: TlsCaptureSink = Arc::new(Mutex::new(Default::default()));
+    let ssl = build_ssl(
+        &profile,
+        &opts,
+        "localhost",
+        1,
+        KeylogSink::Socket,
+        Some(sink),
+        None,
+    )
+    .unwrap();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut stream = tokio_btls::SslStream::new(ssl, tcp).unwrap();
+    Pin::new(&mut stream).connect().await.unwrap();
+    let shared = SharedProfileTls::Direct(SharedBtlsStream::new(stream));
+
+    let mut ours = [0u8; 32];
+    shared
+        .export_keying_material(&mut ours, LABEL, Some(CONTEXT))
+        .expect("btls export_keying_material must succeed after the handshake");
+    let mut again = [0u8; 32];
+    shared
+        .export_keying_material(&mut again, LABEL, Some(CONTEXT))
+        .unwrap();
+    assert_eq!(again, ours, "同一连接同一 label/context 必须确定");
+    let mut other = [0u8; 32];
+    shared
+        .export_keying_material(&mut other, "other-label", Some(CONTEXT))
+        .unwrap();
+    assert_ne!(other, ours, "不同 label 必须导出不同字节");
+
+    let mut from_server = [0u8; 32];
+    let mut reader = shared.clone();
+    reader.read_exact(&mut from_server).await.unwrap();
+    assert_eq!(from_server, ours, "客户端与服务端必须导出同一份 keying material");
     server.abort();
 }

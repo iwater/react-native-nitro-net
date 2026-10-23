@@ -163,6 +163,89 @@ impl SharedBtlsStream<ClientTlsStream<TcpStream>> {
     }
 }
 
+#[cfg(feature = "impersonate")]
+impl<IO> SharedBtlsStream<IO> {
+    /// 在 Ssl 上执行一个同步操作（导出 keying material / 读 curve 等）。
+    /// 锁只在同步调用期间持有；poll 里的锁同样只在非阻塞 poll 内。
+    pub fn with_ssl<R>(&self, f: impl FnOnce(&btls::ssl::SslRef) -> R) -> Option<R> {
+        let guard = self.inner.lock().ok()?;
+        Some(f(guard.ssl()))
+    }
+}
+
+/// impersonated 流的共享句柄：H1 的 socket 任务、ctx 里的 EKM getter 与 H2 session
+/// 共用同一个 `SslStream`。两种承载（直连 / https 代理）在这里归一。
+#[cfg(feature = "impersonate")]
+#[derive(Clone)]
+pub enum SharedProfileTls {
+    Direct(SharedBtlsStream<TcpStream>),
+    OverRustls(SharedBtlsStream<ClientTlsStream<TcpStream>>),
+}
+
+#[cfg(feature = "impersonate")]
+impl SharedProfileTls {
+    pub fn with_ssl<R>(&self, f: impl FnOnce(&btls::ssl::SslRef) -> R) -> Option<R> {
+        match self {
+            Self::Direct(stream) => stream.with_ssl(f),
+            Self::OverRustls(stream) => stream.with_ssl(f),
+        }
+    }
+
+    /// RFC 5705 / TLS1.3 exporter。与 node 的 `tlssocket.exportKeyingMaterial()` 同义。
+    pub fn export_keying_material(
+        &self,
+        out: &mut [u8],
+        label: &str,
+        context: Option<&[u8]>,
+    ) -> Result<(), String> {
+        self.with_ssl(|ssl| ssl.export_keying_material(out, label, context))
+            .ok_or_else(|| "TLS stream mutex poisoned".to_string())?
+            .map_err(|error| format!("{error}"))
+    }
+}
+
+#[cfg(feature = "impersonate")]
+impl AsyncRead for SharedProfileTls {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Direct(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::OverRustls(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+#[cfg(feature = "impersonate")]
+impl AsyncWrite for SharedProfileTls {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Direct(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::OverRustls(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Direct(stream) => Pin::new(stream).poll_flush(cx),
+            Self::OverRustls(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Direct(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::OverRustls(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
 impl SharedClientTlsStream<NestedTlsIo> {
     pub fn local_addr(&self) -> String {
         let guard = self.inner.lock().ok();
@@ -506,12 +589,12 @@ pub enum NetStream {
     /// https 代理：TLS#2（源站）套在 TLS#1（代理）上
     SharedTlsClientOverTls(SharedNestedTlsStream),
     SharedTlsServer(SharedServerTlsStream<TcpStream>),
-    /// impersonate：BoringSSL 客户端流
+    /// impersonate：BoringSSL 客户端流（共享句柄：H1 任务与 EKM getter 共用）
     #[cfg(feature = "impersonate")]
-    BtlsClient(BtlsClientStream),
+    BtlsClient(SharedBtlsStream<TcpStream>),
     /// impersonate + https 代理：BoringSSL 套在 rustls 外层 TLS 上
     #[cfg(feature = "impersonate")]
-    BtlsClientOverTls(BtlsNestedClientStream),
+    BtlsClientOverTls(SharedBtlsStream<ClientTlsStream<TcpStream>>),
     #[cfg(unix)]
     Unix(UnixStream),
     #[cfg(unix)]
@@ -530,17 +613,11 @@ impl NetStream {
             NetStream::SharedTlsClientOverTls(s) => s.local_addr(),
             #[cfg(feature = "impersonate")]
             NetStream::BtlsClient(s) => s
-                .get_ref()
-                .local_addr()
-                .map(|a| a.to_string())
+                .with_tcp_stream(|tcp| tcp.local_addr().map(|a| a.to_string()).unwrap_or_default())
                 .unwrap_or_default(),
             #[cfg(feature = "impersonate")]
             NetStream::BtlsClientOverTls(s) => s
-                .get_ref()
-                .get_ref()
-                .0
-                .local_addr()
-                .map(|a| a.to_string())
+                .with_tcp_stream(|tcp| tcp.local_addr().map(|a| a.to_string()).unwrap_or_default())
                 .unwrap_or_default(),
             NetStream::SharedTlsServer(s) => s.local_addr(),
             #[cfg(unix)]
@@ -564,17 +641,11 @@ impl NetStream {
             NetStream::SharedTlsClientOverTls(s) => s.peer_addr(),
             #[cfg(feature = "impersonate")]
             NetStream::BtlsClient(s) => s
-                .get_ref()
-                .peer_addr()
-                .map(|a| a.to_string())
+                .with_tcp_stream(|tcp| tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default())
                 .unwrap_or_default(),
             #[cfg(feature = "impersonate")]
             NetStream::BtlsClientOverTls(s) => s
-                .get_ref()
-                .get_ref()
-                .0
-                .peer_addr()
-                .map(|a| a.to_string())
+                .with_tcp_stream(|tcp| tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default())
                 .unwrap_or_default(),
             NetStream::SharedTlsServer(s) => s.peer_addr(),
             #[cfg(unix)]
@@ -606,15 +677,13 @@ impl NetStream {
             ),
             #[cfg(feature = "impersonate")]
             NetStream::BtlsClient(s) => {
-                let shared = SharedBtlsStream::new(s);
-                (NetReadHalf::BtlsClient(shared.clone()), NetWriteHalf::BtlsClient(shared))
+                (NetReadHalf::BtlsClient(s.clone()), NetWriteHalf::BtlsClient(s))
             }
             #[cfg(feature = "impersonate")]
             NetStream::BtlsClientOverTls(s) => {
-                let shared = SharedBtlsStream::new(s);
                 (
-                    NetReadHalf::BtlsClientOverTls(shared.clone()),
-                    NetWriteHalf::BtlsClientOverTls(shared),
+                    NetReadHalf::BtlsClientOverTls(s.clone()),
+                    NetWriteHalf::BtlsClientOverTls(s),
                 )
             }
             NetStream::SharedTlsServer(s) => {

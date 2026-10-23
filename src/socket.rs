@@ -605,6 +605,23 @@ fn parse_server_name(server_name: &str) -> Option<ServerName<'static>> {
     }
 }
 
+/// node `getEphemeralKeyInfo()` 的形状：`{type:'ECDH', name, size}`。
+///
+/// 组名在 rustls（`SECP256R1`）与 OpenSSL/node（`prime256v1`）之间不同，这里统一成
+/// node/OpenSSL 的短名；`size` 取 EVP_PKEY_bits 的惯用值（X25519=253）。
+pub(crate) fn ephemeral_key_info_json(group: &str) -> String {
+    let (name, size) = match group {
+        "X25519" => ("X25519", 253),
+        "X448" => ("X448", 448),
+        "P-256" | "SECP256R1" | "prime256v1" => ("prime256v1", 256),
+        "P-384" | "SECP384R1" | "secp384r1" => ("secp384r1", 384),
+        "P-521" | "SECP521R1" | "secp521r1" => ("secp521r1", 521),
+        "X25519MLKEM768" => ("X25519MLKEM768", 253),
+        other => (other, 0),
+    };
+    serde_json::json!({ "type": "ECDH", "name": name, "size": size }).to_string()
+}
+
 /// 把握手结果的协议/套件/ALPN/对端证书/KX/sigalgs 写进 ctx。
 ///
 /// 只用于**内层**（源站）握手：外层（代理）的元数据不对外暴露。
@@ -631,10 +648,10 @@ fn record_client_tls_metadata(id: u32, session: &tokio_rustls::rustls::ClientCon
     let peer_cert = peer_certs.as_ref().and_then(|certs| certs.first().cloned());
     let ephemeral = session
         .negotiated_key_exchange_group()
-        .map(|g| format!("{:?}", g.name()));
-    let sigalgs = session
-        .negotiated_cipher_suite()
-        .map(|c| format!("{:?}", c.suite()));
+        .map(|group| ephemeral_key_info_json(&format!("{:?}", group.name())));
+    // node 客户端实测 `getSharedSigalgs()` 返回 `[]`（OpenSSL 的共享 sigalgs 仅在服务端有值）。
+    // 之前这里填的是**套件名**，语义是错的（见 T3）。
+    let sigalgs = Some("[]".to_string());
     debug!("TLS Extracted: kx={:?}, sigalgs={:?}", ephemeral, sigalgs);
 
     if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
@@ -975,6 +992,8 @@ fn record_btls_metadata(
         .selected_alpn_protocol()
         .map(|p| String::from_utf8_lossy(p).to_string());
     let peer_cert = ssl.peer_certificate().and_then(|c| c.to_der().ok());
+    let ephemeral = ssl.curve_name().map(ephemeral_key_info_json);
+    let sigalgs = Some("[]".to_string());
     // node 优先给已验证链（信任库补齐根）；验证失败时它退回对端**下发**的链。
     // 这条规则由握手回调实现的 verify_cert 结果决定，见 `build_ssl`。
     let captured = verification.lock().ok().and_then(|capture| capture.chain.clone());
@@ -1020,10 +1039,8 @@ fn record_btls_metadata(
         *ctx.peer_cert.lock().unwrap() = peer_cert;
         *ctx.peer_cert_chain.lock().unwrap() = peer_cert_chain;
         *ctx.verification_error.lock().unwrap() = auth_error;
-        // profile 路径此处不填 sigalgs/ephemeral：btls 的安全包装没暴露对应 getter，
-        // 但底层是可取的（`SslRef::curve()`、`SSL_get_shared_sigalgs`，后者见生成的
-        // btls-sys bindings；Android 因 prefix-symbols 改名，只能经 bindings 调用）。
-        // 属「未接线」而非「上游不可能」，排期见 react-native-nitro-net/docs/m3_implementation_plan.md T3。
+        *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
+        *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
     }
 }
 
@@ -1375,9 +1392,26 @@ pub async fn handle_tls_socket_connection_with_profile(
         }
 
         record_btls_metadata(id, stream.ssl(), &verification);
-        let net_stream = match stream {
-            ProfileTlsStream::Direct(stream) => NetStream::BtlsClient(stream),
-            ProfileTlsStream::OverRustls(stream) => NetStream::BtlsClientOverTls(stream),
+        // 共享句柄：socket 任务与 EKM getter 必须看到同一个 Ssl
+        let shared = match stream {
+            ProfileTlsStream::Direct(stream) => {
+                crate::stream::SharedProfileTls::Direct(crate::stream::SharedBtlsStream::new(stream))
+            }
+            ProfileTlsStream::OverRustls(stream) => crate::stream::SharedProfileTls::OverRustls(
+                crate::stream::SharedBtlsStream::new(stream),
+            ),
+        };
+        if let Some(ctx) = SOCKET_MAP.get(&id) {
+            *ctx.shared_tls_stream.lock().unwrap() =
+                Some(crate::context::TlsStreamRef::Btls(shared.clone()));
+        }
+        let net_stream = match &shared {
+            crate::stream::SharedProfileTls::Direct(stream) => {
+                NetStream::BtlsClient(stream.clone())
+            }
+            crate::stream::SharedProfileTls::OverRustls(stream) => {
+                NetStream::BtlsClientOverTls(stream.clone())
+            }
         };
         spawn_socket_tasks(id, net_stream);
         emit_event(id, NET_EVENT_CONNECT, &[]);
@@ -1785,8 +1819,10 @@ pub async fn handle_unix_tls_socket_connection(
             let protocol_version = conn.protocol_version().map(|v| format!("{:?}", v));
             let cipher_suite = conn.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
             let alpn = conn.alpn_protocol().map(|a| String::from_utf8_lossy(a).into_owned());
-            let ephemeral = conn.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name()));
-            let sigalgs = conn.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
+            let ephemeral = conn
+                .negotiated_key_exchange_group()
+                .map(|group| ephemeral_key_info_json(&format!("{:?}", group.name())));
+            let sigalgs = Some("[]".to_string());
             
             // Wrap in SharedClientTlsStream for export_keying_material support
             let shared_stream = crate::stream::SharedClientTlsStream::<tokio::net::UnixStream>::new(tls_stream);

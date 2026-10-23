@@ -77,6 +77,9 @@ pub enum TlsStreamRef {
     ClientUnix(crate::stream::SharedClientTlsStream<tokio::net::UnixStream>),
     #[cfg(unix)]
     ServerUnix(crate::stream::SharedServerTlsStream<tokio::net::UnixStream>),
+    /// impersonated（btls）：H1 的 EKM getter 与 socket 任务共用同一个 Ssl
+    #[cfg(feature = "impersonate")]
+    Btls(crate::stream::SharedProfileTls),
 }
 
 // -----------------------------------------------------------------------------

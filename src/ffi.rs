@@ -869,6 +869,87 @@ pub unsafe extern "C" fn net_http2_get_protocol(
 ///
 /// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
 #[no_mangle]
+pub unsafe extern "C" fn net_http2_get_ephemeral_key_info(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    #[cfg(feature = "impersonate")]
+    {
+        let value = crate::h2_session::session_metadata(id)
+            .and_then(|metadata| metadata.ephemeral_key_info);
+        write_h2_string(value, buf, len)
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_get_shared_sigalgs(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    #[cfg(feature = "impersonate")]
+    {
+        let value = crate::h2_session::session_metadata(id)
+            .and_then(|metadata| metadata.shared_sigalgs);
+        write_h2_string(value, buf, len)
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
+}
+
+/// H2 session 的 `exportKeyingMaterial`（T3）。语义/参数校验与
+/// `net_socket_export_keying_material` 一致。
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_export_keying_material(
+    id: u32,
+    length: usize,
+    label: *const c_char,
+    context: *const u8,
+    context_len: usize,
+    buf: *mut u8,
+    buf_len: usize,
+) -> c_int {
+    #[cfg(feature = "impersonate")]
+    {
+        const MAX_EXPORT_LEN: usize = 64 * 1024;
+        if label.is_null() || buf.is_null() || buf_len < length || length == 0 || length > MAX_EXPORT_LEN {
+            return -2;
+        }
+        let label = CStr::from_ptr(label).to_string_lossy();
+        let context_opt = if context.is_null() || context_len == 0 {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(context, context_len))
+        };
+        let mut output = vec![0u8; length];
+        return match crate::h2_session::export_keying_material(id, &mut output, &label, context_opt) {
+            Ok(()) => {
+                std::ptr::copy_nonoverlapping(output.as_ptr(), buf, length);
+                length as c_int
+            }
+            Err(error) => {
+                error!("h2 session {} export_keying_material failed: {}", id, error);
+                -1
+            }
+        };
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, length, label, context, context_len, buf, buf_len);
+        0
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn net_http2_get_cipher(id: u32, buf: *mut c_char, len: usize) -> usize {
     #[cfg(feature = "impersonate")]
     {
@@ -2847,6 +2928,24 @@ pub unsafe extern "C" fn net_socket_export_keying_material(
                 #[cfg(unix)]
                 crate::context::TlsStreamRef::ServerUnix(shared) => {
                     shared.export_keying_material_sync(length, label_bytes, context_opt)
+                }
+                #[cfg(feature = "impersonate")]
+                crate::context::TlsStreamRef::Btls(shared) => {
+                    let mut output = vec![0u8; length];
+                    let label = String::from_utf8_lossy(label_bytes);
+                    return match shared.export_keying_material(&mut output, &label, context_opt) {
+                        Ok(()) => {
+                            debug!("Socket {} exported {} bytes via btls", id, length);
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(output.as_ptr(), buf, length);
+                            }
+                            length as c_int
+                        }
+                        Err(error) => {
+                            error!("Socket {} btls export_keying_material failed: {}", id, error);
+                            -1
+                        }
+                    };
                 }
             };
 

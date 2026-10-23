@@ -224,6 +224,20 @@ uintptr_t net_http2_get_protocol(uint32_t id, char *buf, uintptr_t len);
 /// # Safety
 ///
 /// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
+uintptr_t net_http2_get_ephemeral_key_info(uint32_t id, char *buf, uintptr_t len);
+
+uintptr_t net_http2_get_shared_sigalgs(uint32_t id, char *buf, uintptr_t len);
+
+/// H2 session 的 `exportKeyingMaterial`（T3）。语义/参数校验与
+/// `net_socket_export_keying_material` 一致。
+int net_http2_export_keying_material(uint32_t id,
+                                     uintptr_t length,
+                                     const char *label,
+                                     const uint8_t *context,
+                                     uintptr_t context_len,
+                                     uint8_t *buf,
+                                     uintptr_t buf_len);
+
 uintptr_t net_http2_get_cipher(uint32_t id, char *buf, uintptr_t len);
 
 /// # Safety
@@ -481,13 +495,11 @@ void net_listen_tls_unix(uint32_t id, const char *path, int backlog, uint32_t se
 
 bool net_is_session_reused(uint32_t id);
 
-/// 读取本 socket 关联的 session 数据。
+/// 读取本 socket 关联的 session DER。
 ///
-/// **注意：rustls 0.23 不暴露 session 的序列化。** 会话值是 (ticket, secret) 对，
-/// secret 由 rustls 内部持有、不会序列化成字节，因此这里无法像 Node 那样交出一个
-/// 可复用的 session Buffer。没有真实数据时返回 0，**不再返回伪造的 dummy**
-/// （假实现比没有更糟，见 R-M2）。要复用会话请依赖 rustls 自己的会话缓存
-/// （`runtime::CLIENT_SESSION_STORE`）：同一 host 的后续连接会自动命中。
+/// impersonated（btls）连接：返回握手后的 session；票据到达后是**可复用**的票据 session
+/// （T2，§1.24）。默认 rustls 连接：rustls 0.23 不把 session 序列化成字节，返回 0；
+/// 复用由 `runtime::CLIENT_SESSION_STORE` 内部完成（#67 记录该字节语义的缺口）。
 /// # Safety
 ///
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），
