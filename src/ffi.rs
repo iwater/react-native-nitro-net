@@ -45,6 +45,21 @@ fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+/// 非 Android 平台的日志初始化：**默认关**。
+///
+/// node 的 https 客户端不会把 TLS 握手失败写到 stderr；而 `env_logger::try_init()`
+/// 的默认级别是 **error** ⇒ 本库每遇到一次证书校验失败就多打一行
+/// `[<ISO8601> ERROR rust_c_net::socket] TLS handshake failed for socket N: ...`。
+/// 矩阵 `case_core_http` 为此登记过一条 stderr 豁免，也就是 M3-T0 唯一的 KNOWN ×1。
+///
+/// 需要诊断时用法不变：`RUST_LOG=debug`（或 `RUST_LOG=rust_c_net=debug`）。
+/// Android 不走这里 —— 那边是 `android_logger` 写 logcat，属于平台惯例，不是 stderr 污染。
+#[cfg(not(target_os = "android"))]
+fn init_env_logger() {
+    let _ = env_logger::Builder::from_env(env_logger::Env::new().filter_or("RUST_LOG", "off"))
+        .try_init();
+}
+
 #[no_mangle]
 // callback 声明成 Option 而不是裸的 CallbackPtr：C 侧传 NULL 时，非 Option 的
 // fn 指针是**非空类型**，Rust 会把它当成有效指针存进 GLOBAL_CALLBACK，之后
@@ -56,6 +71,7 @@ fn ensure_crypto_provider() {
 // `void net_init(Option<CallbackPtr>, ...)` + 一个只有前向声明的
 // `template<typename T> struct Option;` —— C++ 侧拿到不完整类型，编译不过。
 // 内联写开后 cbindgen 认得出来，生成的仍是 `void net_init(CallbackPtr, ...)`。
+
 /// # Safety
 ///
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），
@@ -79,7 +95,7 @@ pub unsafe extern "C" fn net_init(
         );
     }
     #[cfg(not(target_os = "android"))]
-    let _ = env_logger::try_init();
+    init_env_logger();
     // Ensure Runtime is initialized (uses default config)
     let _ = get_runtime();
     *GLOBAL_CALLBACK.lock().unwrap() = callback.map(|cb| (cb, SendPtr(context)));
@@ -122,7 +138,7 @@ pub unsafe extern "C" fn net_init_with_config(
         );
     }
     #[cfg(not(target_os = "android"))]
-    let _ = env_logger::try_init();
+    init_env_logger();
 
     // Try to initialize Runtime with specified config
     // Note: OnceCell only allows initialization once, subsequent calls will ignore config
