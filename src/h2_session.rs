@@ -718,10 +718,33 @@ async fn handle_command(state: &Arc<SessionState>, session_id: u32, command: Ses
                 if let Some(tx) = handle.body_tx.as_ref() {
                     match tx.try_send(BodyCommand::Data(data)) {
                         Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
+                        Err(mpsc::error::TrySendError::Full(cmd)) => {
+                            // ⚠️ 原来这里写的是 `Full(_) => { blocked.store(true) }`：**payload 被丢了**。
+                            // 走到这一支的 Write 是 `try_write()` 在「请求还没注册」（JS 在
+                            // `request()` 之后同步连写）时经 `dispatch()` 排进来的，而那条路径
+                            // 已经给 JS 回了 `true`（= 已收下）⇒ JS 不会重试 ⇒ **静默丢字节**。
+                            // 实测形态（#59）：8 MiB 上传偶发少 2~5 个 32 KiB chunk，
+                            // 客户端 `sent` 满、服务端正常收到 END_STREAM，两端都不报错。
+                            // 现在等容量：顺序仍由本任务串行保证；代价是这段时间本会话的命令循环
+                            // 不处理其它流的命令，而 drive_body 正在排空 ⇒ 有界且短暂。
+                            // 快速路径（请求已注册时 JS 直接 `try_write`）依旧用 try_send，
+                            // 满了就照实返回 false，由 JS 背压重试 —— 那条路径本来就不丢数据。
                             handle.blocked.store(true, Ordering::SeqCst);
+                            if tx.send(cmd).await.is_err() {
+                                debug!(
+                                    "h2 session {} stream {}: body channel closed while writing",
+                                    session_id, request_id
+                                );
+                            }
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            // 流已经被 drive_body 收尾（End/Abort 之后）—— 这时候的写入
+                            // 本来就不该再有机会上线，丢掉是正确行为，但要在日志里留痕。
+                            debug!(
+                                "h2 session {} stream {}: body channel closed before write",
+                                session_id, request_id
+                            );
+                        }
                     }
                 }
             }
