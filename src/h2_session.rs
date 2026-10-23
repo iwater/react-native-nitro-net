@@ -847,7 +847,7 @@ pub async fn run_session(
         return;
     }
 
-    let verification: crate::impersonate::VerificationSink =
+    let verification: crate::impersonate::TlsCaptureSink =
         Arc::new(Mutex::new(Default::default()));
     let stream = match establish_profile_tls(
         id,

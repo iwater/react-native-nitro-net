@@ -963,7 +963,7 @@ pub async fn handle_tls_socket_connection(
 fn record_btls_metadata(
     id: u32,
     ssl: &btls::ssl::SslRef,
-    verification: &crate::impersonate::VerificationSink,
+    verification: &crate::impersonate::TlsCaptureSink,
 ) {
     let protocol = ssl.version_str().replace('.', "_");
     let cipher = ssl.current_cipher().map(|c| c.name().to_string());
@@ -1104,7 +1104,7 @@ impl ProfileTlsStream {
 async fn btls_profile_handshake<IO>(
     ssl: btls::ssl::Ssl,
     io: IO,
-    verification: &crate::impersonate::VerificationSink,
+    verification: &crate::impersonate::TlsCaptureSink,
 ) -> Result<tokio_btls::SslStream<IO>, ProfileConnectError>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
@@ -1153,7 +1153,7 @@ pub(crate) async fn establish_profile_tls(
     opts: &crate::impersonate::TlsOptions,
     proxy: Option<&ProxyConfig>,
     keylog_sink: crate::impersonate::KeylogSink,
-    verification: &crate::impersonate::VerificationSink,
+    verification: &crate::impersonate::TlsCaptureSink,
 ) -> Result<ProfileTlsStream, ProfileConnectError> {
     let (connect_host, connect_port) = match proxy {
         Some(p) => (p.host().to_string(), p.port()),
@@ -1267,7 +1267,7 @@ pub async fn handle_tls_socket_connection_with_profile(
     proxy: Option<ProxyConfig>,
 ) {
     let mut attempt = 0usize;
-    let verification: crate::impersonate::VerificationSink =
+    let verification: crate::impersonate::TlsCaptureSink =
         Arc::new(std::sync::Mutex::new(Default::default()));
     loop {
         // 重拨（h2→h1）会重新握手：上一跳的链/错误不能留给下一跳
