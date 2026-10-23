@@ -85,6 +85,7 @@ fn profile_without_http2_still_parses_for_h1() {
         "example.com",
         1,
         rust_c_net::impersonate::KeylogSink::Socket,
+        None,
     )
     .expect("h1-only profile must still build an SSL object");
 }
@@ -127,15 +128,15 @@ fn maps_verify_results_to_node_codes() {
 fn builds_ssl_for_the_chrome_profile() {
     let profile = parse_profile(PROFILE_JSON).unwrap();
     let opts = parse_options(None).unwrap();
-    build_ssl(&profile, &opts, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket).expect("build_ssl should accept the profile");
+    build_ssl(&profile, &opts, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None).expect("build_ssl should accept the profile");
 
     let mut no_verify = opts.clone();
     no_verify.reject_unauthorized = false;
-    build_ssl(&profile, &no_verify, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket).expect("rejectUnauthorized=false should build");
+    build_ssl(&profile, &no_verify, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None).expect("rejectUnauthorized=false should build");
 
     let mut h1_only = opts.clone();
     h1_only.force_http1 = true;
-    build_ssl(&profile, &h1_only, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket).expect("force_http1 should build");
+    build_ssl(&profile, &h1_only, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None).expect("force_http1 should build");
 }
 
 #[test]
@@ -147,14 +148,14 @@ fn surfaces_invalid_fingerprint_values() {
     let mut broken = profile.clone();
     broken.tls.cipher_list = "NOT-A-CIPHER".to_string();
     assert!(
-        build_ssl(&broken, &opts, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket).is_err(),
+        build_ssl(&broken, &opts, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None).is_err(),
         "invalid cipher list must fail"
     );
 
     let mut broken = profile;
     broken.tls.curves_list = "NOT-A-CURVE".to_string();
     assert!(
-        build_ssl(&broken, &opts, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket).is_err(),
+        build_ssl(&broken, &opts, "example.com", 1, rust_c_net::impersonate::KeylogSink::Socket, None).is_err(),
         "invalid curves list must fail"
     );
 }
@@ -383,7 +384,7 @@ async fn capture_hello(profile: &rust_c_net::impersonate::TlsProfile) -> Vec<u8>
     });
 
     let opts = parse_options(None).unwrap();
-    let ssl = build_ssl(profile, &opts, "localhost", 1, rust_c_net::impersonate::KeylogSink::Socket).unwrap();
+    let ssl = build_ssl(profile, &opts, "localhost", 1, rust_c_net::impersonate::KeylogSink::Socket, None).unwrap();
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -468,7 +469,7 @@ async fn btls_write_half_reaches_the_tcp_stream() {
 
     let profile = parse_profile(PROFILE_JSON).unwrap();
     let opts = parse_options(None).unwrap();
-    let ssl = build_ssl(&profile, &opts, "localhost", 1, rust_c_net::impersonate::KeylogSink::Socket)
+    let ssl = build_ssl(&profile, &opts, "localhost", 1, rust_c_net::impersonate::KeylogSink::Socket, None)
         .unwrap();
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     // 不需要完成握手：只验证 split 之后写半边仍能拿到底层 TCP 并作用选项。
@@ -496,4 +497,180 @@ async fn btls_write_half_reaches_the_tcp_stream() {
         "set_linger(0) 之后 getsockopt(SO_LINGER) 必须读回 0（reset 依赖它）"
     );
     accept.abort();
+}
+
+const CA_PEM: &str = include_str!("./fixtures/https_proxy/ca.pem");
+const LEAF_PEM: &str = include_str!("./fixtures/https_proxy/proxy.pem");
+const LEAF_KEY: &str = include_str!("./fixtures/https_proxy/proxy.key");
+
+/// 起一个只发**叶证书**的本地 TLS 服务端（`SslAcceptor` 只装一张 cert）。
+async fn spawn_leaf_server() -> (u16, tokio::task::JoinHandle<()>) {
+    use btls::pkey::PKey;
+    use btls::ssl::{Ssl, SslAcceptor, SslMethod};
+    use btls::x509::X509;
+    use std::pin::Pin;
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor
+            .set_certificate(&X509::from_pem(LEAF_PEM.as_bytes()).unwrap())
+            .unwrap();
+        acceptor
+            .set_private_key(&PKey::private_key_from_pem(LEAF_KEY.as_bytes()).unwrap())
+            .unwrap();
+        let acceptor = acceptor.build();
+        let ssl = Ssl::new(acceptor.context()).unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = tokio_btls::SslStream::new(ssl, tcp).unwrap();
+        let _ = Pin::new(&mut stream).accept().await;
+        let mut buf = [0u8; 1];
+        let _ = stream.read(&mut buf).await;
+    });
+    (port, server)
+}
+
+/// 跑一次握手，返回 `build_ssl` 捕获的已验证链（没有则 None）与原始校验错误码/深度。
+async fn capture_verified_chain(
+    ca: Option<&str>,
+    reject_unauthorized: bool,
+) -> (Option<Vec<Vec<u8>>>, Option<(i32, u32)>) {
+    use rust_c_net::impersonate::{KeylogSink, VerificationSink};
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+
+    let (port, server) = spawn_leaf_server().await;
+
+    let profile = parse_profile(PROFILE_JSON).unwrap();
+    let mut opts = parse_options(None).unwrap();
+    opts.reject_unauthorized = reject_unauthorized;
+    if let Some(ca) = ca {
+        opts.ca = vec![ca.to_string()];
+    }
+    let sink: VerificationSink = Arc::new(Mutex::new(Default::default()));
+    let ssl = build_ssl(
+        &profile,
+        &opts,
+        "localhost",
+        1,
+        KeylogSink::Socket,
+        Some(sink.clone()),
+    )
+    .unwrap();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut client = tokio_btls::SslStream::new(ssl, tcp).unwrap();
+    Pin::new(&mut client).connect().await.unwrap();
+    let (captured, failure) = {
+        let capture = sink.lock().unwrap();
+        (
+            capture.chain.clone(),
+            capture.failure.map(|(error, depth)| (error.as_raw(), depth)),
+        )
+    };
+    drop(client);
+    let _ = server.await;
+    (captured, failure)
+}
+
+/// #64：`getPeerCertificate(true)` 用**已验证链** —— 服务端只发叶证书时，node 也会用
+/// 信任库把根补齐（实测：发叶/发全链 × rejectUnauthorized true/false 四组都是叶→根；
+/// 信任库建不出链时才退回对端下发的链）。
+#[tokio::test]
+async fn verified_chain_includes_the_trust_store_root() {
+    use btls::x509::X509;
+
+    let leaf_der = X509::from_pem(LEAF_PEM.as_bytes()).unwrap().to_der().unwrap();
+    let ca_der = X509::from_pem(CA_PEM.as_bytes()).unwrap().to_der().unwrap();
+
+    let (verified, failure) = capture_verified_chain(Some(CA_PEM), true).await;
+    assert_eq!(failure, None, "验证成功时不能留校验错误");
+    let verified = verified.expect("验证成功时必须捕获已验证链");
+    assert_eq!(verified.len(), 2, "叶 + 信任库根");
+    assert_eq!(verified[0], leaf_der, "叶必须在第一位");
+    assert_eq!(verified[1], ca_der, "第二位必须是信任库里的根（服务端没发它）");
+
+    // node 实测：rejectUnauthorized:false 时只要链能建出来，detailed 依然带根。
+    let (no_verify, failure) = capture_verified_chain(Some(CA_PEM), false).await;
+    assert_eq!(failure, None);
+    assert_eq!(no_verify.expect("rejectUnauthorized=false 也要补链"), verified);
+
+    // 信任库建不出链 ⇒ 退回对端链（服务端只发叶 ⇒ 只剩叶）。node 同形。
+    let (none, failure) = capture_verified_chain(None, false).await;
+    assert!(none.is_none(), "未知 CA 时不能伪造已验证链，必须留给调用方退回对端链");
+    assert_eq!(
+        failure,
+        Some((20, 0)),
+        "BoringSSL 原始码应为 UNABLE_TO_GET_ISSUER_CERT_LOCALLY(20) 且失败在叶层(depth=0)"
+    );
+
+    // node/OpenSSL 的最终码会把「叶层 20」收敛成 21（实测 openssl s_client）；
+    // 链上更高层的 20 保持原样。这条是 `authorizationError` / H2 错误码的共同判据。
+    use rust_c_net::impersonate::{map_verify_failure, VerificationCapture};
+    let leaf_level = VerificationCapture {
+        chain: None,
+        failure: Some((X509VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY, 0)),
+    };
+    assert_eq!(
+        map_verify_failure(&leaf_level),
+        Some("UNABLE_TO_VERIFY_LEAF_SIGNATURE")
+    );
+    let higher_level = VerificationCapture {
+        chain: None,
+        failure: Some((X509VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY, 1)),
+    };
+    assert_eq!(
+        map_verify_failure(&higher_level),
+        Some("UNABLE_TO_GET_ISSUER_CERT_LOCALLY")
+    );
+}
+
+/// 自定义 cert-verify 回调必须保持 BoringSSL 的失败语义：`rejectUnauthorized` 时校验
+/// 失败仍要中止握手（回调返回 false），且失败码用 node 的最终码。否则「补链」会把
+/// 本应失败的连接放行 —— 这是比链形状更严重的假绿。
+#[tokio::test]
+async fn rejected_verification_still_aborts_the_handshake() {
+    use rust_c_net::impersonate::{map_verify_failure, KeylogSink, VerificationSink};
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+
+    let (port, server) = spawn_leaf_server().await;
+    let profile = parse_profile(PROFILE_JSON).unwrap();
+    let opts = parse_options(None).unwrap(); // 默认 reject_unauthorized=true，且不带 ca
+    let sink: VerificationSink = Arc::new(Mutex::new(Default::default()));
+    let ssl = build_ssl(
+        &profile,
+        &opts,
+        "localhost",
+        1,
+        KeylogSink::Socket,
+        Some(sink.clone()),
+    )
+    .unwrap();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut client = tokio_btls::SslStream::new(ssl, tcp).unwrap();
+    assert!(
+        Pin::new(&mut client).connect().await.is_err(),
+        "校验失败必须中止握手，不能被自定义回调放行"
+    );
+    let capture = sink.lock().unwrap();
+    assert_eq!(capture.chain, None, "失败的握手不能留下已验证链");
+    assert_eq!(
+        capture.failure.map(|(error, depth)| (error.as_raw(), depth)),
+        Some((20, 0)),
+        "失败点应在叶层，BoringSSL 原始码 20"
+    );
+    assert_eq!(
+        map_verify_failure(&capture),
+        Some("UNABLE_TO_VERIFY_LEAF_SIGNATURE"),
+        "node 的最终码是 21（openssl s_client 先 20 后 21）"
+    );
+    drop(capture);
+    drop(client);
+    let _ = server.await;
 }

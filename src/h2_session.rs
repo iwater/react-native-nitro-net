@@ -847,6 +847,8 @@ pub async fn run_session(
         return;
     }
 
+    let verification: crate::impersonate::VerificationSink =
+        Arc::new(Mutex::new(Default::default()));
     let stream = match establish_profile_tls(
         id,
         &host,
@@ -858,6 +860,7 @@ pub async fn run_session(
         // H2 的 keylog 必须走 session 事件通道（#61）：id 相同但事件号不同，
         // 用 socket 那套号会被 JS 当成未知事件丢掉。
         crate::impersonate::KeylogSink::Session,
+        &verification,
     )
     .await
     {
@@ -904,18 +907,31 @@ pub async fn run_session(
             .map(|cipher| cipher.name().to_string());
         metadata.alpn = alpn.clone();
         metadata.peer_cert = ssl.peer_certificate().and_then(|cert| cert.to_der().ok());
-        metadata.peer_cert_chain = ssl
-            .peer_cert_chain()
-            .map(|stack| stack.iter().filter_map(|c| c.to_der().ok()).collect::<Vec<_>>())
+        // 与 H1 同一条 node 规则：验证成功用已验证链（信任库补齐根），否则退回对端链。
+        let capture = verification.lock().ok();
+        metadata.peer_cert_chain = capture
+            .as_ref()
+            .and_then(|capture| capture.chain.clone())
+            .or_else(|| {
+                ssl.peer_cert_chain()
+                    .map(|stack| stack.iter().filter_map(|c| c.to_der().ok()).collect::<Vec<_>>())
+            })
             .filter(|v| !v.is_empty())
             .or_else(|| metadata.peer_cert.clone().map(|leaf| vec![leaf]));
         metadata.local_address = local_address;
         metadata.remote_address = remote_address;
         metadata.session_reused = false;
-        metadata.authorization_error = ssl
-            .verify_result()
-            .err()
-            .map(|error| crate::impersonate::map_verify_error(error).to_string());
+        metadata.authorization_error = capture
+            .as_ref()
+            .and_then(|capture| crate::impersonate::map_verify_failure(capture))
+            .map(str::to_string)
+            .or_else(|| {
+                // 会话复用时握手回调不跑；退回 session 里保存的校验结果
+                ssl.verify_result()
+                    .err()
+                    .map(crate::impersonate::map_verify_error)
+                    .map(str::to_string)
+            });
     }
 
     let mut builder = client::Builder::new();

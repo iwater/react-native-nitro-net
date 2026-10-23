@@ -960,19 +960,45 @@ pub async fn handle_tls_socket_connection(
 // -----------------------------------------------------------------------------
 
 #[cfg(feature = "impersonate")]
-fn record_btls_metadata(id: u32, ssl: &btls::ssl::SslRef) {
+fn record_btls_metadata(
+    id: u32,
+    ssl: &btls::ssl::SslRef,
+    verification: &crate::impersonate::VerificationSink,
+) {
     let protocol = ssl.version_str().replace('.', "_");
     let cipher = ssl.current_cipher().map(|c| c.name().to_string());
     let alpn = ssl
         .selected_alpn_protocol()
         .map(|p| String::from_utf8_lossy(p).to_string());
     let peer_cert = ssl.peer_certificate().and_then(|c| c.to_der().ok());
-    // 对端**下发**的链（`SSL_get_peer_cert_chain`）。没有时退回单张 leaf。
-    let peer_cert_chain: Option<Vec<Vec<u8>>> = ssl
-        .peer_cert_chain()
-        .map(|stack| stack.iter().filter_map(|c| c.to_der().ok()).collect::<Vec<_>>())
+    // node 优先给已验证链（信任库补齐根）；验证失败时它退回对端**下发**的链。
+    // 这条规则由握手回调实现的 verify_cert 结果决定，见 `build_ssl`。
+    let captured = verification.lock().ok().and_then(|capture| capture.chain.clone());
+    let peer_cert_chain: Option<Vec<Vec<u8>>> = captured
+        .or_else(|| {
+            ssl.peer_cert_chain().map(|stack| {
+                stack
+                    .iter()
+                    .filter_map(|c| c.to_der().ok())
+                    .collect::<Vec<_>>()
+            })
+        })
         .filter(|v| !v.is_empty())
         .or_else(|| peer_cert.clone().map(|leaf| vec![leaf]));
+    // `rejectUnauthorized:false` 时握手会成功，但校验结果必须留给 `authorizationError`
+    // （node 实测：未知 CA 时该属性是 UNABLE_TO_VERIFY_LEAF_SIGNATURE，而不是空）。
+    let auth_error = verification
+        .lock()
+        .ok()
+        .and_then(|capture| crate::impersonate::map_verify_failure(&capture))
+        .map(str::to_string)
+        .or_else(|| {
+            // 会话复用时握手回调不跑；此时退回 session 里保存的校验结果（没有深度可用）
+            ssl.verify_result()
+                .err()
+                .map(crate::impersonate::map_verify_error)
+                .map(str::to_string)
+        });
 
     if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
         *ctx.protocol.lock().unwrap() = Some(protocol);
@@ -980,6 +1006,7 @@ fn record_btls_metadata(id: u32, ssl: &btls::ssl::SslRef) {
         *ctx.alpn.lock().unwrap() = alpn;
         *ctx.peer_cert.lock().unwrap() = peer_cert;
         *ctx.peer_cert_chain.lock().unwrap() = peer_cert_chain;
+        *ctx.verification_error.lock().unwrap() = auth_error;
         // profile 路径此处不填 sigalgs/ephemeral：btls 的安全包装没暴露对应 getter，
         // 但底层是可取的（`SslRef::curve()`、`SSL_get_shared_sigalgs`，后者见生成的
         // btls-sys bindings；Android 因 prefix-symbols 改名，只能经 bindings 调用）。
@@ -1077,6 +1104,7 @@ impl ProfileTlsStream {
 async fn btls_profile_handshake<IO>(
     ssl: btls::ssl::Ssl,
     io: IO,
+    verification: &crate::impersonate::VerificationSink,
 ) -> Result<tokio_btls::SslStream<IO>, ProfileConnectError>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
@@ -1087,11 +1115,19 @@ where
     match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
         Ok(Ok(())) => Ok(stream),
         Ok(Err(e)) => {
-            let verify_code = stream
-                .ssl()
-                .verify_result()
-                .err()
-                .map(crate::impersonate::map_verify_error);
+            // 证书校验失败时优先用握手回调捕获的（码, 深度）：`ssl.verify_result()` 少了
+            // 深度，BoringSSL 的 20 在 node 那里会收敛成最终的 21。
+            let verify_code = verification
+                .lock()
+                .ok()
+                .and_then(|capture| crate::impersonate::map_verify_failure(&capture))
+                .or_else(|| {
+                    stream
+                        .ssl()
+                        .verify_result()
+                        .err()
+                        .map(crate::impersonate::map_verify_error)
+                });
             Err(ProfileConnectError::Handshake {
                 message: e.to_string(),
                 verify_code,
@@ -1117,6 +1153,7 @@ pub(crate) async fn establish_profile_tls(
     opts: &crate::impersonate::TlsOptions,
     proxy: Option<&ProxyConfig>,
     keylog_sink: crate::impersonate::KeylogSink,
+    verification: &crate::impersonate::VerificationSink,
 ) -> Result<ProfileTlsStream, ProfileConnectError> {
     let (connect_host, connect_port) = match proxy {
         Some(p) => (p.host().to_string(), p.port()),
@@ -1169,9 +1206,16 @@ pub(crate) async fn establish_profile_tls(
         connect_via_proxy(&mut outer, host, port, proxy.unwrap())
             .await
             .map_err(ProfileConnectError::Proxy)?;
-        let ssl = crate::impersonate::build_ssl(profile, opts, server_name, id, keylog_sink)
-            .map_err(ProfileConnectError::Build)?;
-        let inner = btls_profile_handshake(ssl, outer).await?;
+        let ssl = crate::impersonate::build_ssl(
+            profile,
+            opts,
+            server_name,
+            id,
+            keylog_sink,
+            Some(verification.clone()),
+        )
+        .map_err(ProfileConnectError::Build)?;
+        let inner = btls_profile_handshake(ssl, outer, verification).await?;
         return Ok(ProfileTlsStream::OverRustls(inner));
     }
 
@@ -1181,10 +1225,17 @@ pub(crate) async fn establish_profile_tls(
             .await
             .map_err(ProfileConnectError::Proxy)?;
     }
-    let ssl = crate::impersonate::build_ssl(profile, opts, server_name, id, keylog_sink)
-        .map_err(ProfileConnectError::Build)?;
+    let ssl = crate::impersonate::build_ssl(
+        profile,
+        opts,
+        server_name,
+        id,
+        keylog_sink,
+        Some(verification.clone()),
+    )
+    .map_err(ProfileConnectError::Build)?;
     Ok(ProfileTlsStream::Direct(
-        btls_profile_handshake(ssl, tcp).await?,
+        btls_profile_handshake(ssl, tcp, verification).await?,
     ))
 }
 
@@ -1216,7 +1267,11 @@ pub async fn handle_tls_socket_connection_with_profile(
     proxy: Option<ProxyConfig>,
 ) {
     let mut attempt = 0usize;
+    let verification: crate::impersonate::VerificationSink =
+        Arc::new(std::sync::Mutex::new(Default::default()));
     loop {
+        // 重拨（h2→h1）会重新握手：上一跳的链/错误不能留给下一跳
+        *verification.lock().unwrap() = Default::default();
         let mut attempt_opts = opts.clone();
         attempt_opts.force_http1 = opts.force_http1 || attempt > 0;
         let stream = match establish_profile_tls(
@@ -1229,6 +1284,7 @@ pub async fn handle_tls_socket_connection_with_profile(
             proxy.as_ref(),
             // H1 这一支发的是 socket 事件通道的 keylog 号
             crate::impersonate::KeylogSink::Socket,
+            &verification,
         )
         .await
         {
@@ -1259,7 +1315,7 @@ pub async fn handle_tls_socket_connection_with_profile(
             continue;
         }
 
-        record_btls_metadata(id, stream.ssl());
+        record_btls_metadata(id, stream.ssl(), &verification);
         // 复用标志：M1 不做 BoringSSL session 复用
         if let Some(ctx) = SOCKET_MAP.get(&id) {
             *ctx.is_session_reused.lock().unwrap() = false;

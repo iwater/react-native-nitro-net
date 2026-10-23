@@ -7,6 +7,7 @@
 //!   与「不映射系统根、由 webpki-root-certs/用户 ca 决定」的策略冲突。
 
 use serde::Deserialize;
+use std::sync::{Arc, Mutex};
 
 use btls::pkey::PKey;
 use btls::pkcs12::Pkcs12;
@@ -349,10 +350,28 @@ pub fn map_verify_error(result: X509VerifyError) -> &'static str {
         "CERT_HAS_EXPIRED"
     } else if result == X509VerifyError::UNABLE_TO_VERIFY_LEAF_SIGNATURE {
         "UNABLE_TO_VERIFY_LEAF_SIGNATURE"
+    } else if result == X509VerifyError::UNABLE_TO_GET_ISSUER_CERT {
+        "UNABLE_TO_GET_ISSUER_CERT"
+    } else if result == X509VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY {
+        "UNABLE_TO_GET_ISSUER_CERT_LOCALLY"
     } else if result == X509VerifyError::HOSTNAME_MISMATCH {
         "ERR_TLS_CERT_ALTNAME_INVALID"
     } else {
         "CERT_REJECTED"
+    }
+}
+
+/// 把捕获到的失败映射成 node 的 `err.code`（含 OpenSSL 的最终码收敛）。
+///
+/// BoringSSL 在「叶的签发者找不到」时只报 20；OpenSSL/node 会把它收敛成最终的 21
+/// （实测 `openssl s_client`：先打印 num=20，最后 `Verify return code: 21`）。
+/// 深度 0 = 失败发生在叶层；链上更高层失败（如中间证书缺签发者）OpenSSL 保持 20。
+pub fn map_verify_failure(capture: &VerificationCapture) -> Option<&'static str> {
+    let (error, depth) = capture.failure?;
+    if error == X509VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY && depth == 0 {
+        Some("UNABLE_TO_VERIFY_LEAF_SIGNATURE")
+    } else {
+        Some(map_verify_error(error))
     }
 }
 
@@ -437,12 +456,27 @@ impl KeylogSink {
     }
 }
 
+/// 握手期间捕获的校验结果：验证成功时是已验证链（DER，叶在前）；失败时是错误码 + 深度。
+///
+/// 为什么还要深度：BoringSSL 对「叶的签发者找不到」只报 20
+/// （UNABLE_TO_GET_ISSUER_CERT_LOCALLY），而 node/OpenSSL 的**最终**码是 21
+/// （UNABLE_TO_VERIFY_LEAF_SIGNATURE，实测 `openssl s_client` 先打印 20 再以 21 收尾）；
+/// 链上更高层失败时 OpenSSL 保持 20。深度是这个区分的唯一可靠依据。
+#[derive(Default)]
+pub struct VerificationCapture {
+    pub chain: Option<Vec<Vec<u8>>>,
+    pub failure: Option<(X509VerifyError, u32)>,
+}
+
+pub type VerificationSink = Arc<Mutex<VerificationCapture>>;
+
 pub fn build_ssl(
     profile: &TlsProfile,
     opts: &TlsOptions,
     server_name: &str,
     socket_id: u32,
     keylog_sink: KeylogSink,
+    verification: Option<VerificationSink>,
 ) -> Result<Ssl, String> {
     let force_http1 = opts.force_http1;
     let mut builder = SslConnector::bare_builder(SslMethod::tls()).map_err(ssl_err)?;
@@ -517,6 +551,38 @@ pub fn build_ssl(
     } else {
         SslVerifyMode::NONE
     });
+
+    // node 的 `getPeerCertificate(true)` 用**已验证链**：服务端只发叶证书时也会用信任库
+    // 补齐根（实测四种组合：发叶/发全链 × rejectUnauthorized true/false，node 都给叶→根；
+    // 验证失败时才退回对端下发的链）。BoringSSL 没有 SSL_get0_verified_chain，但验证回调
+    // 里的 X509_STORE_CTX 就有这条链：自己跑 verify_cert() 再取 chain()。
+    //
+    // BoringSSL 在 SSL_VERIFY_NONE 下**也会**调用这个回调（verify_ret <= 0 只是非致命，
+    // 见 ssl_x509.cc 的 session_verify_cert_chain），所以 rejectUnauthorized:false 时同样
+    // 能补齐根。返回值必须等于默认实现的结果，否则会改变握手失败语义。
+    if let Some(sink) = verification {
+        builder.set_cert_verify_callback(move |ctx| {
+            let verified = ctx.verify_cert().unwrap_or(false);
+            let mut capture = match sink.lock() {
+                Ok(capture) => capture,
+                Err(_) => return verified,
+            };
+            if verified {
+                if let Some(chain) = ctx.chain() {
+                    let ders: Vec<Vec<u8>> = chain
+                        .iter()
+                        .filter_map(|cert| cert.to_der().ok())
+                        .collect();
+                    if !ders.is_empty() {
+                        capture.chain = Some(ders);
+                    }
+                }
+            } else if let Some(error) = ctx.verify_result().err() {
+                capture.failure = Some((error, ctx.error_depth()));
+            }
+            verified
+        });
+    }
 
     if opts.keylog {
         let keylog_event = keylog_sink.event();
