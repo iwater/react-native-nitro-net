@@ -194,6 +194,11 @@ impl ServerCertVerifier for LazyVerifier {
 use rustls::client::ClientSessionStore;
 
 /// Proxy session store that emits events when a new session ticket is received.
+///
+/// 这里**不**写 `is_session_reused`：缓存命中只是"查到一条 session"，不等于恢复成功。
+/// #76 实测：命中后 rustls 仍可能不发 `pre_shared_key`（`client/hs.rs:1108-1126` 的
+/// `compatible_config`/时效检查在 `retrieve()` 里作罢），node 服务端报 reused=false
+/// 而旧标志报 true。真值由 `socket.rs` 从 `handshake_kind()` 取。
 #[derive(Debug)]
 pub struct ProxyClientSessionStore {
     socket_id: u32,
@@ -205,16 +210,6 @@ impl ProxyClientSessionStore {
         Self {
             socket_id,
             inner,
-        }
-    }
-
-    /// 命中缓存 → 写回本 socket 的复用标志
-    ///
-    /// 不能用全局标志：并发握手下会被其他 socket 覆盖，
-    /// 导致 `net_is_session_reused` 返回错误值（见计划 R-M1）。
-    fn mark_session_reused(&self) {
-        if let Some(ctx) = crate::runtime::SOCKET_MAP.get(&self.socket_id) {
-            *ctx.is_session_reused.lock().unwrap() = true;
         }
     }
 }
@@ -244,11 +239,7 @@ impl ClientSessionStore for ProxyClientSessionStore {
 
     fn tls12_session(&self, server_name: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
         debug!("ProxyClientSessionStore: tls12_session lookup for {:?}", server_name);
-        let res = self.inner.tls12_session(server_name);
-        if res.is_some() {
-            self.mark_session_reused();
-        }
-        res
+        self.inner.tls12_session(server_name)
     }
 
     fn remove_tls12_session(&self, server_name: &ServerName<'_>) {
@@ -270,11 +261,7 @@ impl ClientSessionStore for ProxyClientSessionStore {
 
     fn take_tls13_ticket(&self, server_name: &ServerName<'_>) -> Option<Tls13ClientSessionValue> {
         debug!("ProxyClientSessionStore: take_tls13_ticket for {:?}", server_name);
-        let res = self.inner.take_tls13_ticket(&server_name.to_owned());
-        if res.is_some() {
-            self.mark_session_reused();
-        }
-        res
+        self.inner.take_tls13_ticket(&server_name.to_owned())
     }
 }
 

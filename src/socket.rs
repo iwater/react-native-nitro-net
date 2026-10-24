@@ -660,7 +660,12 @@ fn record_client_tls_metadata(
     id: u32,
     session: &tokio_rustls::rustls::ClientConnection,
     verified_chain: Option<Vec<Vec<u8>>>,
-) {
+) -> bool {
+    // 复用真值：`handshake_kind()` 是 rustls 对**这次握手**的判定。
+    // 旧实现读 ProxyClientSessionStore 的命中标志 —— 那只是"缓存查到了一条 session"，
+    // 实测（#76）：命中后 rustls 因 `compatible_config`/时效检查作罢、ClientHello 里
+    // 连 pre_shared_key 扩展都没发，node 服务端报 reused=false，而我们报 true。
+    let resumed = session.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
     let protocol = format!(
         "{:?}",
         session
@@ -700,11 +705,13 @@ fn record_client_tls_metadata(
         *ctx.peer_cert_chain.lock().unwrap() = chain;
         *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
         *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
+        *ctx.is_session_reused.lock().unwrap() = resumed;
         // rustls 0.23 导不出可复用的 session 字节：getSession() 在默认路径返回 undefined，
         // setSession() 的输入也不会被使用。清掉两个槽，避免把注入值当成真实 session。
         *ctx.last_session.lock().unwrap() = None;
         *ctx.pending_session.lock().unwrap() = None;
     }
+    resumed
 }
 
 /// 跑代理握手（CONNECT/SOCKS），带 10s 上限；失败时 emit ERROR 并返回 false。
@@ -786,11 +793,8 @@ where
         return Err(());
     };
 
-    // 复用标志按 socket 清零；外层 TLS#1 的复用不得污染 isSessionReused。
-    // 清零必须发生在**内层**握手之前（见 tests/https_proxy_tests.rs）。
-    if let Some(ctx) = SOCKET_MAP.get(&id) {
-        *ctx.is_session_reused.lock().unwrap() = false;
-    }
+    // 复用标志只由**本次**握手的 handshake_kind 决定（见下方 Ok 分支）：
+    // 外层 TLS#1 的复用不会污染内层（每次握手各写各的，见 tests/https_proxy_tests.rs）。
     debug!("Starting TLS handshake for socket {} with domain {:?}", id, domain);
 
     // 握手必须有上限：对端只 TCP 连上却不完成握手时，这里会一直挂着（R-M9）。
@@ -803,18 +807,12 @@ where
     match handshake {
         Ok(Ok(tls_stream)) => {
             let (_, session) = tls_stream.get_ref();
-            // 复用标志由 ProxyClientSessionStore 在握手过程中直接写回本 socket
-            let is_session_reused = SOCKET_MAP
-                .get(&id)
-                .map(|ctx| *ctx.is_session_reused.lock().unwrap())
-                .unwrap_or(false);
+            let verified_chain = chain_sink.lock().unwrap().clone();
+            let is_session_reused = record_client_tls_metadata(id, session, verified_chain);
             debug!(
                 "TLS handshake successful for socket {}, resumed={}",
                 id, is_session_reused
             );
-
-            let verified_chain = chain_sink.lock().unwrap().clone();
-            record_client_tls_metadata(id, session, verified_chain);
             Ok(crate::stream::SharedClientTlsStream::new(tls_stream))
         }
         Ok(Err(e)) => {
@@ -1858,10 +1856,6 @@ pub async fn handle_unix_tls_socket_connection(
     };
 
     // 3. Handshake
-    // 复用标志按 socket 清零；全局标志会被并发握手互相覆盖（见计划 R-M1）
-    if let Some(ctx) = SOCKET_MAP.get(&id) {
-        *ctx.is_session_reused.lock().unwrap() = false;
-    }
     // 握手必须有上限（R-M9），与 TCP 路径一致
     let handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(p_domain, unix_stream)).await;
     match handshake {
@@ -1879,6 +1873,8 @@ pub async fn handle_unix_tls_socket_connection(
                 .negotiated_key_exchange_group()
                 .map(|group| ephemeral_key_info_json(&format!("{:?}", group.name())));
             let sigalgs = Some("[]".to_string());
+            // 与 TCP 路径同源：复用真值取 handshake_kind，不取会话缓存命中标志（#76）
+            let resumed = conn.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
             
             // Wrap in SharedClientTlsStream for export_keying_material support
             let shared_stream = crate::stream::SharedClientTlsStream::<tokio::net::UnixStream>::new(tls_stream);
@@ -1891,7 +1887,7 @@ pub async fn handle_unix_tls_socket_connection(
                 *ctx.alpn.lock().unwrap() = alpn;
                 *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
                 *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
-                // is_session_reused 已由 ProxyClientSessionStore 直接写回本 socket，此处不再覆盖
+                *ctx.is_session_reused.lock().unwrap() = resumed;
 
                 // Store shared stream for export_keying_material
                 *ctx.shared_tls_stream.lock().unwrap() = Some(crate::context::TlsStreamRef::ClientUnix(shared_stream.clone()));

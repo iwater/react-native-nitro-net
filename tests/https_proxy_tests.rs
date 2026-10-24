@@ -149,7 +149,8 @@ async fn nested_tls_roundtrip_over_https_proxy() {
         .to_string();
     assert!(!local.is_empty(), "local address is empty");
 
-    // 结构保证：非复用连接必须为 false（is_session_reused 的清零在内层握手前）
+    // 结构保证：内层握手的 `handshake_kind()` 自己写标志（#76），
+    // 外层 TLS#1 即使恢复了也不会污染 origin 的 isSessionReused。
     assert!(!net_is_session_reused(id));
 
     let req = b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n";

@@ -17,6 +17,17 @@ use common::{
     EVENT_ERROR,
 };
 
+/// 服务端每 accept 一条连接会 emit EVENT_CONNECTION，data 是 client_id
+///（监听就绪时同类型事件的 data 是 "success"）—— 用于拿服务端的**独立**复用判定。
+fn accepted_ids(server_id: u32) -> Vec<u32> {
+    common::get_events()
+        .into_iter()
+        .filter(|e| e.id == server_id && e.event_type == common::EVENT_CONNECTION)
+        .filter_map(|e| String::from_utf8(e.data).ok())
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect()
+}
+
 #[tokio::test]
 async fn test_tls_handshake_failure_on_plain_server() {
     init_test_env();
@@ -226,14 +237,34 @@ async fn test_tls_session_resumption() {
     // 5. Short sleep to allow the ticket to be received and processed
     tokio::time::sleep(Duration::from_millis(200)).await;
     
-    // 6. Second Connection (Should be RESUMED)
+    // 6. Second Connection
     let client2_id = net_create_socket();
     unsafe { net_connect_tls(client2_id, host.as_ptr(), port as i32, sni.as_ptr(), 0); }
     wait_for_event(client2_id, common::EVENT_CONNECT, 2000).await;
     net_resume(client2_id);
 
-    // Verify RESUMED
-    assert!(net_is_session_reused(client2_id), "Second connection to same host should be resumed");
+    // 【判据用服务端的独立判定，不拿客户端自证】
+    // 服务端每条 accept 都按 `handshake_kind()` 写自己的复用标志（server.rs:240）。
+    let server_ids = accepted_ids(server_id);
+    assert_eq!(server_ids.len(), 2, "服务端未接受两条连接");
+    for (cid, sid) in [(client1_id, server_ids[0]), (client2_id, server_ids[1])] {
+        assert_eq!(
+            net_is_session_reused(cid),
+            net_is_session_reused(sid),
+            "客户端 {cid} 的复用标志与服务端 {sid} 的判定不一致"
+        );
+    }
+    // #76 实测：默认 rustls 路径**不会真的恢复** —— 每条连接都新建 `ClientConfig`，
+    // 其中 `LazyVerifier` 是新的 Arc，而 rustls 在 `retrieve()` 里用 `Weak::ptr_eq`
+    // 比 verifier 身份（`client/hs.rs:1108-1126`）⇒ 判定不兼容，连 `pre_shared_key`
+    // 都不发（ClientHello 里看不到 0x0029；node 服务端同时报 reused=false）。
+    // 旧断言 `assert!(net_is_session_reused(client2_id))` 钉的是"会话缓存命中"这个代理
+    // 指标，等于把假阳性钉成期望值 ⇒ 这里改钉真值。若将来让 config/verifier 按连接参数
+    // 分键复用，这条断言要跟着翻正（登记见 #76）。
+    assert!(
+        !net_is_session_reused(client2_id),
+        "第二次连接目前不会真的会话恢复；若恢复被打通，这条断言需要一起更新"
+    );
 }
 
 #[tokio::test]
