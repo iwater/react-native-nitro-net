@@ -1893,7 +1893,11 @@ pub unsafe extern "C" fn net_get_alpn(id: u32, buf: *mut c_char, len: usize) -> 
 struct CertInfo {
     subject: HashMap<String, String>,
     issuer: HashMap<String, String>,
-    subjectaltname: String,
+    /// #77：node **只在证书确实有 SAN 扩展**时给这个键（非叶 CA 常常没有任何扩展 ⇒
+    /// 键整个消失，实测 v22：无 SAN 的证书 14 个键、`'subjectaltname' in cert === false`）。
+    /// 以前恒给空串，链上条目因此比 node 多一个键。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subjectaltname: Option<String>,
     ca: bool,
     bits: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2194,7 +2198,11 @@ fn peer_certificate_json(der: &[u8]) -> Option<String> {
     let info = CertInfo {
         subject: parse_name(cert.subject()),
         issuer: parse_name(cert.issuer()),
-        subjectaltname: sans.join(", "),
+        // #77：没有 SAN 扩展时**整个键不出现**（与 node 一致），而不是给空串。
+        subjectaltname: {
+            let joined = sans.join(", ");
+            if joined.is_empty() { None } else { Some(joined) }
+        },
         ca,
         bits,
         pubkey: Some(base64::engine::general_purpose::STANDARD.encode(spki.raw)),

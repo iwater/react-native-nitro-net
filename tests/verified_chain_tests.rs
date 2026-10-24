@@ -100,6 +100,16 @@ async fn verified_chain_completes_the_root_on_the_rustls_path() {
     assert_eq!(arr[0]["subject"]["CN"], "localhost", "第一级是叶");
     assert_eq!(arr[1]["subject"]["CN"], "Test Proxy CA", "最后一级是补出来的根");
     assert_eq!(arr[1]["issuer"]["CN"], "Test Proxy CA", "根是自签名");
+    // #77：叶有 SAN ⇒ 键存在；根**没有任何扩展** ⇒ 键整个不出现（node 实测形状，
+    // 以前我们恒给空串，链上条目比 node 多一个键）。
+    assert!(
+        arr[0].get("subjectaltname").is_some(),
+        "有 SAN 的叶证书必须带 subjectaltname: {chain}"
+    );
+    assert!(
+        arr[1].get("subjectaltname").is_none(),
+        "无 SAN 的根不应出现 subjectaltname 键（node 形状）: {chain}"
+    );
     // 叶的 issuerCertificate 应当指向根（JS 侧按 detailed 组装时靠 DN 相等串联）
     assert_eq!(arr[0]["issuer"]["CN"], "Test Proxy CA");
 

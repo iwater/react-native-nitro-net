@@ -151,6 +151,12 @@ async fn test_unix_tls_connection() {
         Some("localhost"),
         "Unix TLS 的叶证书 subject.CN 应为 localhost，实际: {leaf}"
     );
+    // #77：这张测试证书**没有 SAN 扩展** ⇒ node 的 `subjectaltname` 键整个不出现
+    // （实测 v22：无 SAN 的证书 14 个键、`'subjectaltname' in cert === false`）。
+    assert!(
+        leaf.get("subjectaltname").is_none(),
+        "无 SAN 的证书不应出现 subjectaltname 键（node 形状），实际: {leaf}"
+    );
 
     net_close(client_id);
     let _ = std::fs::remove_file(&socket_path);
