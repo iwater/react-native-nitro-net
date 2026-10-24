@@ -47,6 +47,8 @@ pub struct SocketContext {
     pub verification_error: Arc<Mutex<Option<String>>>,
     pub protocol: Arc<Mutex<Option<String>>>,
     pub cipher: Arc<Mutex<Option<String>>>,
+    /// IANA 名（node `getCipher().standardName`）
+    pub cipher_standard_name: Arc<Mutex<Option<String>>>,
     pub alpn: Arc<Mutex<Option<String>>>,
     pub peer_cert: Arc<Mutex<Option<Vec<u8>>>>,
     /// 对端**下发**的证书链（leaf 在前）。node 的 `getPeerCertificate(true)` 用的是

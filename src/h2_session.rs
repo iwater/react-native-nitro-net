@@ -40,6 +40,8 @@ pub struct H2Metadata {
     pub remote_address: String,
     pub session_reused: bool,
     pub authorization_error: Option<String>,
+    /// node `getCipher().standardName`（IANA 名）
+    pub cipher_standard_name: Option<String>,
     /// node `getEphemeralKeyInfo()` 形状的 JSON（T3）
     pub ephemeral_key_info: Option<String>,
     /// node 客户端 `getSharedSigalgs()` 为 []；这里存 JSON 数组串
@@ -930,6 +932,9 @@ pub async fn run_session(
         metadata.cipher = ssl
             .current_cipher()
             .map(|cipher| cipher.name().to_string());
+        metadata.cipher_standard_name = ssl
+            .current_cipher()
+            .and_then(|cipher| cipher.standard_name().map(str::to_string));
         metadata.alpn = alpn.clone();
         metadata.peer_cert = ssl.peer_certificate().and_then(|cert| cert.to_der().ok());
         // 与 H1 同一条 node 规则：验证成功用已验证链（信任库补齐根），否则退回对端链。

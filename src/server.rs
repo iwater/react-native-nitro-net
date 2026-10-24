@@ -226,9 +226,12 @@ pub async fn handle_server_listen(
                                                 // Extract TLS metadata
                                                 let (_, session) = tls_stream.get_ref();
                                                 let protocol = format!("{:?}", session.protocol_version().unwrap_or(tokio_rustls::rustls::ProtocolVersion::Unknown(0)));
-                                                let cipher = session.negotiated_cipher_suite()
-                                                    .map(|cs| format!("{:?}", cs.suite()))
-                                                    .unwrap_or_else(|| "Unknown".to_string());
+                                                let (cipher, cipher_standard) = crate::socket::cipher_names(
+                                                    &session
+                                                        .negotiated_cipher_suite()
+                                                        .map(|cs| format!("{:?}", cs.suite()))
+                                                        .unwrap_or_else(|| "Unknown".to_string()),
+                                                );
                                                 let alpn = session.alpn_protocol()
                                                     .map(|b| String::from_utf8_lossy(b).into_owned());
                                                 let peer_cert_bytes = session.peer_certificates()
@@ -260,6 +263,7 @@ pub async fn handle_server_listen(
                                                     verification_error: Arc::new(Mutex::new(None)),
                                                     protocol: Arc::new(Mutex::new(Some(protocol))),
                                                     cipher: Arc::new(Mutex::new(Some(cipher))),
+                                                    cipher_standard_name: Arc::new(Mutex::new(Some(cipher_standard))),
                                                     alpn: Arc::new(Mutex::new(alpn)),
                                                     peer_cert: Arc::new(Mutex::new(peer_cert_bytes)),
                                                     peer_cert_chain: Arc::new(Mutex::new(None)),
@@ -268,7 +272,7 @@ pub async fn handle_server_listen(
                                                     last_session: Arc::new(Mutex::new(None)),
                                                     pending_session: Arc::new(Mutex::new(None)),
                                                     keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                                                    ephemeral_key_info: Arc::new(Mutex::new(None)),
+                                                    ephemeral_key_info: Arc::new(Mutex::new(Some("null".to_string()))),
                                                     shared_sigalgs: Arc::new(Mutex::new(None)),
                                                     trace_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                                                     shared_tls_stream: Arc::new(Mutex::new(Some(crate::context::TlsStreamRef::Server(shared_stream.clone())))),
@@ -327,6 +331,7 @@ pub async fn handle_server_listen(
                                      verification_error: Arc::new(Mutex::new(None)),
                                      protocol: Arc::new(Mutex::new(None)),
                                      cipher: Arc::new(Mutex::new(None)),
+                                     cipher_standard_name: Arc::new(Mutex::new(None)),
                                      alpn: Arc::new(Mutex::new(None)),
                                      peer_cert: Arc::new(Mutex::new(None)),
                                      peer_cert_chain: Arc::new(Mutex::new(None)),
@@ -450,6 +455,7 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32, sec
                                     verification_error: Arc::new(Mutex::new(None)),
                                     protocol: Arc::new(Mutex::new(None)),
                                     cipher: Arc::new(Mutex::new(None)),
+                                    cipher_standard_name: Arc::new(Mutex::new(None)),
                                     alpn: Arc::new(Mutex::new(None)),
                                     peer_cert: Arc::new(Mutex::new(None)),
                                     peer_cert_chain: Arc::new(Mutex::new(None)),
@@ -479,13 +485,13 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32, sec
                                                 Ok(Ok(tls_stream)) => {
                                                     let (_, session) = tls_stream.get_ref();
                                                     let protocol = format!("{:?}", session.protocol_version().unwrap_or(rustls::ProtocolVersion::Unknown(0)));
-                                                    let cipher = format!("{:?}", session.negotiated_cipher_suite().map(|c| c.suite()).unwrap_or(rustls::CipherSuite::Unknown(0)));
+                                                    let (cipher, cipher_standard) = crate::socket::cipher_names(
+                                                        &format!("{:?}", session.negotiated_cipher_suite().map(|c| c.suite()).unwrap_or(rustls::CipherSuite::Unknown(0))),
+                                                    );
                                                     let alpn = session.alpn_protocol().map(|p| String::from_utf8_lossy(p).to_string());
                                                     let peer_cert = session.peer_certificates().and_then(|certs| certs.first()).map(|c| c.as_ref().to_vec());
                                                     
-                                                    // Phase 13 metadata
-                                                    let ephemeral = session.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name()));
-                                                    let sigalgs = session.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
+                                                    // Phase 13 metadata（服务端的 node 形状见下面的 ctx 写入）
                                                     let resumed = session.handshake_kind()
                                                         == Some(rustls::HandshakeKind::Resumed);
 
@@ -494,10 +500,13 @@ pub async fn handle_server_listen_unix(id: u32, path: String, _backlog: i32, sec
                                                     if let Some(ctx) = SOCKET_MAP.get_mut(&client_id) {
                                                         *ctx.protocol.lock().unwrap() = Some(protocol);
                                                         *ctx.cipher.lock().unwrap() = Some(cipher);
+                                                        *ctx.cipher_standard_name.lock().unwrap() = Some(cipher_standard);
                                                         *ctx.alpn.lock().unwrap() = alpn;
                                                         *ctx.peer_cert.lock().unwrap() = peer_cert;
-                                                        *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
-                                                        *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
+                                                        // node 的**服务端** getEphemeralKeyInfo() 返回 null
+                                                        *ctx.ephemeral_key_info.lock().unwrap() = Some("null".to_string());
+                                                        // rustls 不暴露 ClientHello 的 sigalgs：客户端形状是 []，这里也保持 []（已登记限制）
+                                                        *ctx.shared_sigalgs.lock().unwrap() = Some("[]".to_string());
                                                         *ctx.is_session_reused.lock().unwrap() = resumed;
                                                         *ctx.shared_tls_stream.lock().unwrap() = Some(crate::context::TlsStreamRef::ServerUnix(shared_stream.clone()));
                                                     }
@@ -683,6 +692,7 @@ pub async fn handle_server_listen_handle(id: u32, fd: std::os::unix::io::RawFd, 
                                     verification_error: Arc::new(Mutex::new(None)),
                                     protocol: Arc::new(Mutex::new(None)),
                                     cipher: Arc::new(Mutex::new(None)),
+                                    cipher_standard_name: Arc::new(Mutex::new(None)),
                                     alpn: Arc::new(Mutex::new(None)),
                                     peer_cert: Arc::new(Mutex::new(None)),
                                     peer_cert_chain: Arc::new(Mutex::new(None)),

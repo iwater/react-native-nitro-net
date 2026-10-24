@@ -186,6 +186,7 @@ pub extern "C" fn net_create_socket() -> u32 {
         verification_error: Arc::new(Mutex::new(None)),
         protocol: Arc::new(Mutex::new(None)),
         cipher: Arc::new(Mutex::new(None)),
+        cipher_standard_name: Arc::new(Mutex::new(None)),
         alpn: Arc::new(Mutex::new(None)),
         peer_cert: Arc::new(Mutex::new(None)),
         peer_cert_chain: Arc::new(Mutex::new(None)),
@@ -868,6 +869,25 @@ pub unsafe extern "C" fn net_http2_get_protocol(
 /// # Safety
 ///
 /// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_get_cipher_standard_name(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    #[cfg(feature = "impersonate")]
+    {
+        let value = crate::h2_session::session_metadata(id)
+            .and_then(|metadata| metadata.cipher_standard_name);
+        write_h2_string(value, buf, len)
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn net_http2_get_ephemeral_key_info(
     id: u32,
@@ -2279,6 +2299,24 @@ pub extern "C" fn net_http2_is_session_reused(id: u32) -> bool {
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），
 /// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
+pub unsafe extern "C" fn net_get_cipher_standard_name(id: u32, buf: *mut c_char, len: usize) -> usize {
+    if let Some(ctx) = SOCKET_MAP.get(&id) {
+        let guard = ctx.cipher_standard_name.lock().unwrap();
+        if let Some(value) = &*guard {
+            let s_len = value.len();
+            if !buf.is_null() && len > s_len {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(value.as_ptr() as *const c_char, buf, s_len);
+                    *buf.add(s_len) = 0;
+                }
+            }
+            return s_len;
+        }
+    }
+    0
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn net_get_ciphers(buf: *mut c_char, len: usize) -> usize {
     let ciphers = [
         "TLS_AES_128_GCM_SHA256",
@@ -2399,6 +2437,7 @@ pub unsafe extern "C" fn net_connect_unix(id: u32, path: *const c_char) {
         verification_error: Arc::new(Mutex::new(None)),
         protocol: Arc::new(Mutex::new(None)),
         cipher: Arc::new(Mutex::new(None)),
+        cipher_standard_name: Arc::new(Mutex::new(None)),
         alpn: Arc::new(Mutex::new(None)),
         peer_cert: Arc::new(Mutex::new(None)),
         peer_cert_chain: Arc::new(Mutex::new(None)),
@@ -2464,6 +2503,7 @@ pub unsafe extern "C" fn net_connect_unix_tls(
         verification_error: Arc::new(Mutex::new(None)),
         protocol: Arc::new(Mutex::new(None)),
         cipher: Arc::new(Mutex::new(None)),
+        cipher_standard_name: Arc::new(Mutex::new(None)),
         alpn: Arc::new(Mutex::new(None)),
         peer_cert: Arc::new(Mutex::new(None)),
         peer_cert_chain: Arc::new(Mutex::new(None)),
@@ -2530,6 +2570,7 @@ pub unsafe extern "C" fn net_connect_unix_tls_with_context(
         verification_error: Arc::new(Mutex::new(None)),
         protocol: Arc::new(Mutex::new(None)),
         cipher: Arc::new(Mutex::new(None)),
+        cipher_standard_name: Arc::new(Mutex::new(None)),
         alpn: Arc::new(Mutex::new(None)),
         peer_cert: Arc::new(Mutex::new(None)),
         peer_cert_chain: Arc::new(Mutex::new(None)),

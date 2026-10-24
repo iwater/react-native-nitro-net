@@ -224,6 +224,8 @@ uintptr_t net_http2_get_protocol(uint32_t id, char *buf, uintptr_t len);
 /// # Safety
 ///
 /// 指针参数须指向有效内存，且 `len` 覆盖写入长度。
+uintptr_t net_http2_get_cipher_standard_name(uint32_t id, char *buf, uintptr_t len);
+
 uintptr_t net_http2_get_ephemeral_key_info(uint32_t id, char *buf, uintptr_t len);
 
 uintptr_t net_http2_get_shared_sigalgs(uint32_t id, char *buf, uintptr_t len);
@@ -446,6 +448,8 @@ bool net_http2_is_session_reused(uint32_t id);
 ///
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），
 /// 且在本函数返回前不被释放或改写 —— 违反即 UB。
+uintptr_t net_get_cipher_standard_name(uint32_t id, char *buf, uintptr_t len);
+
 uintptr_t net_get_ciphers(char *buf, uintptr_t len);
 
 void net_pause(uint32_t id);

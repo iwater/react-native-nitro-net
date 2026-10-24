@@ -605,6 +605,29 @@ fn parse_server_name(server_name: &str) -> Option<ServerName<'static>> {
     }
 }
 
+/// rustls 的套件名是 IANA 风格（`TLS13_*` 归一成 `TLS_*`）；node 的 `getCipher()`
+/// 同时给 OpenSSL 名与 IANA 名。TLS1.3 两者相同；TLS1.2 的 OpenSSL 名需要映射表。
+pub(crate) fn cipher_names(raw: &str) -> (String, String) {
+    let standard = match raw.strip_prefix("TLS13_") {
+        Some(rest) => format!("TLS_{rest}"),
+        None => raw.to_string(),
+    };
+    let name = match standard.as_str() {
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" => "ECDHE-ECDSA-AES128-GCM-SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => "ECDHE-ECDSA-AES256-GCM-SHA384",
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" => "ECDHE-ECDSA-CHACHA20-POLY1305",
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" => "ECDHE-RSA-AES128-GCM-SHA256",
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" => "ECDHE-RSA-AES256-GCM-SHA384",
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => "ECDHE-RSA-CHACHA20-POLY1305",
+        "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA" => "ECDHE-ECDSA-AES128-SHA",
+        "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA" => "ECDHE-ECDSA-AES256-SHA",
+        "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA" => "ECDHE-RSA-AES128-SHA",
+        "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA" => "ECDHE-RSA-AES256-SHA",
+        _ => standard.as_str(),
+    };
+    (name.to_string(), standard)
+}
+
 /// node `getEphemeralKeyInfo()` 的形状：`{type:'ECDH', name, size}`。
 ///
 /// 组名在 rustls（`SECP256R1`）与 OpenSSL/node（`prime256v1`）之间不同，这里统一成
@@ -632,13 +655,13 @@ fn record_client_tls_metadata(id: u32, session: &tokio_rustls::rustls::ClientCon
             .protocol_version()
             .unwrap_or(rustls::ProtocolVersion::Unknown(0))
     );
-    let cipher = format!(
+    let (cipher, cipher_standard) = cipher_names(&format!(
         "{:?}",
         session
             .negotiated_cipher_suite()
             .map(|c| c.suite())
             .unwrap_or(rustls::CipherSuite::Unknown(0))
-    );
+    ));
     let alpn = session
         .alpn_protocol()
         .map(|p| String::from_utf8_lossy(p).to_string());
@@ -657,6 +680,7 @@ fn record_client_tls_metadata(id: u32, session: &tokio_rustls::rustls::ClientCon
     if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
         *ctx.protocol.lock().unwrap() = Some(protocol);
         *ctx.cipher.lock().unwrap() = Some(cipher);
+        *ctx.cipher_standard_name.lock().unwrap() = Some(cipher_standard);
         *ctx.alpn.lock().unwrap() = alpn;
         *ctx.peer_cert.lock().unwrap() = peer_cert;
         *ctx.peer_cert_chain.lock().unwrap() = peer_certs;
@@ -988,6 +1012,10 @@ fn record_btls_metadata(
 ) {
     let protocol = ssl.version_str().replace('.', "_");
     let cipher = ssl.current_cipher().map(|c| c.name().to_string());
+    let cipher_standard = ssl
+        .current_cipher()
+        .and_then(|cipher| cipher.standard_name().map(str::to_string))
+        .or_else(|| cipher.clone());
     let alpn = ssl
         .selected_alpn_protocol()
         .map(|p| String::from_utf8_lossy(p).to_string());
@@ -1035,6 +1063,7 @@ fn record_btls_metadata(
         *ctx.is_session_reused.lock().unwrap() = ssl.session_reused();
         *ctx.protocol.lock().unwrap() = Some(protocol);
         *ctx.cipher.lock().unwrap() = cipher;
+        *ctx.cipher_standard_name.lock().unwrap() = cipher_standard;
         *ctx.alpn.lock().unwrap() = alpn;
         *ctx.peer_cert.lock().unwrap() = peer_cert;
         *ctx.peer_cert_chain.lock().unwrap() = peer_cert_chain;
@@ -1817,7 +1846,9 @@ pub async fn handle_unix_tls_socket_connection(
             // Extract metadata before moving tls_stream
             let (_, conn) = tls_stream.get_ref();
             let protocol_version = conn.protocol_version().map(|v| format!("{:?}", v));
-            let cipher_suite = conn.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
+            let (cipher_suite, cipher_standard) = cipher_names(
+                &conn.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite())).unwrap_or_default(),
+            );
             let alpn = conn.alpn_protocol().map(|a| String::from_utf8_lossy(a).into_owned());
             let ephemeral = conn
                 .negotiated_key_exchange_group()
@@ -1830,7 +1861,8 @@ pub async fn handle_unix_tls_socket_connection(
             // Store TLS metadata
             if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
                 *ctx.protocol.lock().unwrap() = protocol_version;
-                *ctx.cipher.lock().unwrap() = cipher_suite;
+                *ctx.cipher.lock().unwrap() = Some(cipher_suite);
+                *ctx.cipher_standard_name.lock().unwrap() = Some(cipher_standard);
                 *ctx.alpn.lock().unwrap() = alpn;
                 *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
                 *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
@@ -2067,5 +2099,32 @@ mod proxy_tests {
             .await
             .unwrap();
         server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cipher_name_tests {
+    use super::cipher_names;
+
+    #[test]
+    fn tls13_and_tls12_names_match_node() {
+        assert_eq!(
+            cipher_names("TLS13_AES_256_GCM_SHA384"),
+            ("TLS_AES_256_GCM_SHA384".to_string(), "TLS_AES_256_GCM_SHA384".to_string())
+        );
+        assert_eq!(
+            cipher_names("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"),
+            (
+                "ECDHE-RSA-AES128-GCM-SHA256".to_string(),
+                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".to_string()
+            )
+        );
+        assert_eq!(
+            cipher_names("TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"),
+            (
+                "ECDHE-ECDSA-CHACHA20-POLY1305".to_string(),
+                "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256".to_string()
+            )
+        );
     }
 }
