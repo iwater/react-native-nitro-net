@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
@@ -22,6 +22,99 @@ use crate::runtime::{
 use crate::socket::{format_node_error, spawn_socket_tasks_with_channels};
 use crate::stream::NetStream;
 use crate::types::{NET_EVENT_CLOSE, NET_EVENT_CONNECTION, NET_EVENT_ERROR};
+
+/// 按 node 的 `listen()` 语义建一个已经 listen 上的 `TcpListener`。
+///
+/// - 域按**实际地址族**选（原先只看 ipv6_only，host 是 v6 字面量时会去建 IPv4 socket
+///   再 bind 失败）。
+/// - `IPV6_V6ONLY`：**显式**跟随 `ipv6_only`。绑 v6 通配且没要求 v6-only 时主动关它，
+///   否则某些把 `net.ipv6.bindv6only` 默认设成 1 的系统上 IPv4 客户端连不上 ——
+///   node 实测是双栈（`listen(0)` 后 127.0.0.1 与 ::1 都连得上），这里要对齐的是那个观察。
+/// - `SO_REUSEADDR` 常开；`SO_REUSEPORT` 跟随 `reuse_port`（node 的 `reusePort` 默认 false）。
+///   原先无条件开 SO_REUSEPORT：macOS 上表现为「同端口二次 listen 成功」，而 node 报
+///   EADDRINUSE（假放行，#81 的判据依赖这里）。
+/// - EADDRINUSE 保留一次延迟重试；等待必须是 async 的 —— 本函数跑在 tokio worker 上，
+///   worker 只有几个，`std::thread::sleep` 会把整条线程拖住 100ms。
+async fn bind_listener(
+    id: u32,
+    addr: std::net::SocketAddr,
+    backlog: i32,
+    ipv6_only: bool,
+    reuse_port: bool,
+) -> Result<TcpListener, std::io::Error> {
+    let domain = if addr.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sock = match socket2::Socket::new(domain, socket2::Type::STREAM, None) {
+        Ok(sock) => sock,
+        Err(e) => {
+            error!("Server {} cannot create socket for {}: {}", id, addr, e);
+            return Err(e);
+        }
+    };
+    if addr.is_ipv6() {
+        if let Err(e) = sock.set_only_v6(ipv6_only) {
+            debug!("Failed to set IPV6_V6ONLY={}: {}", ipv6_only, e);
+        }
+    }
+    if let Err(e) = sock.set_reuse_address(true) {
+        debug!("Failed to set SO_REUSEADDR: {}", e);
+    }
+    #[cfg(unix)]
+    {
+        if let Err(e) = sock.set_reuse_port(reuse_port) {
+            debug!("Failed to set SO_REUSEPORT: {}", e);
+        }
+    }
+    debug!("Server {} binding to {} (SO_REUSEADDR=true)", id, addr);
+    match sock.bind(&addr.into()) {
+        Ok(_) => {
+            debug!("Server {} bind successful", id);
+            finish_listen(id, sock, backlog)
+        }
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                debug!("Server {} bind failed (AddrInUse), retrying...", id);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                match sock.bind(&addr.into()) {
+                    Ok(_) => {
+                        debug!("Server {} bind retry successful", id);
+                        finish_listen(id, sock, backlog)
+                    }
+                    Err(e) => {
+                        error!("Server {} bind retry failed: {}", id, e);
+                        Err(e)
+                    }
+                }
+            } else {
+                error!("Server {} bind failed: {}", id, e);
+                Err(e)
+            }
+        }
+    }
+}
+
+fn finish_listen(
+    id: u32,
+    sock: socket2::Socket,
+    backlog: i32,
+) -> Result<TcpListener, std::io::Error> {
+    match sock.listen(backlog) {
+        Ok(_) => {
+            debug!("Server {} listen successful", id);
+            sock.set_nonblocking(true).ok();
+            let std_listener: std::net::TcpListener = sock.into();
+            // `from_std` 自己也返回 Result（注册进 tokio 的反应器可能失败）
+            Ok(TcpListener::from_std(std_listener)?)
+        }
+        Err(e) => {
+            error!("Server {} listen failed: {}", id, e);
+            Err(e)
+        }
+    }
+}
 
 /// Handles the server listen loop, accepting connections and managing limits
 pub async fn handle_server_listen(
@@ -53,88 +146,39 @@ pub async fn handle_server_listen(
                 return;
             }
         },
-        None if ipv6_only => std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-        None => std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        // #74：**缺省绑 `::`（双栈）**。node v22.11 实测：
+        //   `listen(0)` 与 `listen({port:0})` 的 `address()` 都是
+        //   `{address:'::', family:'IPv6'}`，而且 IPv4（127.0.0.1）**同样连得上**
+        //   （v6 客户端也连得上）；`listen(0,'127.0.0.1')` 才是纯 v4。
+        // 只有显式 `ipv6Only:true` 时才把 IPV6_V6ONLY 打开。
+        // 以前这里缺省绑 0.0.0.0 ⇒ `address().family` 报 IPv4，且 v6 客户端连不上。
+        None => std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
     };
     let addr = std::net::SocketAddr::new(bind_ip, port);
     let addr_str = addr.to_string();
 
-    // socket 域按实际绑定地址的协议族选择（原先只看 ipv6_only，
-    // host 为 v6 字面量时会错误地建 IPv4 socket 再 bind 失败）。
-    let domain = if addr.is_ipv6() {
-        socket2::Domain::IPV6
-    } else {
-        socket2::Domain::IPV4
+    // 建监听 socket 的设序（域 / 选项 / bind / listen + EADDRINUSE 重试）抽进
+    // `bind_listener`，这样"这台机器没有 IPv6 栈"的回落只是一次重试，而不是把同一段
+    // 代码抄两遍。回落条件刻意收窄到 EAFNOSUPPORT：EADDRINUSE 必须照实报出去
+    // （#81「二次 listen 要抛 ERR_SERVER_ALREADY_LISTEN」的判据依赖它）。
+    let af_unsupported = |e: &std::io::Error| {
+        // EAFNOSUPPORT：macOS/BSD 是 47，Linux 是 97。没有 IPv6 栈时 socket(AF_INET6) 报这个。
+        matches!(e.raw_os_error(), Some(47) | Some(97))
     };
-    let result = match socket2::Socket::new(domain, socket2::Type::STREAM, None) {
-        Ok(sock) => {
-            if ipv6_only && addr.is_ipv6() {
-                if let Err(e) = sock.set_only_v6(true) {
-                    debug!("Failed to set IPV6_V6ONLY: {}", e);
-                }
-            }
-            if let Err(e) = sock.set_reuse_address(true) {
-                debug!("Failed to set SO_REUSEADDR: {}", e);
-            }
-            #[cfg(unix)]
-            {
-                // SO_REUSEPORT 遵循调用方传入的 reuse_port（Node 的 reusePort 默认
-                // false）。原先无条件设为 true：macOS 上 SO_REUSEPORT 允许多个监听者
-                // 绑定同一 addr:port，表现为「同端口二次 listen 成功」，而 Node 报
-                // EADDRINUSE。SO_REUSEADDR（上面，保持无条件）已覆盖 TIME_WAIT 快速
-                // 重启的诉求，不需要 SO_REUSEPORT。
-                if let Err(e) = sock.set_reuse_port(reuse_port) {
-                    debug!("Failed to set SO_REUSEPORT: {}", e);
-                }
-            }
-            debug!("Server {} binding to {} (SO_REUSEADDR=true)", id, addr);
-            match sock.bind(&addr.into()) {
-                Ok(_) => {
-                    debug!("Server {} bind successful", id);
-                    match sock.listen(backlog) {
-                        Ok(_) => {
-                            debug!("Server {} listen successful", id);
-                            sock.set_nonblocking(true).ok();
-                            let listener: std::net::TcpListener = sock.into();
-                            TcpListener::from_std(listener)
-                        }
-                        Err(e) => {
-                            error!("Server {} listen failed: {}", id, e);
-                            Err(e)
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Quick retry for "address in use"
-                    if e.kind() == std::io::ErrorKind::AddrInUse {
-                        debug!("Server {} bind failed (AddrInUse), retrying...", id);
-                        // 本函数是 async（跑在 tokio worker 上）。std::thread::sleep 会把
-                        // 整条 worker 线程阻塞 100ms —— worker 只有几个，并发 listen
-                        // 撞到 EADDRINUSE 时会把整个 runtime 拖住。改 async 等待。
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        match sock.bind(&addr.into()) {
-                            Ok(_) => {
-                                debug!("Server {} bind retry successful", id);
-                                match sock.listen(backlog) {
-                                    Ok(_) => {
-                                        sock.set_nonblocking(true).ok();
-                                        let listener: std::net::TcpListener = sock.into();
-                                        TcpListener::from_std(listener)
-                                    }
-                                    Err(e) => Err(e),
-                                }
-                            }
-                            Err(e) => {
-                                error!("Server {} bind retry failed: {}", id, e);
-                                Err(e)
-                            }
-                        }
-                    } else {
-                        error!("Server {} bind failed: {}", id, e);
-                        Err(e)
-                    }
-                }
-            }
+    let dual_stack_default = host.is_none() && addr.is_ipv6();
+    let result = match bind_listener(id, addr, backlog, ipv6_only, reuse_port).await {
+        Ok(listener) => Ok(listener),
+        Err(e) if dual_stack_default && af_unsupported(&e) => {
+            let v4 = std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                port,
+            );
+            warn!(
+                "Server {} cannot create an IPv6 socket (EAFNOSUPPORT); falling back to {} \
+                 — address() will report IPv4 where node would have failed the listen",
+                id, v4
+            );
+            bind_listener(id, v4, backlog, false, reuse_port).await
         }
         Err(e) => Err(e),
     };

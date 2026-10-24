@@ -1,6 +1,6 @@
 use rust_c_net::{
     net_init, net_create_socket, net_create_server, net_create_secure_context,
-    net_get_ephemeral_key_info, net_get_shared_sigalgs,
+    net_get_ephemeral_key_info, net_get_shared_sigalgs, net_get_peer_certificate_json,
     net_connect_tls, net_listen_tls, net_get_server_local_address,
     net_close
 };
@@ -128,6 +128,29 @@ async fn test_unix_tls_connection() {
     println!("Shared Sigalgs: {}", sigalgs_str);
     // T3：node 客户端实测 `getSharedSigalgs()` 返回 []（OpenSSL 的共享 sigalgs 仅服务端有值）
     assert_eq!(sigalgs_str, "[]", "客户端 shared sigalgs 应为空数组");
+    let _ = (len, len2);
+
+    // #73：Unix TLS 这条路径以前**什么都不写**（`record_client_tls_metadata` 只在 TCP 路径调），
+    // 于是 JS 侧 `getPeerCertificate()` 在 Unix 连接上恒为空对象。现在两条路径共用同一份写入，
+    // 这一格就是把"元数据到底有没有落到这条 socket 上"钉在原生层（设备端 R32 是另一条判据）。
+    // 注意：这里 `reject_unauthorized=0` ⇒ 已验证链**不会**被记录（#75 边界②），
+    // 所以断言只看"叶证书在不在"，不看链长。
+    let mut cert_buf = [0i8; 8192];
+    let cert_len = unsafe {
+        net_get_peer_certificate_json(client_id, cert_buf.as_mut_ptr(), cert_buf.len())
+    };
+    let cert_json = unsafe { CStr::from_ptr(cert_buf.as_ptr()).to_string_lossy().into_owned() };
+    println!("Unix TLS Peer Cert JSON len={}: {}", cert_len, cert_json);
+    assert!(
+        cert_len > 0 && cert_json.starts_with('['),
+        "Unix TLS 必须写对端证书元数据（改动前这里是空）: len={cert_len}"
+    );
+    let leaf = common::peer_cert_leaf(&cert_json);
+    assert_eq!(
+        leaf.get("subject").and_then(|s| s.get("CN")).and_then(|v| v.as_str()),
+        Some("localhost"),
+        "Unix TLS 的叶证书 subject.CN 应为 localhost，实际: {leaf}"
+    );
 
     net_close(client_id);
     let _ = std::fs::remove_file(&socket_path);

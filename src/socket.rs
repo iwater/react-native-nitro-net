@@ -1792,15 +1792,18 @@ pub async fn handle_unix_tls_socket_connection(
     };
 
     // 2. Build TlsConnector
+    // #73：Unix TLS 这条路径以前**不写证书元数据**（peer_cert/chain 全缺，
+    // `getPeerCertificate()` 只有空对象），现在与 TCP 路径共用 `record_client_tls_metadata`，
+    // 顺带把 #75 的已验证链槽接上（补根行为与 TCP 一致）。
+    let chain_sink: crate::verified_chain::VerifiedChainSink =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
     let config = if let Some(sc_id) = secure_context_id {
         if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
             let mut cfg: ClientConfig = (*sc.get_client_config(
                 reject_unauthorized,
                 if keylog_enabled { Some(id) } else { None },
                 verification_error_arc.clone(), // 复用本 socket 的 error 槽（R-H10）
-                // Unix TLS 这条路径本来就不写 peer_cert/chain 元数据（既有缺口，不属 #75），
-                // 所以这里不记已验证链。
-                None,
+                Some(chain_sink.clone()),
             )).clone();
             cfg.resumption = rustls::client::Resumption::store(
                 Arc::new(crate::tls::ProxyClientSessionStore::new(id, crate::runtime::CLIENT_SESSION_STORE.clone()))
@@ -1821,7 +1824,7 @@ pub async fn handle_unix_tls_socket_connection(
             error: verification_error_arc.clone(),
             root_cert_store: crate::runtime::DEFAULT_ROOT_STORE.clone(),
             root_der_anchors: crate::runtime::DEFAULT_ROOT_CERTS.clone(),
-            chain: None, // 同上：Unix TLS 路径不写证书元数据
+            chain: Some(chain_sink.clone()),
         };
         let mut cfg = ClientConfig::builder()
             .dangerous()
@@ -1864,31 +1867,17 @@ pub async fn handle_unix_tls_socket_connection(
             
             // Extract metadata before moving tls_stream
             let (_, conn) = tls_stream.get_ref();
-            let protocol_version = conn.protocol_version().map(|v| format!("{:?}", v));
-            let (cipher_suite, cipher_standard) = cipher_names(
-                &conn.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite())).unwrap_or_default(),
-            );
-            let alpn = conn.alpn_protocol().map(|a| String::from_utf8_lossy(a).into_owned());
-            let ephemeral = conn
-                .negotiated_key_exchange_group()
-                .map(|group| ephemeral_key_info_json(&format!("{:?}", group.name())));
-            let sigalgs = Some("[]".to_string());
-            // 与 TCP 路径同源：复用真值取 handshake_kind，不取会话缓存命中标志（#76）
-            let resumed = conn.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
+            // #73：与 TCP 路径共用一份写入（证书/已验证链/cipher/alpn/ephemeral/复用真值），
+            // 以前这条路径什么都不写 ⇒ `getPeerCertificate()` 在 Unix TLS 上是空对象。
+            let verified_chain = chain_sink.lock().unwrap().clone();
+            let resumed = record_client_tls_metadata(id, conn, verified_chain);
+            debug!("Unix TLS metadata recorded for socket {}, resumed={}", id, resumed);
             
             // Wrap in SharedClientTlsStream for export_keying_material support
             let shared_stream = crate::stream::SharedClientTlsStream::<tokio::net::UnixStream>::new(tls_stream);
 
             // Store TLS metadata
             if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
-                *ctx.protocol.lock().unwrap() = protocol_version;
-                *ctx.cipher.lock().unwrap() = Some(cipher_suite);
-                *ctx.cipher_standard_name.lock().unwrap() = Some(cipher_standard);
-                *ctx.alpn.lock().unwrap() = alpn;
-                *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
-                *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
-                *ctx.is_session_reused.lock().unwrap() = resumed;
-
                 // Store shared stream for export_keying_material
                 *ctx.shared_tls_stream.lock().unwrap() = Some(crate::context::TlsStreamRef::ClientUnix(shared_stream.clone()));
             }
