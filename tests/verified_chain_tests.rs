@@ -29,7 +29,7 @@ async fn leaf_only_server() -> u16 {
     let server_sc =
         unsafe { net_create_secure_context(cert.as_ptr(), key.as_ptr(), ptr::null()) };
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, server_sc);
+    net_listen_tls(server_id, 0, 128, false, false, server_sc, std::ptr::null());
     assert!(
         common::wait_for_event(server_id, common::EVENT_CONNECTION, 1000)
             .await

@@ -383,7 +383,8 @@ void net_listen_tls(uint32_t id,
                     int backlog,
                     bool ipv6_only,
                     bool reuse_port,
-                    uint32_t secure_context_id);
+                    uint32_t secure_context_id,
+                    const char *host);
 
 void net_listen_handle(uint32_t id, int fd, int backlog);
 

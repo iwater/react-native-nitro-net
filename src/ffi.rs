@@ -1653,8 +1653,22 @@ pub unsafe extern "C" fn net_listen(id: u32, port: c_int, host: *const c_char, b
 }
 
 #[no_mangle]
-pub extern "C" fn net_listen_tls(id: u32, port: c_int, backlog: c_int, ipv6_only: bool, reuse_port: bool, secure_context_id: u32) {
-    debug!("net_listen_tls: id={}, port={}, ipv6_only={}, reuse_port={}, secure_context_id={}", id, port, ipv6_only, reuse_port, secure_context_id);
+pub extern "C" fn net_listen_tls(id: u32, port: c_int, backlog: c_int, ipv6_only: bool, reuse_port: bool, secure_context_id: u32, host: *const c_char) {
+    // #83：host 追加在**参数表末尾**（而不是像 net_listen 那样紧跟 port），
+    // 这样 nitro spec / C++ 既有调用点的位置全不变，只有新参数。
+    // 保持 `pub extern`（不标 unsafe）：内部的裸指针解引用已局部包裹，C 侧的契约不变。
+    let host_opt: Option<String> = if host.is_null() {
+        None
+    } else {
+        match unsafe { std::ffi::CStr::from_ptr(host) }.to_str() {
+            Ok(s) if !s.is_empty() => Some(s.to_owned()),
+            _ => None,
+        }
+    };
+    debug!(
+        "net_listen_tls: id={}, port={}, host={:?}, ipv6_only={}, reuse_port={}, secure_context_id={}",
+        id, port, host_opt, ipv6_only, reuse_port, secure_context_id
+    );
 
     if !(0..=65535).contains(&port) {
         emit_event(id, NET_EVENT_ERROR, format!("Invalid port: {}", port).as_bytes());
@@ -1668,8 +1682,7 @@ pub extern "C" fn net_listen_tls(id: u32, port: c_int, backlog: c_int, ipv6_only
     }
 
     get_runtime().spawn(async move {
-        // TLS listen 暂未透传 host（nitro 接口 listenTLS 无此参数），保持通配绑定
-        handle_server_listen(id, port as u16, None, backlog, ipv6_only, reuse_port, Some(secure_context_id)).await;
+        handle_server_listen(id, port as u16, host_opt, backlog, ipv6_only, reuse_port, Some(secure_context_id)).await;
     });
 }
 

@@ -219,7 +219,7 @@ async fn test_reset_and_destroy_on_tls_socket() {
     assert!(sc_id > 0, "secure context 创建失败");
 
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    net_listen_tls(server_id, 0, 128, false, false, sc_id, std::ptr::null());
     assert!(
         common::wait_for_event(server_id, common::EVENT_CONNECTION, 2000)
             .await
@@ -445,7 +445,7 @@ async fn test_session_api_does_not_fabricate_data() {
     let key = CString::new(include_str!("./key.pem")).unwrap();
     let sc_id = unsafe { net_create_secure_context(cert.as_ptr(), key.as_ptr(), ptr::null()) };
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    net_listen_tls(server_id, 0, 128, false, false, sc_id, std::ptr::null());
     assert!(
         common::wait_for_event(server_id, common::EVENT_CONNECTION, 2000)
             .await

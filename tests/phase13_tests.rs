@@ -181,7 +181,7 @@ async fn test_advanced_inspection_tcp() {
     assert!(sc_id > 0, "Failed to create secure context");
 
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    net_listen_tls(server_id, 0, 128, false, false, sc_id, std::ptr::null());
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
 
     let mut addr_buf = [0i8; 256];

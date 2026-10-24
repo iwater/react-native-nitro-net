@@ -33,7 +33,7 @@ async fn client_cert_without_ca_falls_back_to_system_roots() {
     // 服务端：自签（CA:TRUE）证书，客户端用系统根一定不信任
     let server_sc = unsafe { net_create_secure_context(cert.as_ptr(), key.as_ptr(), ptr::null()) };
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, server_sc);
+    net_listen_tls(server_id, 0, 128, false, false, server_sc, std::ptr::null());
     assert!(
         common::wait_for_event(server_id, common::EVENT_CONNECTION, 1000)
             .await

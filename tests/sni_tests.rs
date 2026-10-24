@@ -105,7 +105,7 @@ async fn test_sni_dynamic_resolution() {
 
     // 4. Start TLS Server
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    net_listen_tls(server_id, 0, 128, false, false, sc_id, std::ptr::null());
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
@@ -158,7 +158,7 @@ async fn test_sni_fallback_to_default() {
     let sc_id = unsafe { net_create_secure_context(cert_cstr.as_ptr(), key_cstr.as_ptr(), ptr::null()) };
 
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    net_listen_tls(server_id, 0, 128, false, false, sc_id, std::ptr::null());
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];

@@ -32,7 +32,7 @@ async fn test_tls_keylogging() {
 
     // 3. Start TLS Server
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    net_listen_tls(server_id, 0, 128, false, false, sc_id, std::ptr::null());
     wait_for_event(server_id, EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
@@ -89,7 +89,7 @@ async fn test_tls_ocsp_stapling() {
 
     // 4. Start TLS Server
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    net_listen_tls(server_id, 0, 128, false, false, sc_id, std::ptr::null());
     wait_for_event(server_id, EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];

@@ -80,7 +80,7 @@ async fn test_tls_metadata_inspection() {
 
     // 3. Start TLS Server
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    net_listen_tls(server_id, 0, 128, false, false, sc_id, std::ptr::null());
     
     // Wait for server to start and get port
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
@@ -155,7 +155,7 @@ async fn test_tls_certificate_parsing() {
 
     // 3. Start TLS Server
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    net_listen_tls(server_id, 0, 128, false, false, sc_id, std::ptr::null());
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
@@ -215,7 +215,7 @@ async fn test_tls_session_resumption() {
 
     // 3. Start TLS Server
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    net_listen_tls(server_id, 0, 128, false, false, sc_id, std::ptr::null());
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
@@ -286,7 +286,7 @@ async fn test_tls_reject_unauthorized() {
 
     // 3. Start TLS Server
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    net_listen_tls(server_id, 0, 128, false, false, sc_id, std::ptr::null());
     
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
     
@@ -353,7 +353,7 @@ async fn test_export_keying_material() {
 
     // 3. Start TLS Server
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    net_listen_tls(server_id, 0, 128, false, false, sc_id, std::ptr::null());
     wait_for_event(server_id, common::EVENT_CONNECTION, 1000).await;
     
     let mut addr_buf = [0i8; 256];
@@ -478,7 +478,7 @@ async fn test_authorization_error_slot_wired_on_secure_context_path() {
     assert!(sc_id > 0, "secure context 创建失败");
 
     let server_id = net_create_server();
-    net_listen_tls(server_id, 0, 128, false, false, sc_id);
+    net_listen_tls(server_id, 0, 128, false, false, sc_id, std::ptr::null());
     assert!(
         wait_for_event(server_id, common::EVENT_CONNECTION, 2000)
             .await
