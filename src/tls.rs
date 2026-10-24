@@ -46,6 +46,12 @@ pub struct LazyVerifier {
     pub reject_unauthorized: bool,
     pub error: Arc<Mutex<Option<String>>>,
     pub root_cert_store: Arc<RootCertStore>,
+    /// 信任锚的证书本体（#75）。只用于**把握手结果之外的事实记下来**，
+    /// 不参与校验决定 —— 决定仍由 `root_cert_store` 那条路径给出。
+    pub root_der_anchors: Arc<Vec<rustls::pki_types::CertificateDer<'static>>>,
+    /// 每条连接一个槽；成功校验时把**已验证链**写进去（node 的
+    /// `getPeerCertificate(true)` 形状）。没有它（外层代理 TLS）就什么都不记。
+    pub chain: Option<crate::verified_chain::VerifiedChainSink>,
 }
 
 // 注：原有一个 `LazyVerifier::new(reject_unauthorized)` 便利构造，它内部总是新建
@@ -121,6 +127,18 @@ impl ServerCertVerifier for LazyVerifier {
             // Clear any previous error if verification passed
             let mut err_guard = self.error.lock().unwrap();
             *err_guard = None;
+            // #75：只有**真校验通过**才记已验证链。校验失败时 node 也回落到对端下发的链
+            // （#64 实测），所以 `reject_unauthorized:false` 那条路上这里同样不记。
+            if let Some(sink) = &self.chain {
+                if let Some(chain) = crate::verified_chain::build_verified_chain(
+                    end_entity,
+                    intermediates,
+                    &self.root_der_anchors,
+                    now,
+                ) {
+                    *sink.lock().unwrap() = Some(chain);
+                }
+            }
         }
 
         if self.reject_unauthorized {

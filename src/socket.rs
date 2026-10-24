@@ -533,6 +533,7 @@ fn build_client_config(
     keylog_enabled: bool,
     verification_error: Arc<std::sync::Mutex<Option<String>>>,
     enable_resumption: bool,
+    chain_sink: Option<crate::verified_chain::VerifiedChainSink>,
 ) -> Option<Arc<ClientConfig>> {
     let config = if let Some(sc_id) = secure_context_id {
         if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
@@ -542,6 +543,7 @@ fn build_client_config(
                 reject_unauthorized,
                 if keylog_enabled { Some(id) } else { None },
                 verification_error, // 复用本 socket 的 error 槽（R-H10）
+                chain_sink,        // 每连接一个已验证链槽（#75）
             ))
             .clone();
             cfg.resumption = if enable_resumption {
@@ -568,6 +570,8 @@ fn build_client_config(
             reject_unauthorized,
             error: verification_error,
             root_cert_store: crate::runtime::DEFAULT_ROOT_STORE.clone(),
+            root_der_anchors: crate::runtime::DEFAULT_ROOT_CERTS.clone(),
+            chain: chain_sink,
         };
 
         let mut cfg = ClientConfig::builder()
@@ -648,7 +652,15 @@ pub(crate) fn ephemeral_key_info_json(group: &str) -> String {
 /// 把握手结果的协议/套件/ALPN/对端证书/KX/sigalgs 写进 ctx。
 ///
 /// 只用于**内层**（源站）握手：外层（代理）的元数据不对外暴露。
-fn record_client_tls_metadata(id: u32, session: &tokio_rustls::rustls::ClientConnection) {
+///
+/// `verified_chain` 是 #75 由 `LazyVerifier` 记下的**已验证链**（leaf→…→根，
+/// 根是从信任库里补出来的）；没有它（校验没过、或锚点只有 subject/SPKI 那类来源）
+/// 就回落到 `peer_certificates()` —— 也就是对端下发的那截，改动前的行为。
+fn record_client_tls_metadata(
+    id: u32,
+    session: &tokio_rustls::rustls::ClientConnection,
+    verified_chain: Option<Vec<Vec<u8>>>,
+) {
     let protocol = format!(
         "{:?}",
         session
@@ -668,7 +680,9 @@ fn record_client_tls_metadata(id: u32, session: &tokio_rustls::rustls::ClientCon
     let peer_certs: Option<Vec<Vec<u8>>> = session
         .peer_certificates()
         .map(|certs| certs.iter().map(|c| c.as_ref().to_vec()).collect());
-    let peer_cert = peer_certs.as_ref().and_then(|certs| certs.first().cloned());
+    // 已验证链优先；空向量不算（webpki 之外没人保证它有意义），回落对端下发链。
+    let chain = verified_chain.filter(|v| !v.is_empty()).or_else(|| peer_certs.clone());
+    let peer_cert = chain.as_ref().and_then(|certs| certs.first().cloned());
     let ephemeral = session
         .negotiated_key_exchange_group()
         .map(|group| ephemeral_key_info_json(&format!("{:?}", group.name())));
@@ -683,7 +697,7 @@ fn record_client_tls_metadata(id: u32, session: &tokio_rustls::rustls::ClientCon
         *ctx.cipher_standard_name.lock().unwrap() = Some(cipher_standard);
         *ctx.alpn.lock().unwrap() = alpn;
         *ctx.peer_cert.lock().unwrap() = peer_cert;
-        *ctx.peer_cert_chain.lock().unwrap() = peer_certs;
+        *ctx.peer_cert_chain.lock().unwrap() = chain;
         *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
         *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
         // rustls 0.23 导不出可复用的 session 字节：getSession() 在默认路径返回 undefined，
@@ -753,6 +767,8 @@ async fn finish_origin_handshake<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let chain_sink: crate::verified_chain::VerifiedChainSink =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
     let Some(config) = build_client_config(
         id,
         secure_context_id,
@@ -760,6 +776,7 @@ where
         keylog_enabled,
         verification_error,
         true,
+        Some(chain_sink.clone()),
     ) else {
         return Err(());
     };
@@ -796,7 +813,8 @@ where
                 id, is_session_reused
             );
 
-            record_client_tls_metadata(id, session);
+            let verified_chain = chain_sink.lock().unwrap().clone();
+            record_client_tls_metadata(id, session, verified_chain);
             Ok(crate::stream::SharedClientTlsStream::new(tls_stream))
         }
         Ok(Err(e)) => {
@@ -900,6 +918,7 @@ pub async fn handle_tls_socket_connection(
             keylog_enabled,
             proxy_verification_error,
             false, // 外层不复用会话：见 build_client_config 的注释
+            None,  // 外层（代理跳）不暴露元数据 ⇒ 不记已验证链（#75）
         ) else {
             return;
         };
@@ -1242,6 +1261,7 @@ pub(crate) async fn establish_profile_tls(
             false, // 代理跳不做 keylog（对外只暴露源站 TLS）
             verification_error,
             false, // 代理跳不复用会话
+            None,  // 同上：代理跳不记已验证链（#75）
         ) else {
             return Err(ProfileConnectError::ProxyTls(
                 "Proxy TLS error: invalid secure context".to_string(),
@@ -1780,6 +1800,9 @@ pub async fn handle_unix_tls_socket_connection(
                 reject_unauthorized,
                 if keylog_enabled { Some(id) } else { None },
                 verification_error_arc.clone(), // 复用本 socket 的 error 槽（R-H10）
+                // Unix TLS 这条路径本来就不写 peer_cert/chain 元数据（既有缺口，不属 #75），
+                // 所以这里不记已验证链。
+                None,
             )).clone();
             cfg.resumption = rustls::client::Resumption::store(
                 Arc::new(crate::tls::ProxyClientSessionStore::new(id, crate::runtime::CLIENT_SESSION_STORE.clone()))
@@ -1799,6 +1822,8 @@ pub async fn handle_unix_tls_socket_connection(
             // 必须 clone：本函数的 Err 分支之后还要从这个槽里取走错误信息
             error: verification_error_arc.clone(),
             root_cert_store: crate::runtime::DEFAULT_ROOT_STORE.clone(),
+            root_der_anchors: crate::runtime::DEFAULT_ROOT_CERTS.clone(),
+            chain: None, // 同上：Unix TLS 路径不写证书元数据
         };
         let mut cfg = ClientConfig::builder()
             .dangerous()

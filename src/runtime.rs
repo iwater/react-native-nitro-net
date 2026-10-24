@@ -85,6 +85,20 @@ lazy_static! {
     /// Global server session store for resumption
     pub static ref SERVER_SESSION_STORE: Arc<tokio_rustls::rustls::server::ServerSessionMemoryCache> = tokio_rustls::rustls::server::ServerSessionMemoryCache::new(1024);
 
+    /// 默认信任库的**证书本体**（与 `DEFAULT_ROOT_STORE` 同源、同一次加载）。
+    ///
+    /// `#75` 需要它：`rustls::RootCertStore` 里的锚点只有 subject/SPKI
+    /// （`pki_types::TrustAnchor` 没有整证书字段），补不出 node 那条「根」。
+    /// 系统根库给的是完整证书 ⇒ 用它；编译进来的 `webpki_roots` 给不出，
+    /// 所以那条来源上 #75 会安静回落到对端链（见 verified_chain.rs 头注释）。
+    pub static ref DEFAULT_ROOT_CERTS: Arc<Vec<rustls::pki_types::CertificateDer<'static>>> = {
+        let mut out: Vec<rustls::pki_types::CertificateDer<'static>> = Vec::new();
+        for cert in rustls_native_certs::load_native_certs().certs {
+            out.push(cert);
+        }
+        Arc::new(out)
+    };
+
     /// 默认客户端 RootCertStore（webpki 根 + 系统证书），进程内只加载一次
     ///
     /// `rustls_native_certs::load_native_certs()` 在 macOS/iOS 上会查 Keychain、阻塞
@@ -93,8 +107,8 @@ lazy_static! {
     pub static ref DEFAULT_ROOT_STORE: Arc<rustls::RootCertStore> = {
         let mut store = rustls::RootCertStore::empty();
         store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        for cert in rustls_native_certs::load_native_certs().certs {
-            let _ = store.add(cert);
+        for cert in DEFAULT_ROOT_CERTS.iter() {
+            let _ = store.add(cert.clone());
         }
         Arc::new(store)
     };

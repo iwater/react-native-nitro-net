@@ -5,6 +5,7 @@
 pub mod types;
 pub mod stream;
 pub mod tls;
+pub mod verified_chain;
 pub mod context;
 pub mod runtime;
 pub mod socket;

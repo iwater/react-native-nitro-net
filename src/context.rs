@@ -108,6 +108,9 @@ pub struct SecureContext {
     pub cert_chain: Arc<Mutex<Option<Vec<CertificateDer<'static>>>>>,
     pub private_key: Arc<Mutex<Option<PrivateKeyDer<'static>>>>,
     pub root_store: Arc<Mutex<RootCertStore>>,
+    /// `root_store` 里那些锚点的**证书本体**（#75 补根要用；锚点结构本身不含 DER）。
+    /// 由 `net_secure_context_add_ca` 与 root_store 同步追加。
+    pub root_der_anchors: Arc<Mutex<Vec<CertificateDer<'static>>>>,
     pub resolver: Arc<Mutex<Option<Arc<crate::tls::DynamicCertResolver>>>>,
     pub ocsp_response: Arc<Mutex<Option<Vec<u8>>>>,
     pub ticket_keys: Arc<Mutex<Option<Vec<u8>>>>,
@@ -125,6 +128,7 @@ impl SecureContext {
             cert_chain: Arc::new(Mutex::new(None)),
             private_key: Arc::new(Mutex::new(None)),
             root_store: Arc::new(Mutex::new(RootCertStore::empty())),
+            root_der_anchors: Arc::new(Mutex::new(Vec::new())),
             resolver: Arc::new(Mutex::new(None)),
             ocsp_response: Arc::new(Mutex::new(None)),
             ticket_keys: Arc::new(Mutex::new(None)),
@@ -169,21 +173,33 @@ impl SecureContext {
     ///
     /// `verification_error` 是调用方（socket ctx）的 error 槽，**必须由调用方传入**：
     /// 原先这里新建了一个孤儿 Arc，于是 `net_get_authorization_error()` 永远读不到东西（R-H10）。
+    ///
+    /// `chain_sink` 同理是**每条连接**的槽（#75）：本函数每次调用都新建 config 与 verifier
+    /// （没有缓存），所以 sink 天然按连接隔离，不会把一条连接的链记到另一条上。
+    /// 外层（代理跳）传 `None` —— 那层的 TLS 不对外暴露元数据。
     pub fn get_client_config(
         &self,
         reject_unauthorized: bool,
         socket_id: Option<u32>,
         verification_error: Arc<Mutex<Option<String>>>,
+        chain_sink: Option<crate::verified_chain::VerifiedChainSink>,
     ) -> Arc<ClientConfig> {
         // Node：`ca` 缺省 = 系统默认 CA，**显式给了才替换**。
         // 空根库通常来自「只配了 cert/key 的 mTLS 上下文」——必须回退系统根，
         // 否则 LazyVerifier 在 reject_unauthorized=true 下直接报
         // "No root certificates available for verification"，连证书链都不验。
         let configured = self.root_store.lock().unwrap().clone();
-        let root_store = if configured.is_empty() {
-            crate::runtime::DEFAULT_ROOT_STORE.clone()
+        let configured_der_anchors = self.root_der_anchors.lock().unwrap().clone();
+        let (root_store, root_der_anchors) = if configured.is_empty() {
+            (
+                crate::runtime::DEFAULT_ROOT_STORE.clone(),
+                crate::runtime::DEFAULT_ROOT_CERTS.clone(),
+            )
         } else {
-            Arc::new(configured)
+            (
+                Arc::new(configured),
+                Arc::new(configured_der_anchors),
+            )
         };
 
         // builder 会被 with_client_auth_cert 消耗掉、出错时要重建，所以把 verifier 的
@@ -192,6 +208,8 @@ impl SecureContext {
             reject_unauthorized,
             error: verification_error.clone(),
             root_cert_store: root_store.clone(),
+            root_der_anchors: root_der_anchors.clone(),
+            chain: chain_sink.clone(),
         };
 
         // mTLS（R-H11）：secure context 里配了 cert/key 就当客户端证书带上。

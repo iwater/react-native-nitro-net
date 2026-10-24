@@ -1221,10 +1221,14 @@ pub unsafe extern "C" fn net_secure_context_add_ca(sc_id: u32, ca_pem: *const c_
 
     if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
         let mut root_store = sc.root_store.lock().unwrap();
+        // #75：锚点结构里没有证书本体，补根必须另存一份 DER（与 root_store 同步追加）。
+        let mut der_anchors = sc.root_der_anchors.lock().unwrap();
         for cert_result in certs(&mut reader) {
             match cert_result {
                 Ok(cert) => {
+                    der_anchors.push(cert.clone());
                     if let Err(e) = root_store.add(cert) {
+                        der_anchors.pop();
                         error!("Failed to add CA cert to context {}: {:?}", sc_id, e);
                     }
                 }
