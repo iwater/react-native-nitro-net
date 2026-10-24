@@ -25,6 +25,11 @@ pub const NET_EVENT_SESSION: c_int = 9;
 pub const NET_EVENT_KEYLOG: c_int = 10;
 pub const NET_EVENT_OCSP: c_int = 11;
 pub const NET_EVENT_BUSY: c_int = 12; // 写通道满，通知上层停止写入（背压）
+/// #82：就地 TLS 升级完成（`tls.connect({socket})`）。
+///
+/// **不是** CONNECT：node 在传进来的 socket 已经连上时不发 `'connect'`（实测 v22），
+/// 只在握手完成后发 `'secureConnect'`。JS 侧把这个事件路由到身份校验 + secureConnect。
+pub const NET_EVENT_TLS_READY: c_int = 30;
 
 // HTTP/2 session 事件（与 NetSocketEvent 的编号区间分开，避免同一 id 空间混淆）
 pub const NET_EVENT_H2_READY: c_int = 20;

@@ -33,6 +33,12 @@ constexpr static const int NET_EVENT_OCSP = 11;
 
 constexpr static const int NET_EVENT_BUSY = 12;
 
+/// #82：就地 TLS 升级完成（`tls.connect({socket})`）。
+///
+/// **不是** CONNECT：node 在传进来的 socket 已经连上时不发 `'connect'`（实测 v22），
+/// 只在握手完成后发 `'secureConnect'`。JS 侧把这个事件路由到身份校验 + secureConnect。
+constexpr static const int NET_EVENT_TLS_READY = 30;
+
 constexpr static const int NET_EVENT_H2_READY = 20;
 
 constexpr static const int NET_EVENT_H2_HEADERS = 21;
@@ -98,6 +104,19 @@ void net_connect_tls(uint32_t id,
                      int port,
                      const char *server_name,
                      int reject_unauthorized);
+
+/// #82：在**已连接的明文 socket** 上就地升级为 TLS（`tls.connect({socket})`）。
+///
+/// 同步返回；握手在 writer 任务里进行，结果走事件：
+/// 成功 `NET_EVENT_TLS_READY`，失败 `NET_EVENT_ERROR`。**不发 CONNECT**（连接早已建立）。
+///
+/// # Safety
+///
+/// `server_name` 须是以 NUL 结尾的合法字符串（可为空指针）。
+void net_starttls(uint32_t id,
+                  const char *server_name,
+                  bool reject_unauthorized,
+                  uint32_t secure_context_id);
 
 /// # Safety
 ///

@@ -17,11 +17,12 @@ use tokio_rustls::TlsConnector;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
-use crate::context::SocketCommand;
+use crate::context::{SocketCommand, UpgradeRequest};
 use crate::runtime::{emit_event, get_runtime, SOCKET_MAP, SECURE_CONTEXT_MAP, TLS_HANDSHAKE_TIMEOUT};
-use crate::stream::NetStream;
+use crate::stream::{NetReadHalf, NetStream, NetWriteHalf};
 use crate::types::{
-    NET_EVENT_CLOSE, NET_EVENT_CONNECT, NET_EVENT_DATA, NET_EVENT_ERROR, NET_EVENT_LOOKUP, NET_EVENT_TIMEOUT, NET_EVENT_WRITTEN,
+    NET_EVENT_CLOSE, NET_EVENT_CONNECT, NET_EVENT_DATA, NET_EVENT_ERROR, NET_EVENT_LOOKUP, NET_EVENT_TIMEOUT,
+    NET_EVENT_TLS_READY, NET_EVENT_WRITTEN,
 };
 
 // -----------------------------------------------------------------------------
@@ -714,8 +715,153 @@ fn record_client_tls_metadata(
     resumed
 }
 
-/// 跑代理握手（CONNECT/SOCKS），带 10s 上限；失败时 emit ERROR 并返回 false。
+/// 带超时的 TLS 握手（错误文案与既有 TCP 路径一致，JS 侧不引入新形态）。
+async fn tls_handshake<IO>(
+    config: std::sync::Arc<ClientConfig>,
+    domain: ServerName<'static>,
+    io: IO,
+) -> Result<tokio_rustls::client::TlsStream<IO>, String>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(
+        TLS_HANDSHAKE_TIMEOUT,
+        TlsConnector::from(config).connect(domain, io),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(format!("TLS error: {}", e)),
+        Err(_) => Err(format!(
+            "TLS handshake timed out after {:?}",
+            TLS_HANDSHAKE_TIMEOUT
+        )),
+    }
+}
+
+/// #82：在**已连接的明文 socket** 上就地起 TLS 握手（由 writer 任务执行）。
 ///
+/// 步骤：向 reader 索要读半区 → 重组整条流 → 带超时握手 → 记录元数据 →
+/// 把 TLS 读半区送回 reader、自己带着 TLS 写半区继续跑 → 发 `NET_EVENT_TLS_READY`。
+/// **不发 CONNECT**：node 的 `tls.connect({socket})` 在 socket 已连上时不发 `'connect'`
+/// （实测 v22；只有"传进来的 socket 还在 connecting"时才发一次）。
+async fn upgrade_writer_to_tls(
+    id: u32,
+    writer: NetWriteHalf,
+    upgrade_tx: &tokio::sync::mpsc::Sender<UpgradeRequest>,
+    server_name: String,
+    config: std::sync::Arc<ClientConfig>,
+    chain: crate::verified_chain::VerifiedChainSink,
+) -> Result<NetWriteHalf, String> {
+    let (half_tx, half_rx) = tokio::sync::oneshot::channel();
+    let (new_half_tx, new_half_rx) = tokio::sync::oneshot::channel();
+    upgrade_tx
+        .send(UpgradeRequest { half_tx, new_half_rx })
+        .await
+        .map_err(|_| "TLS upgrade failed: reader task is gone".to_string())?;
+    let read_half = half_rx
+        .await
+        .map_err(|_| "TLS upgrade failed: reader did not hand over its half".to_string())?;
+    let stream = writer
+        .reunite(read_half)
+        .ok_or_else(|| "TLS upgrade failed: transport halves do not reunite".to_string())?;
+    let Some(domain) = parse_server_name(&server_name) else {
+        return Err("TLS upgrade failed: invalid server name".to_string());
+    };
+
+    // 与 TCP 建连路径共用同一套握手/元数据/事件语义。
+    match stream {
+        NetStream::Tcp(tcp) => {
+            let tls = tls_handshake(config, domain, tcp).await?;
+            let (_, session) = tls.get_ref();
+            let resumed = record_client_tls_metadata(id, session, chain.lock().unwrap().clone());
+            debug!(
+                "In-place TLS upgrade for socket {} completed (tcp), resumed={}",
+                id, resumed
+            );
+            let shared = crate::stream::SharedClientTlsStream::new(tls);
+            if let Some(mut ctx) = SOCKET_MAP.get_mut(&id) {
+                *ctx.shared_tls_stream.lock().unwrap() =
+                    Some(crate::context::TlsStreamRef::Client(shared.clone()));
+            }
+            let _ = new_half_tx.send(NetReadHalf::SharedTlsClient(shared.clone()));
+            emit_event(id, NET_EVENT_TLS_READY, &[]);
+            Ok(NetWriteHalf::SharedTlsClient(shared))
+        }
+        #[cfg(unix)]
+        NetStream::Unix(unix) => {
+            let tls = tls_handshake(config, domain, unix).await?;
+            let (_, session) = tls.get_ref();
+            let resumed = record_client_tls_metadata(id, session, chain.lock().unwrap().clone());
+            debug!(
+                "In-place TLS upgrade for socket {} completed (unix), resumed={}",
+                id, resumed
+            );
+            let shared = crate::stream::SharedClientTlsStream::new(tls);
+            if let Some(mut ctx) = SOCKET_MAP.get_mut(&id) {
+                *ctx.shared_tls_stream.lock().unwrap() =
+                    Some(crate::context::TlsStreamRef::ClientUnix(shared.clone()));
+            }
+            let _ = new_half_tx.send(NetReadHalf::SharedTlsClientUnix(shared.clone()));
+            emit_event(id, NET_EVENT_TLS_READY, &[]);
+            Ok(NetWriteHalf::SharedTlsClientUnix(shared))
+        }
+        _ => Err("TLS upgrade failed: unsupported transport for in-place TLS".to_string()),
+    }
+}
+
+/// #82 的 FFI 入口：把一次 `StartTls` 命令投递给 writer 任务。
+///
+/// 同步返回；成功/失败都走事件通道（成功 `NET_EVENT_TLS_READY`，失败 `NET_EVENT_ERROR`）。
+pub fn start_in_place_tls(
+    id: u32,
+    server_name: String,
+    reject_unauthorized: bool,
+    secure_context_id: u32,
+) {
+    let (verification_error, keylog_enabled, cmd_tx) = match SOCKET_MAP.get(&id) {
+        Some(ctx) => (
+            ctx.verification_error.clone(),
+            ctx.keylog_enabled.load(std::sync::atomic::Ordering::SeqCst),
+            ctx.tx.clone(),
+        ),
+        None => return,
+    };
+    let chain: crate::verified_chain::VerifiedChainSink =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    // 0 = 未指定 ⇒ 用进程默认根库（与普通 connect 路径一致）；非 0 才用 SecureContext。
+    let secure_context = if secure_context_id == 0 {
+        None
+    } else {
+        Some(secure_context_id)
+    };
+    let Some(config) = build_client_config(
+        id,
+        secure_context,
+        reject_unauthorized,
+        keylog_enabled,
+        verification_error,
+        true,
+        Some(chain.clone()),
+    ) else {
+        emit_event(id, NET_EVENT_ERROR, b"TLS upgrade failed: cannot build client config");
+        return;
+    };
+    let Some(cmd_tx) = cmd_tx else {
+        emit_event(id, NET_EVENT_ERROR, b"TLS upgrade failed: socket has no writer task");
+        return;
+    };
+    // FFI 在 JS 线程上，不能 await；通道满（正好在写）时也按失败报出来 ——
+    // 升级是一次性的，静默丢弃就等于永远握不上手。
+    if cmd_tx
+        .try_send(SocketCommand::StartTls { server_name, config, chain })
+        .is_err()
+    {
+        emit_event(id, NET_EVENT_ERROR, b"TLS upgrade failed: writer queue is full or closed");
+    }
+}
+
+/// 跑代理握手（CONNECT/SOCKS），带 10s 上限；失败时 emit ERROR 并返回 false。///
 /// 对 `S` 泛型而不是 `&mut TcpStream`：https 代理的 CONNECT 跑在 TLS#1 上。
 pub(crate) async fn connect_via_proxy<S>(
     stream: &mut S,
@@ -1551,6 +1697,9 @@ pub fn spawn_socket_tasks_with_channels(
     if let Some(mut ctx) = SOCKET_MAP.get_mut(&id) {
         ctx.shutdown_reader_tx = Some(shutdown_reader_tx);
     }
+    // #82：就地 TLS 升级的"索要读半区"通道（writer → reader）。两任务都在本函数里创建，
+    // 所以不走 ctx —— 升级失败/销毁时通道自动关闭，不会留下悬挂引用。
+    let (upgrade_tx, upgrade_rx) = mpsc::channel::<UpgradeRequest>(1);
 
     // 连接计数：任务起来时 +1、reader 退出时 -1（见下方 reader 的 fetch_sub）。
     // 两者必须严格配对，否则 max_connections 的检查恒读到 0（甚至从 0 下溢到 u32::MAX）
@@ -1565,6 +1714,7 @@ pub fn spawn_socket_tasks_with_channels(
     let writer_id = id;
     let mut writer_rx = rx;
     let mut writer_shutdown_rx = shutdown_rx;
+    let writer_upgrade_tx = upgrade_tx;
     get_runtime().spawn(async move {
         debug!("Socket {} writer task started", writer_id);
         loop {
@@ -1616,6 +1766,26 @@ pub fn spawn_socket_tasks_with_channels(
                                      let _ = writer.shutdown().await;
                                      break;
                                  }
+                                 // #82：就地 TLS 升级。writer 持有写半区 ⇒ 由它索要读半区、
+                                 // 重组、握手，然后把 TLS 写半区换成自己的继续跑。
+                                 SocketCommand::StartTls { server_name, config, chain } => {
+                                     match upgrade_writer_to_tls(
+                                         writer_id,
+                                         writer,
+                                         &writer_upgrade_tx,
+                                         server_name,
+                                         config,
+                                         chain,
+                                     )
+                                     .await
+                                     {
+                                         Ok(upgraded) => { writer = upgraded; }
+                                         Err(msg) => {
+                                             emit_event(writer_id, NET_EVENT_ERROR, msg.as_bytes());
+                                             break;
+                                         }
+                                     }
+                                 }
                              }
                          }
                          None => { break; }
@@ -1633,6 +1803,7 @@ pub fn spawn_socket_tasks_with_channels(
     let counter_r = counter.clone();
     let reader_id = id;
     let mut reader_shutdown_rx = shutdown_reader_rx;
+    let mut reader_upgrade_rx = upgrade_rx;
     // reader 退出（EOF / 读错误 / 被销毁）后 timeout watcher 就没有存在意义了，
     // 用它通知 watcher 一起退出（见下方 watcher）。
     let (reader_done_tx, reader_done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1640,6 +1811,9 @@ pub fn spawn_socket_tasks_with_channels(
         debug!("Socket {} reader task started", reader_id);
         pause_rx.mark_changed();
         let mut buf = [0u8; READ_BUFFER_SIZE];
+        // #82：读半区可能被"就地 TLS 升级"换掉 —— 放进槽里，每轮取出、用完放回；
+        // 升级分支把它交给 writer，再把 writer 握手后送回的 TLS 读半区换进来。
+        let mut reader_slot: Option<NetReadHalf> = Some(reader);
         loop {
             let current_paused = *pause_rx.borrow();
             if current_paused {
@@ -1654,8 +1828,10 @@ pub fn spawn_socket_tasks_with_channels(
                 }
                 continue;
             }
+            let Some(mut reader) = reader_slot.take() else { break };
             tokio::select! {
                 res = reader.read(&mut buf) => {
+                    reader_slot = Some(reader);
                     match res {
                         Ok(0) => {
                             emit_event(reader_id, NET_EVENT_CLOSE, &[]);
@@ -1678,6 +1854,15 @@ pub fn spawn_socket_tasks_with_channels(
                     }
                 }
                 _ = reader_shutdown_rx.recv() => { break; }
+                Some(req) = reader_upgrade_rx.recv() => {
+                    // 交出明文读半区；握手成功后 writer 会把 TLS 读半区送回。
+                    // 失败时对端 drop 了 new_half_tx ⇒ 收尾（ERROR 已由 writer 发出）。
+                    if req.half_tx.send(reader).is_err() { break; }
+                    match req.new_half_rx.await {
+                        Ok(new_half) => { reader_slot = Some(new_half); }
+                        Err(_) => { break; }
+                    }
+                }
             }
         }
 

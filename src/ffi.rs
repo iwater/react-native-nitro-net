@@ -254,6 +254,35 @@ pub unsafe extern "C" fn net_connect_tls(id: u32, host: *const c_char, port: c_i
     });
 }
 
+/// #82：在**已连接的明文 socket** 上就地升级为 TLS（`tls.connect({socket})`）。
+///
+/// 同步返回；握手在 writer 任务里进行，结果走事件：
+/// 成功 `NET_EVENT_TLS_READY`，失败 `NET_EVENT_ERROR`。**不发 CONNECT**（连接早已建立）。
+///
+/// # Safety
+///
+/// `server_name` 须是以 NUL 结尾的合法字符串（可为空指针）。
+#[no_mangle]
+pub unsafe extern "C" fn net_starttls(
+    id: u32,
+    server_name: *const c_char,
+    reject_unauthorized: bool,
+    secure_context_id: u32,
+) {
+    let name = if server_name.is_null() {
+        String::new()
+    } else {
+        match unsafe { std::ffi::CStr::from_ptr(server_name) }.to_str() {
+            Ok(s) => s.to_owned(),
+            Err(_) => {
+                emit_event(id, NET_EVENT_ERROR, b"TLS upgrade failed: invalid server name");
+                return;
+            }
+        }
+    };
+    crate::socket::start_in_place_tls(id, name, reject_unauthorized, secure_context_id);
+}
+
 /// # Safety
 ///
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），

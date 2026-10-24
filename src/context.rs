@@ -14,6 +14,16 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 // Socket Types
 // -----------------------------------------------------------------------------
 
+/// #82：就地 TLS 升级时 writer 任务向 reader 任务"索要读半区"的请求。
+///
+/// 明文连接的读/写半区分别被两个任务按值持有，升级必须先把它们收回来重组
+/// （`NetWriteHalf::reunite`）。用 oneshot 双向交接：reader 交出自己的半区，
+/// writer 握手成功后把新的 TLS 读半区送回去。
+pub struct UpgradeRequest {
+    pub half_tx: tokio::sync::oneshot::Sender<crate::stream::NetReadHalf>,
+    pub new_half_rx: tokio::sync::oneshot::Receiver<crate::stream::NetReadHalf>,
+}
+
 /// Commands that can be sent to a socket's writer task
 pub enum SocketCommand {
     Data(Vec<u8>),
@@ -21,6 +31,16 @@ pub enum SocketCommand {
     SetKeepAlive(bool, u64), // enable, delay_ms
     ShutdownWrite,
     ResetAndDestroy,
+    /// #82：在**已连接的明文 socket** 上就地起 TLS 握手。
+    ///
+    /// 由 writer 任务执行（它持有写半区）：先向 reader 索要读半区、重组整条流、
+    /// 握手、把新的读半区交回去，然后把自己换成 TLS 写半区继续跑。
+    /// 成功后发 `NET_EVENT_TLS_READY`（**不是** CONNECT：连接早已建立过）。
+    StartTls {
+        server_name: String,
+        config: Arc<ClientConfig>,
+        chain: crate::verified_chain::VerifiedChainSink,
+    },
 }
 
 /// Context for an active socket connection

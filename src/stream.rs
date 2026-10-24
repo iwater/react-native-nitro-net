@@ -551,6 +551,21 @@ impl AsyncWrite for NetWriteHalf {
 }
 
 impl NetWriteHalf {
+    /// 把读半区与写半区拼回整条流 —— **就地 TLS 升级**（#82）用。
+    ///
+    /// 只有明文变体（Tcp / Unix）能重组：TLS 变体本来就是共享句柄，两半指向同一个流，
+    /// 不需要也不应该重组。两半不是同一个 socket 时 tokio 的 `reunite` 会报错，这里按 `None`。
+    pub fn reunite(self, read: NetReadHalf) -> Option<NetStream> {
+        match (read, self) {
+            (NetReadHalf::Tcp(r), NetWriteHalf::Tcp(w)) => r.reunite(w).ok().map(NetStream::Tcp),
+            #[cfg(unix)]
+            (NetReadHalf::Unix(r), NetWriteHalf::Unix(w)) => r.reunite(w).ok().map(NetStream::Unix),
+            _ => None,
+        }
+    }
+}
+
+impl NetWriteHalf {
     /// 在底层 TCP 流上执行 socket 级操作（set_linger / set_nodelay / keepalive）。
     ///
     /// **TLS 变体也能取到底层 TCP 流** —— 原先这里的 `as_tcp_writer` 对 TLS 返回 None，
