@@ -134,6 +134,10 @@ pub struct SecureContext {
     pub resolver: Arc<Mutex<Option<Arc<crate::tls::DynamicCertResolver>>>>,
     pub ocsp_response: Arc<Mutex<Option<Vec<u8>>>>,
     pub ticket_keys: Arc<Mutex<Option<Vec<u8>>>>,
+    /// #84：服务端回选的 ALPN 协议列表（rustls 的线缆形态：每项一个字节串）。
+    /// `None` = 从未设置（与 rustls 默认一致，不做 ALPN）；`Some(vec![])` = 显式给了空列表，
+    /// 实测 node 也是「不协商且不报错」，两者行为相同但来源不同。
+    pub alpn: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
     // Cached configs (generated on first use)
     pub server_config: Arc<Mutex<Option<Arc<ServerConfig>>>>,
     // 注：原先这里还有一个 client_config 缓存字段，但它**从未被写入过**
@@ -152,6 +156,7 @@ impl SecureContext {
             resolver: Arc::new(Mutex::new(None)),
             ocsp_response: Arc::new(Mutex::new(None)),
             ticket_keys: Arc::new(Mutex::new(None)),
+            alpn: Arc::new(Mutex::new(None)),
             server_config: Arc::new(Mutex::new(None)),
         }
     }
@@ -184,6 +189,12 @@ impl SecureContext {
 
         let mut config = config;
         config.session_storage = crate::runtime::SERVER_SESSION_STORE.clone();
+        // #84：node 的 https server 默认对 h1 客户端回答 `http/1.1`，`tls.Server` 按
+        // `ALPNProtocols` 回选（**服务端偏好序**）；没有交集时握手失败（alert 120）。
+        // rustls 只在列表非空时才做协商，所以空列表与 None 的行为一致（不协商、不报错）。
+        if let Some(alpn) = &*self.alpn.lock().unwrap() {
+            config.alpn_protocols = alpn.clone();
+        }
         let config_arc = Arc::new(config);
         *config_guard = Some(config_arc.clone());
         Some(config_arc)
@@ -279,6 +290,24 @@ impl SecureContext {
     pub fn invalidate_cache(&self) {
         *self.server_config.lock().unwrap() = None;
     }
+}
+
+/// 把 node 的 ALPN 线缆形态（每项 `1 字节长度 + 内容`，见 node `tls.js::convertProtocols`）
+/// 解成 rustls 的协议列表。截断/长度为 0 的项直接停止 —— JS 侧已经按 node 校验过输入，
+/// 这里只保证坏输入不会 panic。
+pub fn parse_alpn_wire(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let len = bytes[i] as usize;
+        i += 1;
+        if len == 0 || i + len > bytes.len() {
+            break;
+        }
+        out.push(bytes[i..i + len].to_vec());
+        i += len;
+    }
+    out
 }
 
 // clippy::new_without_default：有 `pub fn new()` 就该有 `Default`，

@@ -331,6 +331,21 @@ void net_secure_context_set_cert_key(uint32_t sc_id,
 /// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 void net_secure_context_set_ocsp_response(uint32_t sc_id, const uint8_t *data, uintptr_t len);
 
+/// #84：给 secure context 设服务端 ALPN 列表。
+///
+/// `data` 是 node 的线缆形态（每项 `1 字节长度 + 协议名`，由 JS 侧
+/// `convertALPNProtocols` 生成 —— 与 node 把 `ALPNProtocols` 交给
+/// `ssl.setALPNProtocols(buffer)` 的形态一致），所以这里不需要再解字符串数组。
+/// `len == 0` 是**合法输入**（node 的 `ALPNProtocols: []`），表示「显式给了空列表」，
+/// 实测与不给的效果一致（不协商、不报错），但仍记录来源以区分 None。
+///
+/// # Safety
+///
+/// 指针参数须指向有效内存，且在本函数返回前不被释放或改写 —— 违反即 UB。
+void net_secure_context_set_alpn(uint32_t sc_id,
+                                 const uint8_t *data,
+                                 uintptr_t len);
+
 /// # Safety
 ///
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），
