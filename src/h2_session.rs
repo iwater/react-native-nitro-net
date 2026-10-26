@@ -445,8 +445,13 @@ fn is_forbidden_header(name: &str) -> bool {
     matches!(
         name,
         "connection" | "host" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
-            | "te"
     ) || name.starts_with(':')
+}
+
+/// `te` 在 HTTP/2 里只允许 `trailers`（RFC 9113 §8.2.2）；其它值静默丢弃。
+/// 以前把 `te` 整个禁掉，gRPC 风格的客户端（门面直接传 `te: trailers`）会少一个必需头。
+fn is_dropped_te(name: &str, value: &str) -> bool {
+    name == "te" && !value.eq_ignore_ascii_case("trailers")
 }
 
 fn build_request(json: &RequestJson) -> Result<http::Request<()>, String> {
@@ -465,7 +470,7 @@ fn build_request(json: &RequestJson) -> Result<http::Request<()>, String> {
         .ok_or_else(|| "failed to build request headers".to_string())?;
     for (name, value) in &json.headers {
         let name = name.to_ascii_lowercase();
-        if is_forbidden_header(&name) {
+        if is_forbidden_header(&name) || is_dropped_te(&name, value) {
             continue;
         }
         let header_name = http::header::HeaderName::from_bytes(name.as_bytes())
