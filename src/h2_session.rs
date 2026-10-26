@@ -114,9 +114,9 @@ struct SessionState {
 lazy_static! {
     static ref H2_SESSION_MAP: DashMap<u32, Arc<SessionState>> = DashMap::new();
 
-    /// M5-2 spike：ALPN 只答 h1 时保留下来的 TLS 流（尚未交给 H2 引擎）。
+    /// M5-2：ALPN 只答 h1 时保留下来的 TLS 流（尚未交给 H2 引擎）及其握手元数据。
     /// 取出即移除 —— 一条流只能被领走一次，避免 H1/H2 两处同时读同一条连接。
-    static ref ALPN_H1_STREAMS: DashMap<u32, crate::stream::SharedProfileTls> = DashMap::new();
+    static ref ALPN_H1_STREAMS: DashMap<u32, TakenH1Stream> = DashMap::new();
 }
 
 pub fn session_available() -> bool {
@@ -169,9 +169,32 @@ pub fn export_keying_material(
     stream.export_keying_material(out, label, context)
 }
 
-/// M5-2 spike：领走「ALPN 只答 h1」那条已握手的 TLS 流。没有就返回 None。
+/// M5-2：只读——是否留下了一条可交还的流（问一次不会领走）。
+pub fn has_alpn_h1_stream(id: u32) -> bool {
+    ALPN_H1_STREAMS.contains_key(&id)
+}
+
+/// M5-2：ALPN 只答 h1 时留下的已握手流，连同握手元数据与两端地址。
+///
+/// 元数据必须在 session 线程里就抓下来：JS 的 `takeStream()` 之后原生 session 已被
+/// `close_once` 摘掉，届时没有 `verification` 快照可用，链/authError 就再也补不回来。
+pub struct TakenH1Stream {
+    pub stream: crate::stream::SharedProfileTls,
+    pub metadata: crate::socket::BtlsMetadata,
+    /// new-session 回调的落点：领走时**原样**交给 socket ctx，迟到的票据才写得进去。
+    pub session_sink: crate::impersonate::SessionSink,
+    pub local_address: String,
+    pub remote_address: String,
+}
+
+/// M5-2：领走「ALPN 只答 h1」那条已握手的 TLS 流。没有就返回 None。
 pub fn take_alpn_h1_stream(id: u32) -> Option<crate::stream::SharedProfileTls> {
-    ALPN_H1_STREAMS.remove(&id).map(|(_, s)| s)
+    ALPN_H1_STREAMS.remove(&id).map(|(_, taken)| taken.stream)
+}
+
+/// M5-2：带元数据的领取（FFI 建 socket ctx 用）；同样是一次的。
+pub(crate) fn take_alpn_h1_stream_with_metadata(id: u32) -> Option<TakenH1Stream> {
+    ALPN_H1_STREAMS.remove(&id).map(|(_, taken)| taken)
 }
 
 /// spike 用：读一个字节，证明这条流取回后仍然可用（由 crate 的 runtime 驱动）。
@@ -898,6 +921,10 @@ pub async fn run_session(
 
     let verification: crate::impersonate::TlsCaptureSink =
         Arc::new(Mutex::new(Default::default()));
+    // M5-2：TLS 1.3 的票据在握手**之后**才由 new-session 回调交付。ALPN 只答 h1 时这条
+    // 流会交给 H1 的 `getSession()` —— 把同一个 sink 直接交给 ctx，迟到的那份带票 DER
+    // 才落得到调用方手里（否则只能给出握手时那份不可复用的 session）。
+    let session_sink: crate::impersonate::SessionSink = Arc::new(Mutex::new(None));
     let stream = match establish_profile_tls(
         id,
         &host,
@@ -910,7 +937,7 @@ pub async fn run_session(
         // 用 socket 那套号会被 JS 当成未知事件丢掉。
         crate::impersonate::KeylogSink::Session,
         &verification,
-        None,
+        Some(session_sink.clone()),
     )
     .await
     {
@@ -928,12 +955,17 @@ pub async fn run_session(
         }
     };
 
-    let alpn = stream
-        .ssl()
-        .selected_alpn_protocol()
-        .map(|p| String::from_utf8_lossy(p).to_string());
+    let local_address = stream.local_addr();
+    let remote_address = stream.peer_addr();
+    // 握手元数据在 ALPN 判定**之前**抓：ALPN 只答 h1 时这条流要交给 H1，而 session
+    // 紧接着就 `close_once` —— 那之后 `verification` 快照（已验证链 / authError）就没了。
+    let btls_meta = {
+        let ssl = stream.ssl();
+        crate::socket::capture_btls_metadata(&ssl, &verification)
+    };
+    let alpn = btls_meta.alpn.clone();
     if alpn.as_deref() != Some("h2") {
-        // M5-2 spike：此刻 `stream` 还没交给 H2 引擎，把它包成共享句柄存起来，
+        // M5-2：此刻 `stream` 还没交给 H2 引擎，把它包成共享句柄存起来，
         // 让上层可以在这条已握手的 TLS 流上直接做 H1，而不是丢掉重连。
         let shared = match stream {
             ProfileTlsStream::Direct(stream) => {
@@ -944,7 +976,16 @@ pub async fn run_session(
             ),
         };
         *state.tls_stream.lock().unwrap() = Some(shared.clone());
-        ALPN_H1_STREAMS.insert(id, shared);
+        ALPN_H1_STREAMS.insert(
+            id,
+            TakenH1Stream {
+                stream: shared,
+                metadata: btls_meta,
+                session_sink,
+                local_address,
+                remote_address,
+            },
+        );
         emit_error(
             id,
             None,
@@ -958,48 +999,20 @@ pub async fn run_session(
         return;
     }
 
-    let local_address = stream.local_addr();
-    let remote_address = stream.peer_addr();
     {
-        let ssl = stream.ssl();
         let mut metadata = state.metadata.lock().unwrap();
-        metadata.protocol = Some(ssl.version_str().replace('.', "_"));
-        metadata.cipher = ssl
-            .current_cipher()
-            .map(|cipher| cipher.name().to_string());
-        metadata.cipher_standard_name = ssl
-            .current_cipher()
-            .and_then(|cipher| cipher.standard_name().map(str::to_string));
+        metadata.protocol = btls_meta.protocol.clone();
+        metadata.cipher = btls_meta.cipher.clone();
+        metadata.cipher_standard_name = btls_meta.cipher_standard_name.clone();
         metadata.alpn = alpn.clone();
-        metadata.peer_cert = ssl.peer_certificate().and_then(|cert| cert.to_der().ok());
-        // 与 H1 同一条 node 规则：验证成功用已验证链（信任库补齐根），否则退回对端链。
-        let capture = verification.lock().ok();
-        metadata.peer_cert_chain = capture
-            .as_ref()
-            .and_then(|capture| capture.chain.clone())
-            .or_else(|| {
-                ssl.peer_cert_chain()
-                    .map(|stack| stack.iter().filter_map(|c| c.to_der().ok()).collect::<Vec<_>>())
-            })
-            .filter(|v| !v.is_empty())
-            .or_else(|| metadata.peer_cert.clone().map(|leaf| vec![leaf]));
+        metadata.peer_cert = btls_meta.peer_cert.clone();
+        metadata.peer_cert_chain = btls_meta.peer_cert_chain.clone();
         metadata.local_address = local_address;
         metadata.remote_address = remote_address;
-        metadata.session_reused = ssl.session_reused();
-        metadata.ephemeral_key_info = ssl.curve_name().map(crate::socket::ephemeral_key_info_json);
-        // node 客户端实测 getSharedSigalgs() 为 []（共享 sigalgs 仅服务端有值）
-        metadata.shared_sigalgs = Some("[]".to_string());
-        metadata.authorization_error = capture
-            .as_ref()
-            .and_then(|capture| crate::impersonate::map_verify_failure(capture))
-            .map(str::to_string)
-            .or_else(|| {
-                // 会话复用时握手回调不跑；退回 session 里保存的校验结果
-                ssl.verify_result()
-                    .err()
-                    .map(crate::impersonate::map_verify_error)
-                    .map(str::to_string)
-            });
+        metadata.session_reused = btls_meta.session_reused;
+        metadata.ephemeral_key_info = btls_meta.ephemeral_key_info.clone();
+        metadata.shared_sigalgs = btls_meta.shared_sigalgs.clone();
+        metadata.authorization_error = btls_meta.verification_error.clone();
     }
 
     let mut builder = client::Builder::new();

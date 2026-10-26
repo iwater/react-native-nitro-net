@@ -939,6 +939,28 @@ fn ffi_take_h2_stream_returns_a_socket_with_handshake_metadata() {
         "http/1.1"
     );
 
+    // 收编出来的 socket 必须与一条正常 H1 btls 连接**同形**：JS 的 getCipher /
+    // getPeerCertificate / authorizationError / getSession 都只读这些槽。
+    let n = unsafe { rust_c_net::net_get_cipher(sock, buf.as_mut_ptr(), buf.len()) };
+    assert!(n > 0, "新 socket 应当报告 cipher");
+    let mut big = vec![0i8; 16 * 1024];
+    let n = unsafe { rust_c_net::net_get_peer_certificate_json(sock, big.as_mut_ptr(), big.len()) };
+    assert!(n > 2, "新 socket 应当报告对端证书（叶子链 JSON 数组）");
+    assert_eq!(
+        unsafe { CStr::from_ptr(big.as_ptr()) }.to_str().unwrap().chars().next(),
+        Some('['),
+        "证书 JSON 应当是数组（叶子在前）"
+    );
+    let n = unsafe { rust_c_net::net_get_session(sock, big.as_mut_ptr() as *mut u8, big.len()) };
+    assert!(n > 0, "新 socket 应当带握手 session 字节（getSession）");
+    assert_eq!(
+        unsafe { rust_c_net::net_get_authorization_error(sock, buf.as_mut_ptr(), buf.len()) },
+        0,
+        "夹具 CA 校验通过 ⇒ 不应有 authorizationError"
+    );
+    let n = unsafe { rust_c_net::net_get_local_address(sock, buf.as_mut_ptr(), buf.len()) };
+    assert!(n > 0, "新 socket 应当有本地地址");
+
     // 一条流只能被领一次。
     assert_eq!(rust_c_net::net_h2_take_stream(id), 0, "同一条流不能领两次");
 }

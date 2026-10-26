@@ -1167,12 +1167,34 @@ pub async fn handle_tls_socket_connection(
 // impersonate（BoringSSL + Chrome profile）
 // -----------------------------------------------------------------------------
 
+/// btls 握手结果的元数据快照。
+///
+/// H1 建连（`record_btls_metadata`）与 M5-2 的「ALPN 只答 h1 收编已握手流」共用这一份
+/// 提取逻辑：收编发生在 session 线程，目标 socket ctx 要等 JS 调 `net_h2_take_stream`
+/// 才存在，所以先把快照存进 `ALPN_H1_STREAMS`，建 ctx 时再写进去。
 #[cfg(feature = "impersonate")]
-fn record_btls_metadata(
-    id: u32,
+#[derive(Clone, Default)]
+pub struct BtlsMetadata {
+    pub protocol: Option<String>,
+    pub cipher: Option<String>,
+    pub cipher_standard_name: Option<String>,
+    pub alpn: Option<String>,
+    pub peer_cert: Option<Vec<u8>>,
+    pub peer_cert_chain: Option<Vec<Vec<u8>>>,
+    pub verification_error: Option<String>,
+    pub ephemeral_key_info: Option<String>,
+    pub shared_sigalgs: Option<String>,
+    pub session_reused: bool,
+    /// 握手时那份 session 的 DER（`getSession()` 的初值）。H1 里票据到达后
+    /// new-session 回调会覆盖它；收编出来的 socket 没有那个回调，保留握手值。
+    pub last_session: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "impersonate")]
+pub(crate) fn capture_btls_metadata(
     ssl: &btls::ssl::SslRef,
     verification: &crate::impersonate::TlsCaptureSink,
-) {
+) -> BtlsMetadata {
     let protocol = ssl.version_str().replace('.', "_");
     let cipher = ssl.current_cipher().map(|c| c.name().to_string());
     let cipher_standard = ssl
@@ -1214,25 +1236,56 @@ fn record_btls_metadata(
                 .map(str::to_string)
         });
 
-    if let Some(ctx) = SOCKET_MAP.get_mut(&id) {
-        // node 在 secureConnect 时 getSession 就已非空（尚无票据的那份 session）；
-        // 票据到达后 new-session 回调会用带票的 DER 覆盖。若回调已先写入则不覆盖。
-        {
-            let mut slot = ctx.last_session.lock().unwrap();
-            if slot.is_none() {
-                *slot = ssl.session().and_then(|session| session.to_der().ok());
-            }
+    BtlsMetadata {
+        protocol: Some(protocol),
+        cipher,
+        cipher_standard_name: cipher_standard,
+        alpn,
+        peer_cert,
+        peer_cert_chain,
+        verification_error: auth_error,
+        ephemeral_key_info: ephemeral,
+        shared_sigalgs: sigalgs,
+        session_reused: ssl.session_reused(),
+        last_session: ssl.session().and_then(|session| session.to_der().ok()),
+    }
+}
+
+/// 把 btls 快照写进一条 socket 的 ctx（H1 建连与 M5-2 收编共用）。
+#[cfg(feature = "impersonate")]
+pub(crate) fn apply_btls_metadata(
+    ctx: &mut crate::context::SocketContext,
+    meta: &BtlsMetadata,
+) {
+    // node 在 secureConnect 时 getSession 就已非空（尚无票据的那份 session）；
+    // 票据到达后 new-session 回调会用带票的 DER 覆盖。若回调已先写入则不覆盖。
+    {
+        let mut slot = ctx.last_session.lock().unwrap();
+        if slot.is_none() {
+            *slot = meta.last_session.clone();
         }
-        *ctx.is_session_reused.lock().unwrap() = ssl.session_reused();
-        *ctx.protocol.lock().unwrap() = Some(protocol);
-        *ctx.cipher.lock().unwrap() = cipher;
-        *ctx.cipher_standard_name.lock().unwrap() = cipher_standard;
-        *ctx.alpn.lock().unwrap() = alpn;
-        *ctx.peer_cert.lock().unwrap() = peer_cert;
-        *ctx.peer_cert_chain.lock().unwrap() = peer_cert_chain;
-        *ctx.verification_error.lock().unwrap() = auth_error;
-        *ctx.ephemeral_key_info.lock().unwrap() = ephemeral;
-        *ctx.shared_sigalgs.lock().unwrap() = sigalgs;
+    }
+    *ctx.is_session_reused.lock().unwrap() = meta.session_reused;
+    *ctx.protocol.lock().unwrap() = meta.protocol.clone();
+    *ctx.cipher.lock().unwrap() = meta.cipher.clone();
+    *ctx.cipher_standard_name.lock().unwrap() = meta.cipher_standard_name.clone();
+    *ctx.alpn.lock().unwrap() = meta.alpn.clone();
+    *ctx.peer_cert.lock().unwrap() = meta.peer_cert.clone();
+    *ctx.peer_cert_chain.lock().unwrap() = meta.peer_cert_chain.clone();
+    *ctx.verification_error.lock().unwrap() = meta.verification_error.clone();
+    *ctx.ephemeral_key_info.lock().unwrap() = meta.ephemeral_key_info.clone();
+    *ctx.shared_sigalgs.lock().unwrap() = meta.shared_sigalgs.clone();
+}
+
+#[cfg(feature = "impersonate")]
+fn record_btls_metadata(
+    id: u32,
+    ssl: &btls::ssl::SslRef,
+    verification: &crate::impersonate::TlsCaptureSink,
+) {
+    let meta = capture_btls_metadata(ssl, verification);
+    if let Some(mut ctx) = SOCKET_MAP.get_mut(&id) {
+        apply_btls_metadata(&mut ctx, &meta);
     }
 }
 

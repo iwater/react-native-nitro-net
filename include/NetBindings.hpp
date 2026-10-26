@@ -630,6 +630,14 @@ int net_socket_export_keying_material(uint32_t id,
 /// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 uintptr_t net_get_interfaces(char *buf, uintptr_t len);
 
+/// M5-2：把「ALPN 只答 h1」时保留下来的 TLS 流变成一个普通 socket，返回新 id；交不出返回 0。
+/// 握手元数据在 session 线程里已快照（`BtlsMetadata`），这里逐项写进 socket ctx ——
+/// cipher/证书/已验证链/authError/session 字节都要与一条正常 H1 btls 连接同形。
+uint32_t net_h2_take_stream(uint32_t session_id);
+
+/// M5-2：只读探针，配合 `net_h2_take_stream` 使用（先问再取，问不消耗）。
+bool net_h2_can_take_stream(uint32_t session_id);
+
 } // extern "C"
 
 #endif // NET_BINDINGS_H

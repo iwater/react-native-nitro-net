@@ -3201,7 +3201,8 @@ mod peer_certificate_tests {
 }
 
 /// M5-2：把「ALPN 只答 h1」时保留下来的 TLS 流变成一个普通 socket，返回新 id；交不出返回 0。
-/// 元数据只填能确定的两项（协议、ALPN）；cipher/证书等留给后续按需补，避免先写错值。
+/// 握手元数据在 session 线程里已快照（`BtlsMetadata`），这里逐项写进 socket ctx ——
+/// cipher/证书/已验证链/authError/session 字节都要与一条正常 H1 btls 连接同形。
 #[no_mangle]
 pub extern "C" fn net_h2_take_stream(session_id: u32) -> u32 {
     #[cfg(not(feature = "impersonate"))]
@@ -3212,7 +3213,10 @@ pub extern "C" fn net_h2_take_stream(session_id: u32) -> u32 {
     #[cfg(feature = "impersonate")]
     {
         use std::sync::atomic::AtomicU64;
-        let Some(shared) = crate::h2_session::take_alpn_h1_stream(session_id) else { return 0 };
+        let Some(taken) = crate::h2_session::take_alpn_h1_stream_with_metadata(session_id) else {
+            return 0;
+        };
+        let shared = taken.stream;
         let stream = match shared.clone() {
             crate::stream::SharedProfileTls::Direct(s) => crate::stream::NetStream::BtlsClient(s),
             crate::stream::SharedProfileTls::OverRustls(s) => crate::stream::NetStream::BtlsClientOverTls(s),
@@ -3224,7 +3228,7 @@ pub extern "C" fn net_h2_take_stream(session_id: u32) -> u32 {
         let (pause_tx, pause_rx) = tokio::sync::watch::channel(true);
         let (timeout_tx, timeout_rx) = tokio::sync::watch::channel(0u64);
         let (activity_tx, activity_rx) = tokio::sync::mpsc::channel::<()>(32);
-        let ctx = SocketContext {
+        let mut ctx = SocketContext {
             tx: Some(tx),
             shutdown_tx: Some(shutdown_tx),
             shutdown_reader_tx: Some(shutdown_reader_tx),
@@ -3232,19 +3236,21 @@ pub extern "C" fn net_h2_take_stream(session_id: u32) -> u32 {
             timeout_tx: Some(timeout_tx),
             pending_timeout_ms: AtomicU64::new(0),
             activity_tx: Some(activity_tx.clone()),
-            local_addr: String::new(),
-            remote_addr: String::new(),
+            local_addr: taken.local_address,
+            remote_addr: taken.remote_address,
             is_paused: true,
             verification_error: Arc::new(Mutex::new(None)),
-            protocol: Arc::new(Mutex::new(Some("TLSv1_3".to_string()))),
+            protocol: Arc::new(Mutex::new(None)),
             cipher: Arc::new(Mutex::new(None)),
             cipher_standard_name: Arc::new(Mutex::new(None)),
-            alpn: Arc::new(Mutex::new(Some("http/1.1".to_string()))),
+            alpn: Arc::new(Mutex::new(None)),
             peer_cert: Arc::new(Mutex::new(None)),
             peer_cert_chain: Arc::new(Mutex::new(None)),
             is_session_reused: Arc::new(Mutex::new(false)),
             sni: Arc::new(Mutex::new(None)),
-            last_session: Arc::new(Mutex::new(None)),
+            // 与 ALPN 失败的 session 共用同一个槽：TLS 1.3 的票据迟到时照样写进
+            // `getSession()` 读到的那份（否则调用方拿到的是不可复用的握手 session）。
+            last_session: taken.session_sink,
             pending_session: Arc::new(Mutex::new(None)),
             keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ephemeral_key_info: Arc::new(Mutex::new(None)),
@@ -3252,10 +3258,25 @@ pub extern "C" fn net_h2_take_stream(session_id: u32) -> u32 {
             trace_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shared_tls_stream: Arc::new(Mutex::new(Some(crate::context::TlsStreamRef::Btls(shared)))),
         };
+        crate::socket::apply_btls_metadata(&mut ctx, &taken.metadata);
         SOCKET_MAP.insert(id, ctx);
         crate::socket::spawn_socket_tasks_with_channels(
             id, stream, None, rx, shutdown_rx, pause_rx, timeout_rx, activity_tx, activity_rx,
         );
         id
+    }
+}
+
+/// M5-2：只读探针，配合 `net_h2_take_stream` 使用（先问再取，问不消耗）。
+#[no_mangle]
+pub extern "C" fn net_h2_can_take_stream(session_id: u32) -> bool {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = session_id;
+        false
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_session::has_alpn_h1_stream(session_id)
     }
 }
