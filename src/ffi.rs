@@ -3199,3 +3199,63 @@ mod peer_certificate_tests {
         assert!(value.get("nistCurve").is_none());
     }
 }
+
+/// M5-2：把「ALPN 只答 h1」时保留下来的 TLS 流变成一个普通 socket，返回新 id；交不出返回 0。
+/// 元数据只填能确定的两项（协议、ALPN）；cipher/证书等留给后续按需补，避免先写错值。
+#[no_mangle]
+pub extern "C" fn net_h2_take_stream(session_id: u32) -> u32 {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = session_id;
+        return 0;
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        use std::sync::atomic::AtomicU64;
+        let Some(shared) = crate::h2_session::take_alpn_h1_stream(session_id) else { return 0 };
+        let stream = match shared.clone() {
+            crate::stream::SharedProfileTls::Direct(s) => crate::stream::NetStream::BtlsClient(s),
+            crate::stream::SharedProfileTls::OverRustls(s) => crate::stream::NetStream::BtlsClientOverTls(s),
+        };
+        let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::mpsc::channel::<SocketCommand>(32);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (shutdown_reader_tx, _shutdown_reader_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (pause_tx, pause_rx) = tokio::sync::watch::channel(true);
+        let (timeout_tx, timeout_rx) = tokio::sync::watch::channel(0u64);
+        let (activity_tx, activity_rx) = tokio::sync::mpsc::channel::<()>(32);
+        let ctx = SocketContext {
+            tx: Some(tx),
+            shutdown_tx: Some(shutdown_tx),
+            shutdown_reader_tx: Some(shutdown_reader_tx),
+            pause_tx: Some(pause_tx),
+            timeout_tx: Some(timeout_tx),
+            pending_timeout_ms: AtomicU64::new(0),
+            activity_tx: Some(activity_tx.clone()),
+            local_addr: String::new(),
+            remote_addr: String::new(),
+            is_paused: true,
+            verification_error: Arc::new(Mutex::new(None)),
+            protocol: Arc::new(Mutex::new(Some("TLSv1_3".to_string()))),
+            cipher: Arc::new(Mutex::new(None)),
+            cipher_standard_name: Arc::new(Mutex::new(None)),
+            alpn: Arc::new(Mutex::new(Some("http/1.1".to_string()))),
+            peer_cert: Arc::new(Mutex::new(None)),
+            peer_cert_chain: Arc::new(Mutex::new(None)),
+            is_session_reused: Arc::new(Mutex::new(false)),
+            sni: Arc::new(Mutex::new(None)),
+            last_session: Arc::new(Mutex::new(None)),
+            pending_session: Arc::new(Mutex::new(None)),
+            keylog_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ephemeral_key_info: Arc::new(Mutex::new(None)),
+            shared_sigalgs: Arc::new(Mutex::new(None)),
+            trace_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shared_tls_stream: Arc::new(Mutex::new(Some(crate::context::TlsStreamRef::Btls(shared)))),
+        };
+        SOCKET_MAP.insert(id, ctx);
+        crate::socket::spawn_socket_tasks_with_channels(
+            id, stream, None, rx, shutdown_rx, pause_rx, timeout_rx, activity_tx, activity_rx,
+        );
+        id
+    }
+}

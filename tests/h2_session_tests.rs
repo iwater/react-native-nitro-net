@@ -875,3 +875,70 @@ fn alpn_h1_stream_can_be_taken_back_and_read() {
         "h2 会话不该有可移交的流"
     );
 }
+
+#[test]
+fn ffi_take_h2_stream_returns_a_socket_with_handshake_metadata() {
+    let _guard = init_events();
+
+    let port = rust_c_net::runtime::get_runtime().block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = server_config(&[b"http/1.1"]);
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else { return };
+            let Ok(mut tls) = TlsAcceptor::from(config).accept(tcp).await else { return };
+            use tokio::io::AsyncWriteExt;
+            let _ = tls.write_all(b"X").await;
+            let _ = tls.flush().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        port
+    });
+
+    let id = rust_c_net::net_create_http2_session();
+    let host = CString::new("127.0.0.1").unwrap();
+    let sni = CString::new("localhost").unwrap();
+    let profile = CString::new(PROFILE_JSON).unwrap();
+    let options = CString::new(
+        json!({ "ca": [include_str!("./fixtures/https_proxy/ca.pem")] }).to_string(),
+    )
+    .unwrap();
+    unsafe {
+        rust_c_net::net_http2_connect(
+            id, host.as_ptr(), port as i32, sni.as_ptr(), profile.as_ptr(),
+            options.as_ptr(), std::ptr::null(),
+        );
+    }
+    let mut seen = String::new();
+    for _ in 0..200 {
+        for e in common::get_events() {
+            if e.id == id && String::from_utf8_lossy(&e.data).contains("ERR_HTTP2_ALPN_H1") {
+                seen = String::from_utf8_lossy(&e.data).to_string();
+            }
+        }
+        if !seen.is_empty() { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(seen.contains("ERR_HTTP2_ALPN_H1"), "应当报 ALPN 不匹配: {seen:?}");
+
+    // 通过 FFI 把流变成一个普通 socket：id 有效、且已带握手结果。
+    let sock = rust_c_net::net_h2_take_stream(id);
+    assert!(sock > 0, "应当能把已握手的流变成 socket");
+
+    let mut buf = [0i8; 64];
+    let n = unsafe { rust_c_net::net_get_protocol(sock, buf.as_mut_ptr(), buf.len()) };
+    assert!(n > 0, "新 socket 应当报告协议");
+    assert_eq!(
+        unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(),
+        "TLSv1_3"
+    );
+    let n = unsafe { rust_c_net::net_get_alpn(sock, buf.as_mut_ptr(), buf.len()) };
+    assert!(n > 0, "新 socket 应当报告 ALPN");
+    assert_eq!(
+        unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(),
+        "http/1.1"
+    );
+
+    // 一条流只能被领一次。
+    assert_eq!(rust_c_net::net_h2_take_stream(id), 0, "同一条流不能领两次");
+}
