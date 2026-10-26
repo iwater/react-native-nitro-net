@@ -789,3 +789,89 @@ async fn goaway_is_reported_before_close() {
 fn writing_to_an_unknown_stream_is_rejected() {
     assert!(!h2_session::try_write(u32::MAX, 999, b"x".to_vec()));
 }
+
+// ---------------------------------------------------------------------------
+// M5-2 spike：ALPN 只答 h1 时，把已握手的 TLS 流取回来继续用
+// ---------------------------------------------------------------------------
+
+#[test]
+fn alpn_h1_stream_can_be_taken_back_and_read() {
+    let _guard = init_events();
+
+    // h1-only 服务端：接受一条 TLS 连接，握手后写 1 字节，然后保持连接不关。
+    let port = rust_c_net::runtime::get_runtime().block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = server_config(&[b"http/1.1"]);
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else { return };
+            let Ok(mut tls) = TlsAcceptor::from(config).accept(tcp).await else { return };
+            use tokio::io::AsyncWriteExt;
+            let _ = tls.write_all(b"X").await;
+            let _ = tls.flush().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        port
+    });
+
+    let id = rust_c_net::net_create_http2_session();
+    let host = CString::new("127.0.0.1").unwrap();
+    let sni = CString::new("localhost").unwrap();
+    let profile = CString::new(PROFILE_JSON).unwrap();
+    let options = CString::new(
+        json!({ "ca": [include_str!("./fixtures/https_proxy/ca.pem")] }).to_string(),
+    )
+    .unwrap();
+    unsafe {
+        rust_c_net::net_http2_connect(
+            id, host.as_ptr(), port as i32, sni.as_ptr(), profile.as_ptr(),
+            options.as_ptr(), std::ptr::null(),
+        );
+    }
+
+    // 等服务端报 ALPN 不匹配（扫事件表找关键字，不猜常量名）。
+    let mut seen = String::new();
+    for _ in 0..200 {
+        for e in common::get_events() {
+            if e.id == id && String::from_utf8_lossy(&e.data).contains("ERR_HTTP2_ALPN_H1") {
+                seen = String::from_utf8_lossy(&e.data).to_string();
+                break;
+            }
+        }
+        if !seen.is_empty() { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(seen.contains("ERR_HTTP2_ALPN_H1"), "应当报 ALPN 不匹配，实际: {seen:?}");
+
+    // 关键判据：流能取回，而且**还能读**到服务端握手后写的那个字节。
+    let byte = rust_c_net::h2_session::alpn_h1_read_one(id);
+    assert_eq!(byte.as_deref(), Some(&b"X"[..]), "取回的流应当仍可读");
+
+    // 一条流只能被领走一次。
+    assert!(
+        rust_c_net::h2_session::take_alpn_h1_stream(id).is_none(),
+        "同一条流不能领两次"
+    );
+
+    // 反例：真正协商出 h2 的会话不得登记任何可移交的流。
+    let port2 = rust_c_net::runtime::get_runtime().block_on(start_h2_server());
+    let id2 = rust_c_net::net_create_http2_session();
+    let profile2 = CString::new(PROFILE_JSON).unwrap();
+    let options2 = CString::new(
+        json!({ "ca": [include_str!("./fixtures/https_proxy/ca.pem")] }).to_string(),
+    )
+    .unwrap();
+    unsafe {
+        rust_c_net::net_http2_connect(
+            id2, host.as_ptr(), port2 as i32, sni.as_ptr(), profile2.as_ptr(),
+            options2.as_ptr(), std::ptr::null(),
+        );
+    }
+    let ready = rust_c_net::runtime::get_runtime()
+        .block_on(common::wait_for_event(id2, common::EVENT_H2_READY, 3000));
+    assert!(ready.is_some(), "h2 服务端应当 ready");
+    assert!(
+        rust_c_net::h2_session::take_alpn_h1_stream(id2).is_none(),
+        "h2 会话不该有可移交的流"
+    );
+}

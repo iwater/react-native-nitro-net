@@ -113,6 +113,10 @@ struct SessionState {
 
 lazy_static! {
     static ref H2_SESSION_MAP: DashMap<u32, Arc<SessionState>> = DashMap::new();
+
+    /// M5-2 spike：ALPN 只答 h1 时保留下来的 TLS 流（尚未交给 H2 引擎）。
+    /// 取出即移除 —— 一条流只能被领走一次，避免 H1/H2 两处同时读同一条连接。
+    static ref ALPN_H1_STREAMS: DashMap<u32, crate::stream::SharedProfileTls> = DashMap::new();
 }
 
 pub fn session_available() -> bool {
@@ -163,6 +167,25 @@ pub fn export_keying_material(
         return Err("TLS stream is not available yet".to_string());
     };
     stream.export_keying_material(out, label, context)
+}
+
+/// M5-2 spike：领走「ALPN 只答 h1」那条已握手的 TLS 流。没有就返回 None。
+pub fn take_alpn_h1_stream(id: u32) -> Option<crate::stream::SharedProfileTls> {
+    ALPN_H1_STREAMS.remove(&id).map(|(_, s)| s)
+}
+
+/// spike 用：读一个字节，证明这条流取回后仍然可用（由 crate 的 runtime 驱动）。
+pub fn alpn_h1_read_one(id: u32) -> Option<Vec<u8>> {
+    let mut stream = take_alpn_h1_stream(id)?;
+    let rt = crate::runtime::get_runtime();
+    rt.block_on(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 1];
+        match tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf)).await {
+            Ok(Ok(1)) => Some(vec![buf[0]]),
+            _ => None,
+        }
+    })
 }
 
 pub fn session_metadata(id: u32) -> Option<H2Metadata> {
@@ -910,6 +933,18 @@ pub async fn run_session(
         .selected_alpn_protocol()
         .map(|p| String::from_utf8_lossy(p).to_string());
     if alpn.as_deref() != Some("h2") {
+        // M5-2 spike：此刻 `stream` 还没交给 H2 引擎，把它包成共享句柄存起来，
+        // 让上层可以在这条已握手的 TLS 流上直接做 H1，而不是丢掉重连。
+        let shared = match stream {
+            ProfileTlsStream::Direct(stream) => {
+                crate::stream::SharedProfileTls::Direct(crate::stream::SharedBtlsStream::new(stream))
+            }
+            ProfileTlsStream::OverRustls(stream) => crate::stream::SharedProfileTls::OverRustls(
+                crate::stream::SharedBtlsStream::new(stream),
+            ),
+        };
+        *state.tls_stream.lock().unwrap() = Some(shared.clone());
+        ALPN_H1_STREAMS.insert(id, shared);
         emit_error(
             id,
             None,
