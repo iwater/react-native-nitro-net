@@ -59,6 +59,9 @@ constexpr static const int NET_EVENT_H2_KEYLOG = 28;
 
 constexpr static const int NET_EVENT_H2_DRAIN = 29;
 
+/// P5：PING 回执；JSON `{ id, rttMs }`（crate 不暴露对端 payload，门面只报 RTT）。
+constexpr static const int NET_EVENT_H2_PING = 31;
+
 /// 服务端通道专用：accept 分流把一条连接交给了 h2 引擎；载荷是 session id 的十进制文本。
 /// ⚠️ 7 在 **socket** 通道是 TIMEOUT —— 事件编号按通道分族，这里只看 server 驱动。
 constexpr static const int NET_EVENT_H2_SERVER_SESSION = 7;
@@ -684,6 +687,12 @@ void net_http2_server_abort(uint32_t id, uint32_t request_id);
 void net_http2_server_close(uint32_t id);
 
 void net_http2_server_destroy(uint32_t id);
+
+/// P5：发一个 PING（`ping_id` 由 JS 分配，回执走 `NET_EVENT_H2_PING`）。
+bool net_http2_ping(uint32_t id, uint32_t ping_id);
+
+/// P5：服务端 session 的 PING（同一套回执事件）。
+bool net_http2_server_ping(uint32_t id, uint32_t ping_id);
 
 } // extern "C"
 

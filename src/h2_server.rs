@@ -29,8 +29,9 @@ use tokio::sync::mpsc;
 
 use crate::runtime::{emit_event, NEXT_ID};
 use crate::types::{
-    NET_EVENT_H2_CLOSE, NET_EVENT_H2_DATA, NET_EVENT_H2_END, NET_EVENT_H2_ERROR,
-    NET_EVENT_H2_GOAWAY, NET_EVENT_H2_HEADERS, NET_EVENT_H2_TRAILERS,
+    NET_EVENT_H2_CLOSE, NET_EVENT_H2_DATA, NET_EVENT_H2_DRAIN, NET_EVENT_H2_END,
+    NET_EVENT_H2_ERROR, NET_EVENT_H2_GOAWAY, NET_EVENT_H2_HEADERS, NET_EVENT_H2_PING,
+    NET_EVENT_H2_TRAILERS,
 };
 
 pub enum ServerCommand {
@@ -55,6 +56,9 @@ pub enum ServerCommand {
     },
     GracefulShutdown,
     Shutdown,
+    Ping {
+        ping_id: u32,
+    },
 }
 
 pub struct ServerMeta {
@@ -72,6 +76,8 @@ struct ServerState {
     tx: mpsc::Sender<ServerCommand>,
     meta: ServerMeta,
     closed: AtomicBool,
+    /// 命令队列满过 ⇒ 排空后发一条 DRAIN，让 JS 恢复被挡住的响应写入。
+    blocked: AtomicBool,
 }
 
 lazy_static! {
@@ -265,6 +271,7 @@ fn handle_command(
             }
         }
         ServerCommand::GracefulShutdown | ServerCommand::Shutdown => {}
+        ServerCommand::Ping { .. } => {}
     }
 }
 
@@ -305,6 +312,42 @@ fn spawn_body_reader(id: u32, request_id: u32, mut recv: RecvStream) {
     });
 }
 
+
+fn handle_accepted(
+    id: u32,
+    responses: &mut HashMap<u32, ResponseEntry>,
+    next_request: &mut u32,
+    accepted: Option<Result<(http::Request<RecvStream>, SendResponse<Bytes>), http2::Error>>,
+) -> bool {
+    match accepted {
+        None => false,
+        Some(Err(e)) => {
+            emit_error(id, None, "ERR_HTTP2_CONNECTION", &e.to_string());
+            false
+        }
+        Some(Ok((request, respond))) => {
+            let request_id = *next_request;
+            *next_request += 1;
+            let (parts, recv) = request.into_parts();
+            let end_stream = recv.is_end_stream();
+            let headers = header_pairs(&parts);
+            debug!("h2 server session {} request {} {:?}", id, request_id, parts.uri);
+            emit_headers(id, request_id, &headers, end_stream);
+            responses.insert(
+                request_id,
+                ResponseEntry {
+                    respond: Some(respond),
+                    stream: None,
+                },
+            );
+            if !end_stream {
+                spawn_body_reader(id, request_id, recv);
+            }
+            true
+        }
+    }
+}
+
 /// 启动一个服务端 session：`io` 是 accept 出来的整条流（h2c 的 TCP 或已握手的 TLS）。
 /// 返回 session id（accept 循环把它发给 JS）。
 pub fn start_session<T>(
@@ -317,14 +360,13 @@ where
 {
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
     let (tx, mut rx) = mpsc::channel::<ServerCommand>(64);
-    H2_SERVER_MAP.insert(
-        id,
-        Arc::new(ServerState {
-            tx,
-            meta,
-            closed: AtomicBool::new(false),
-        }),
-    );
+    let state = Arc::new(ServerState {
+        tx,
+        meta,
+        closed: AtomicBool::new(false),
+        blocked: AtomicBool::new(false),
+    });
+    H2_SERVER_MAP.insert(id, state.clone());
     if let Some(counter) = &counter {
         counter.fetch_add(1, Ordering::SeqCst);
     }
@@ -343,40 +385,59 @@ where
         let mut responses: HashMap<u32, ResponseEntry> = HashMap::new();
         let mut next_request: u32 = 1;
 
-        loop {
+        'session: loop {
             tokio::select! {
                 accepted = connection.accept() => {
-                    match accepted {
-                        None => break,
-                        Some(Err(e)) => {
-                            emit_error(id, None, "ERR_HTTP2_CONNECTION", &e.to_string());
-                            break;
-                        }
-                        Some(Ok((request, respond))) => {
-                            let request_id = next_request;
-                            next_request += 1;
-                            let (parts, recv) = request.into_parts();
-                            let end_stream = recv.is_end_stream();
-                            let headers = header_pairs(&parts);
-                            debug!("h2 server session {} request {} {:?}", id, request_id, parts.uri);
-                            emit_headers(id, request_id, &headers, end_stream);
-                            responses.insert(request_id, ResponseEntry { respond: Some(respond), stream: None });
-                            if !end_stream {
-                                spawn_body_reader(id, request_id, recv);
-                            }
-                        }
+                    if !handle_accepted(id, &mut responses, &mut next_request, accepted) {
+                        break 'session;
                     }
                 }
                 command = rx.recv() => {
                     match command {
-                        None => break,
-                        Some(ServerCommand::Shutdown) => break,
+                        None => break 'session,
+                        Some(ServerCommand::Shutdown) => break 'session,
                         Some(ServerCommand::GracefulShutdown) => {
                             debug!("h2 server session {} graceful shutdown", id);
                             connection.graceful_shutdown();
                             emit_event(id, NET_EVENT_H2_GOAWAY, "{\"code\":\"NO_ERROR\",\"message\":\"graceful shutdown\"}".as_bytes());
                         }
-                        Some(command) => handle_command(id, &mut responses, command),
+                        Some(ServerCommand::Ping { ping_id }) => {
+                            let Some(mut pong) = connection.ping_pong() else {
+                                emit_error(id, None, "ERR_HTTP2_PING", "too many outstanding pings");
+                                continue;
+                            };
+                            let started = std::time::Instant::now();
+                            // pong 只有连接被轮询才会到；await 期间继续 accept（命令排队等 RTT）。
+                            let mut pong_future = Box::pin(pong.ping(http2::Ping::opaque()));
+                            loop {
+                                tokio::select! {
+                                    result = &mut pong_future => {
+                                        match result {
+                                            Ok(_) => {
+                                                let payload = serde_json::json!({
+                                                    "id": ping_id,
+                                                    "rttMs": started.elapsed().as_millis() as u64,
+                                                });
+                                                emit_event(id, NET_EVENT_H2_PING, payload.to_string().as_bytes());
+                                            }
+                                            Err(e) => emit_error(id, None, "ERR_HTTP2_PING", &e.to_string()),
+                                        }
+                                        break;
+                                    }
+                                    accepted = connection.accept() => {
+                                        if !handle_accepted(id, &mut responses, &mut next_request, accepted) {
+                                            break 'session;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(command) => {
+                            handle_command(id, &mut responses, command);
+                            if state.blocked.swap(false, Ordering::SeqCst) {
+                                emit_event(id, NET_EVENT_H2_DRAIN, &[]);
+                            }
+                        }
                     }
                 }
             }
@@ -403,7 +464,8 @@ pub fn send_command(id: u32, command: ServerCommand) -> bool {
     };
     match state.tx.try_send(command) {
         Ok(()) => true,
-        Err(e) => {
+        Err(_) => {
+            state.blocked.store(true, Ordering::SeqCst);
             false
         }
     }

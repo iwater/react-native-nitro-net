@@ -24,7 +24,8 @@ use crate::runtime::{emit_event, NEXT_ID};
 use crate::socket::{establish_profile_tls, ProfileConnectError, ProfileTlsStream, ProxyConfig};
 use crate::types::{
     NET_EVENT_H2_CLOSE, NET_EVENT_H2_DATA, NET_EVENT_H2_DRAIN, NET_EVENT_H2_END,
-    NET_EVENT_H2_ERROR, NET_EVENT_H2_HEADERS, NET_EVENT_H2_READY, NET_EVENT_H2_TRAILERS,
+    NET_EVENT_H2_ERROR, NET_EVENT_H2_HEADERS, NET_EVENT_H2_PING, NET_EVENT_H2_READY,
+    NET_EVENT_H2_TRAILERS,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -117,6 +118,10 @@ lazy_static! {
     /// M5-2：ALPN 只答 h1 时保留下来的 TLS 流（尚未交给 H2 引擎）及其握手元数据。
     /// 取出即移除 —— 一条流只能被领走一次，避免 H1/H2 两处同时读同一条连接。
     static ref ALPN_H1_STREAMS: DashMap<u32, TakenH1Stream> = DashMap::new();
+
+    /// P5：ping 命令的落点。crate 的 `ping_pong` 只有连接 future 能调，而它跑在
+    /// 独立任务里 —— 命令循环拿不到 `&mut Connection`，所以单独一条通道送到那个任务。
+    static ref H2_PING_TX: DashMap<u32, mpsc::Sender<u32>> = DashMap::new();
 }
 
 pub fn session_available() -> bool {
@@ -170,6 +175,14 @@ pub fn export_keying_material(
 }
 
 /// M5-2：只读——是否留下了一条可交还的流（问一次不会领走）。
+/// P5：发一个 PING；`ping_id` 由 JS 分配，回执走 `NET_EVENT_H2_PING`。
+pub fn send_ping(id: u32, ping_id: u32) -> bool {
+    let Some(tx) = H2_PING_TX.get(&id).map(|entry| entry.clone()) else {
+        return false;
+    };
+    tx.try_send(ping_id).is_ok()
+}
+
 pub fn has_alpn_h1_stream(id: u32) -> bool {
     ALPN_H1_STREAMS.contains_key(&id)
 }
@@ -1055,10 +1068,64 @@ pub async fn run_session(
     };
     *state.send.lock().unwrap() = Some(send_request);
 
+    let (ping_tx, mut ping_rx) = mpsc::channel::<u32>(8);
+    H2_PING_TX.insert(id, ping_tx);
     let connection_state = state.clone();
     let connection_id = id;
     let connection_task = tokio::spawn(async move {
-        let ended = connection.await;
+        let mut connection = connection;
+        // PING 串行执行：`pong` 只有**连接 future 被轮询**时才会收到回执，所以等 pong
+        // 必须和 `&mut connection` 放在同一个 select 里（直接 await 会死锁，实测）。
+        let mut ping_queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+        let ended = 'conn: loop {
+            if let Some(ping_id) = ping_queue.pop_front() {
+                match connection.ping_pong() {
+                    Some(mut pong) => {
+                        let started = std::time::Instant::now();
+                        let mut pong_future = Box::pin(pong.ping(http2::Ping::opaque()));
+                        loop {
+                            tokio::select! {
+                                result = &mut pong_future => {
+                                    match result {
+                                        Ok(_) => {
+                                            let payload = serde_json::json!({
+                                                "id": ping_id,
+                                                "rttMs": started.elapsed().as_millis() as u64,
+                                            });
+                                            emit_event(
+                                                connection_id,
+                                                NET_EVENT_H2_PING,
+                                                payload.to_string().as_bytes(),
+                                            );
+                                        }
+                                        Err(e) => emit_error(
+                                            connection_id,
+                                            None,
+                                            "ERR_HTTP2_PING",
+                                            &e.to_string(),
+                                        ),
+                                    }
+                                    break;
+                                }
+                                ended = &mut connection => break 'conn ended,
+                            }
+                        }
+                    }
+                    None => emit_error(
+                        connection_id,
+                        None,
+                        "ERR_HTTP2_PING",
+                        "too many outstanding pings",
+                    ),
+                }
+                continue;
+            }
+            tokio::select! {
+                ended = &mut connection => break ended,
+                Some(ping_id) = ping_rx.recv() => ping_queue.push_back(ping_id),
+            }
+        };
+        H2_PING_TX.remove(&connection_id);
         match &ended {
             Ok(()) => {
                 // 平滑关闭：引擎把它报告为 Ok(())，对外仍按 GOAWAY 处理，
@@ -1100,6 +1167,7 @@ pub async fn run_session(
         }
     }
 
+    H2_PING_TX.remove(&id);
     state.send.lock().unwrap().take();
     for entry in state.requests.iter() {
         let request_id = *entry.key();

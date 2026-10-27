@@ -3302,6 +3302,7 @@ unsafe fn h2_server_copy_out(text: Option<&str>, buf: *mut c_char, len: usize) -
     bytes.len()
 }
 
+#[cfg(feature = "impersonate")]
 fn h2_server_meta_string(
     id: u32,
     field: fn(&crate::h2_server::ServerMeta) -> Option<String>,
@@ -3571,5 +3572,33 @@ pub extern "C" fn net_http2_server_destroy(id: u32) {
     #[cfg(feature = "impersonate")]
     {
         crate::h2_server::destroy_session(id);
+    }
+}
+
+/// P5：发一个 PING（`ping_id` 由 JS 分配，回执走 `NET_EVENT_H2_PING`）。
+#[no_mangle]
+pub extern "C" fn net_http2_ping(id: u32, ping_id: u32) -> bool {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, ping_id);
+        false
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_session::send_ping(id, ping_id)
+    }
+}
+
+/// P5：服务端 session 的 PING（同一套回执事件）。
+#[no_mangle]
+pub extern "C" fn net_http2_server_ping(id: u32, ping_id: u32) -> bool {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, ping_id);
+        false
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_server::send_command(id, crate::h2_server::ServerCommand::Ping { ping_id })
     }
 }
