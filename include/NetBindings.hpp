@@ -59,6 +59,10 @@ constexpr static const int NET_EVENT_H2_KEYLOG = 28;
 
 constexpr static const int NET_EVENT_H2_DRAIN = 29;
 
+/// 服务端通道专用：accept 分流把一条连接交给了 h2 引擎；载荷是 session id 的十进制文本。
+/// ⚠️ 7 在 **socket** 通道是 TIMEOUT —— 事件编号按通道分族，这里只看 server 驱动。
+constexpr static const int NET_EVENT_H2_SERVER_SESSION = 7;
+
 extern "C" {
 
 /// # Safety
@@ -637,6 +641,49 @@ uint32_t net_h2_take_stream(uint32_t session_id);
 
 /// M5-2：只读探针，配合 `net_h2_take_stream` 使用（先问再取，问不消耗）。
 bool net_h2_can_take_stream(uint32_t session_id);
+
+/// 在 `listen()` 之前设置监听器的 h2 模式：0=off，1=只接 h2，2=h2 + HTTP/1.1 回退。
+void net_set_http2_mode(uint32_t server_id,
+                        uint8_t mode);
+
+uintptr_t net_http2_server_get_alpn(uint32_t id, char *buf, uintptr_t len);
+
+uintptr_t net_http2_server_get_protocol(uint32_t id, char *buf, uintptr_t len);
+
+uintptr_t net_http2_server_get_cipher(uint32_t id, char *buf, uintptr_t len);
+
+uintptr_t net_http2_server_get_cipher_standard_name(uint32_t id, char *buf, uintptr_t len);
+
+uintptr_t net_http2_server_get_peer_certificate_json(uint32_t id, char *buf, uintptr_t len);
+
+uintptr_t net_http2_server_get_local_address(uint32_t id, char *buf, uintptr_t len);
+
+uintptr_t net_http2_server_get_remote_address(uint32_t id, char *buf, uintptr_t len);
+
+bool net_http2_server_is_session_reused(uint32_t id);
+
+/// 发响应头（`:status` 从 JSON 的 pairs 里取；缺失时默认 200）。
+void net_http2_server_respond(uint32_t id,
+                              uint32_t request_id,
+                              const char *headers_json,
+                              bool end_stream);
+
+/// 响应体写入。返回 false 表示命令通道满（v1 没有服务端 DRAIN，调用方按"已接受"处理）。
+bool net_http2_server_write(uint32_t id,
+                            uint32_t request_id,
+                            const uint8_t *data,
+                            uintptr_t len);
+
+void net_http2_server_end(uint32_t id, uint32_t request_id);
+
+void net_http2_server_trailers(uint32_t id, uint32_t request_id, const char *headers_json);
+
+void net_http2_server_abort(uint32_t id, uint32_t request_id);
+
+/// 优雅关闭：向对端发 GOAWAY，等在途流结束（crate 的 graceful_shutdown）。
+void net_http2_server_close(uint32_t id);
+
+void net_http2_server_destroy(uint32_t id);
 
 } // extern "C"
 

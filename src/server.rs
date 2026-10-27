@@ -21,7 +21,30 @@ use crate::runtime::{
 };
 use crate::socket::{format_node_error, spawn_socket_tasks_with_channels};
 use crate::stream::NetStream;
-use crate::types::{NET_EVENT_CLOSE, NET_EVENT_CONNECTION, NET_EVENT_ERROR};
+use crate::types::{
+    NET_EVENT_CLOSE, NET_EVENT_CONNECTION, NET_EVENT_ERROR, NET_EVENT_H2_SERVER_SESSION,
+};
+use dashmap::DashMap;
+use lazy_static::lazy_static;
+
+lazy_static! {
+    /// M5-3：每个监听器的 h2 模式。0 / 未登记 = 普通 h1 socket；1 = 只接 h2；
+    /// 2 = h2 + HTTP/1.1 回退（`allowHTTP1`，P4）。
+    static ref HTTP2_MODE: DashMap<u32, u8> = DashMap::new();
+}
+
+/// 在 `listen()` 之前设置；0 会清掉登记。
+pub fn set_http2_mode(id: u32, mode: u8) {
+    if mode == 0 {
+        HTTP2_MODE.remove(&id);
+    } else {
+        HTTP2_MODE.insert(id, mode);
+    }
+}
+
+fn http2_mode(id: u32) -> u8 {
+    HTTP2_MODE.get(&id).map(|mode| *mode).unwrap_or(0)
+}
 
 /// 按 node 的 `listen()` 语义建一个已经 listen 上的 `TcpListener`。
 ///
@@ -250,6 +273,33 @@ pub async fn handle_server_listen(
                                     None
                                 };
 
+                                #[cfg(feature = "impersonate")]
+                                let h2_mode = http2_mode(id);
+                                #[cfg(not(feature = "impersonate"))]
+                                let h2_mode: u8 = 0;
+                                // M5-3 h2c：明文连接在 accept 后整条交给 h2 引擎，不走 h1 socket。
+                                #[cfg(feature = "impersonate")]
+                                if h2_mode > 0 && tls_config.is_none() {
+                                    let local_addr = stream.local_addr().map(|a| a.to_string()).unwrap_or_default();
+                                    let remote_addr = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+                                    let session_id = crate::h2_server::start_session(
+                                        stream,
+                                        crate::h2_server::ServerMeta {
+                                            alpn: None,
+                                            protocol: None,
+                                            cipher: None,
+                                            cipher_standard_name: None,
+                                            peer_cert_json: None,
+                                            local_address: local_addr,
+                                            remote_address: remote_addr,
+                                            session_reused: false,
+                                        },
+                                        Some(current_conn_shared.clone()),
+                                    );
+                                    emit_event(id, NET_EVENT_H2_SERVER_SESSION, session_id.to_string().as_bytes());
+                                    continue;
+                                }
+
                                 if let Some(config) = tls_config {
                                     let acceptor = tokio_rustls::TlsAcceptor::from(config);
                                     let current_conn_shared = current_conn_shared.clone();
@@ -283,6 +333,38 @@ pub async fn handle_server_listen(
                                                 // 服务端也要如实报告会话复用（node 的 server TLSSocket 有该属性）
                                                 let resumed = session.handshake_kind()
                                                     == Some(tokio_rustls::rustls::HandshakeKind::Resumed);
+
+                                                // M5-3：同一监听器上按 ALPN 分流。h2 交给 h2 引擎；
+                                                // 其余在 allowHTTP1（mode 2）下继续走 h1 socket 通道，
+                                                // 否则直接关掉（node 的 createSecureServer 同行为）。
+                                                #[cfg(feature = "impersonate")]
+                                                if h2_mode > 0 {
+                                                    if alpn.as_deref() == Some("h2") {
+                                                        let peer_cert_json = peer_cert_bytes
+                                                            .as_ref()
+                                                            .and_then(|der| crate::ffi::peer_certificate_chain_json(std::slice::from_ref(der)));
+                                                        let session_id = crate::h2_server::start_session(
+                                                            tls_stream,
+                                                            crate::h2_server::ServerMeta {
+                                                                alpn,
+                                                                protocol: Some(protocol),
+                                                                cipher: Some(cipher),
+                                                                cipher_standard_name: Some(cipher_standard),
+                                                                peer_cert_json,
+                                                                local_address: local_addr_str,
+                                                                remote_address: remote_addr_str,
+                                                                session_reused: resumed,
+                                                            },
+                                                            Some(current_conn_shared),
+                                                        );
+                                                        emit_event(id, NET_EVENT_H2_SERVER_SESSION, session_id.to_string().as_bytes());
+                                                        return;
+                                                    }
+                                                    if h2_mode != 2 {
+                                                        debug!("Server {} h2-only listener rejected ALPN {:?}", id, alpn);
+                                                        return;
+                                                    }
+                                                }
 
                                                 let (tx, rx) = mpsc::channel::<SocketCommand>(32);
                                                 let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);

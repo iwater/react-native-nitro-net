@@ -2296,7 +2296,7 @@ fn peer_certificate_json(der: &[u8]) -> Option<String> {
 ///
 /// 为什么是数组而不是嵌套的 `issuerCertificate`：node 的 detailed 链在**根上自引用**，
 /// JSON 表达不了环；数组交给 JS 组装，根的自引用由 JS 建。
-fn peer_certificate_chain_json(chain: &[Vec<u8>]) -> Option<String> {
+pub(crate) fn peer_certificate_chain_json(chain: &[Vec<u8>]) -> Option<String> {
     let mut items = Vec::with_capacity(chain.len());
     for der in chain {
         let json = peer_certificate_json(der)?;
@@ -3278,5 +3278,298 @@ pub extern "C" fn net_h2_can_take_stream(session_id: u32) -> bool {
     #[cfg(feature = "impersonate")]
     {
         crate::h2_session::has_alpn_h1_stream(session_id)
+    }
+}
+
+// =============================================================================
+// M5-3：HTTP/2 **服务端** session（h2c / ALPN 分流后的 TLS 连接）
+// =============================================================================
+
+/// 在 `listen()` 之前设置监听器的 h2 模式：0=off，1=只接 h2，2=h2 + HTTP/1.1 回退。
+#[no_mangle]
+pub extern "C" fn net_set_http2_mode(server_id: u32, mode: u8) {
+    crate::server::set_http2_mode(server_id, mode);
+}
+
+#[cfg(feature = "impersonate")]
+unsafe fn h2_server_copy_out(text: Option<&str>, buf: *mut c_char, len: usize) -> usize {
+    let Some(text) = text else { return 0 };
+    let bytes = text.as_bytes();
+    if !buf.is_null() && len > bytes.len() {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, buf, bytes.len());
+        *buf.add(bytes.len()) = 0;
+    }
+    bytes.len()
+}
+
+fn h2_server_meta_string(
+    id: u32,
+    field: fn(&crate::h2_server::ServerMeta) -> Option<String>,
+) -> Option<String> {
+    crate::h2_server::session_meta(id).and_then(|meta| field(&meta))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_server_get_alpn(id: u32, buf: *mut c_char, len: usize) -> usize {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        h2_server_copy_out(h2_server_meta_string(id, |meta| meta.alpn.clone()).as_deref(), buf, len)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_server_get_protocol(id: u32, buf: *mut c_char, len: usize) -> usize {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        h2_server_copy_out(h2_server_meta_string(id, |meta| meta.protocol.clone()).as_deref(), buf, len)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_server_get_cipher(id: u32, buf: *mut c_char, len: usize) -> usize {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        h2_server_copy_out(h2_server_meta_string(id, |meta| meta.cipher.clone()).as_deref(), buf, len)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_server_get_cipher_standard_name(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        h2_server_copy_out(
+            h2_server_meta_string(id, |meta| meta.cipher_standard_name.clone()).as_deref(),
+            buf,
+            len,
+        )
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_server_get_peer_certificate_json(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        h2_server_copy_out(
+            h2_server_meta_string(id, |meta| meta.peer_cert_json.clone()).as_deref(),
+            buf,
+            len,
+        )
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_server_get_local_address(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        let meta = crate::h2_server::session_meta(id);
+        h2_server_copy_out(meta.as_ref().map(|m| m.local_address.as_str()), buf, len)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_server_get_remote_address(
+    id: u32,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, buf, len);
+        0
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        let meta = crate::h2_server::session_meta(id);
+        h2_server_copy_out(meta.as_ref().map(|m| m.remote_address.as_str()), buf, len)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_http2_server_is_session_reused(id: u32) -> bool {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = id;
+        false
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_server::session_meta(id)
+            .map(|meta| meta.session_reused)
+            .unwrap_or(false)
+    }
+}
+
+/// 发响应头（`:status` 从 JSON 的 pairs 里取；缺失时默认 200）。
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_server_respond(
+    id: u32,
+    request_id: u32,
+    headers_json: *const c_char,
+    end_stream: bool,
+) {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, request_id, headers_json, end_stream);
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        if headers_json.is_null() {
+            return;
+        }
+        let json = CStr::from_ptr(headers_json).to_string_lossy().into_owned();
+        crate::h2_server::send_command(
+            id,
+            crate::h2_server::ServerCommand::Respond {
+                request_id,
+                headers_json: json,
+                end_stream,
+            },
+        );
+    }
+}
+
+/// 响应体写入。返回 false 表示命令通道满（v1 没有服务端 DRAIN，调用方按"已接受"处理）。
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_server_write(
+    id: u32,
+    request_id: u32,
+    data: *const u8,
+    len: usize,
+) -> bool {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, request_id, data, len);
+        false
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        if data.is_null() || len == 0 {
+            return true;
+        }
+        let bytes = std::slice::from_raw_parts(data, len).to_vec();
+        crate::h2_server::send_command(
+            id,
+            crate::h2_server::ServerCommand::Write {
+                request_id,
+                data: bytes,
+            },
+        )
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_http2_server_end(id: u32, request_id: u32) {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, request_id);
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_server::send_command(id, crate::h2_server::ServerCommand::End { request_id });
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn net_http2_server_trailers(
+    id: u32,
+    request_id: u32,
+    headers_json: *const c_char,
+) {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, request_id, headers_json);
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        if headers_json.is_null() {
+            return;
+        }
+        let json = CStr::from_ptr(headers_json).to_string_lossy().into_owned();
+        crate::h2_server::send_command(
+            id,
+            crate::h2_server::ServerCommand::Trailers {
+                request_id,
+                headers_json: json,
+            },
+        );
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_http2_server_abort(id: u32, request_id: u32) {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = (id, request_id);
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_server::send_command(id, crate::h2_server::ServerCommand::Abort { request_id });
+    }
+}
+
+/// 优雅关闭：向对端发 GOAWAY，等在途流结束（crate 的 graceful_shutdown）。
+#[no_mangle]
+pub extern "C" fn net_http2_server_close(id: u32) {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = id;
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_server::send_command(id, crate::h2_server::ServerCommand::GracefulShutdown);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_http2_server_destroy(id: u32) {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = id;
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_server::destroy_session(id);
     }
 }

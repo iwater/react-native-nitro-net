@@ -43,6 +43,10 @@ pub const NET_EVENT_H2_GOAWAY: c_int = 27; // JSON
 pub const NET_EVENT_H2_KEYLOG: c_int = 28; // 原始行
 pub const NET_EVENT_H2_DRAIN: c_int = 29; // u32 BE requestId：body 通道恢复可写
 
+/// 服务端通道专用：accept 分流把一条连接交给了 h2 引擎；载荷是 session id 的十进制文本。
+/// ⚠️ 7 在 **socket** 通道是 TIMEOUT —— 事件编号按通道分族，这里只看 server 驱动。
+pub const NET_EVENT_H2_SERVER_SESSION: c_int = 7;
+
 // -----------------------------------------------------------------------------
 // Thread-Safe Pointer Wrapper
 // -----------------------------------------------------------------------------

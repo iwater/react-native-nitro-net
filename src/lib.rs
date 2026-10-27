@@ -16,6 +16,8 @@ pub mod ffi;
 pub mod impersonate;
 #[cfg(feature = "impersonate")]
 pub mod h2_session;
+#[cfg(feature = "impersonate")]
+pub mod h2_server;
 
 // Re-export all FFI functions at the crate root for tests and legacy compatibility
 pub use ffi::*;
