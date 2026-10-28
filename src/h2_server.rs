@@ -53,6 +53,8 @@ pub enum ServerCommand {
     },
     Abort {
         request_id: u32,
+        /// RST_STREAM 的错误码（node 的 `stream.close(code)`；默认 0 = NO_ERROR）。
+        code: u32,
     },
     GracefulShutdown,
     Shutdown,
@@ -258,13 +260,18 @@ fn handle_command(
                 }
             }
         }
-        ServerCommand::Abort { request_id } => {
+        ServerCommand::Abort { request_id, code } => {
+            // 码由调用方给（`http2 0.5.20` 的流关闭直接进这里）：以前写死 CANCEL(8)，
+            // `close(NGHTTP2_REFUSED_STREAM)` 到对端永远是 CANCEL，客户端的重试判据拿不到 7。
+            let reason = Reason::from(code);
             match responses.get_mut(&request_id) {
                 Some(entry) => match entry.stream.as_mut() {
-                    Some(stream) => stream.send_reset(Reason::CANCEL),
-                    // 还没 respond：丢掉 SendResponse 让引擎发 RST。
+                    Some(stream) => stream.send_reset(reason),
+                    // 还没 respond：`SendResponse` 自己的 reset 才会写出带码的 RST_STREAM。
                     None => {
-                        entry.respond = None;
+                        if let Some(mut respond) = entry.respond.take() {
+                            respond.send_reset(reason);
+                        }
                     }
                 },
                 None => {}

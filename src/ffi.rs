@@ -3539,14 +3539,17 @@ pub unsafe extern "C" fn net_http2_server_trailers(
 }
 
 #[no_mangle]
-pub extern "C" fn net_http2_server_abort(id: u32, request_id: u32) {
+pub extern "C" fn net_http2_server_abort(id: u32, request_id: u32, code: u32) {
     #[cfg(not(feature = "impersonate"))]
     {
-        let _ = (id, request_id);
+        let _ = (id, request_id, code);
     }
     #[cfg(feature = "impersonate")]
     {
-        crate::h2_server::send_command(id, crate::h2_server::ServerCommand::Abort { request_id });
+        crate::h2_server::send_command(
+            id,
+            crate::h2_server::ServerCommand::Abort { request_id, code },
+        );
     }
 }
 
