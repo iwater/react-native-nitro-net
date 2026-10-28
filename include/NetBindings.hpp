@@ -681,7 +681,7 @@ void net_http2_server_end(uint32_t id, uint32_t request_id);
 
 void net_http2_server_trailers(uint32_t id, uint32_t request_id, const char *headers_json);
 
-void net_http2_server_abort(uint32_t id, uint32_t request_id);
+void net_http2_server_abort(uint32_t id, uint32_t request_id, uint32_t code);
 
 /// 优雅关闭：向对端发 GOAWAY，等在途流结束（crate 的 graceful_shutdown）。
 void net_http2_server_close(uint32_t id);
