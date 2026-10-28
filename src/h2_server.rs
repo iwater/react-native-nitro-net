@@ -287,9 +287,19 @@ fn spawn_body_reader(id: u32, request_id: u32, mut recv: RecvStream) {
         loop {
             match recv.data().await {
                 Some(Ok(chunk)) => {
+                    let len = chunk.len();
                     let mut payload = request_id.to_be_bytes().to_vec();
                     payload.extend_from_slice(&chunk);
                     emit_event(id, NET_EVENT_H2_DATA, &payload);
+                    // 读完就得把窗口还回去：不还的话对端只能发到初始窗口（64 KiB）就停住，
+                    // 表现出来就是「小 body 正常、大 body 卡死」（实测 8 MiB 上传 60s 不动）。
+                    // 客户端那份（h2_session.rs 的 body reader）一直有这句，服务端漏了。
+                    if let Err(e) = recv.flow_control().release_capacity(len) {
+                        debug!(
+                            "h2 server {} stream {}: release_capacity({}) failed: {}",
+                            id, request_id, len, e
+                        );
+                    }
                 }
                 Some(Err(e)) => {
                     emit_error(id, Some(request_id), "ERR_HTTP2_RECV", &e.to_string());
