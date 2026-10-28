@@ -134,6 +134,13 @@ pub struct SecureContext {
     pub resolver: Arc<Mutex<Option<Arc<crate::tls::DynamicCertResolver>>>>,
     pub ocsp_response: Arc<Mutex<Option<Vec<u8>>>>,
     pub ticket_keys: Arc<Mutex<Option<Vec<u8>>>>,
+    /// `requestCert: true`：服务端握手时向客户端要证书（node 的 `tls.Server` 选项）。
+    /// 之前所有服务端配置都以 `with_no_client_auth()` 收尾 ⇒ 服务端**从不**发
+    /// CertificateRequest，客户端配了证书也不会送（mTLS 两格 mtls=no 的根因）。
+    pub request_client_cert: Arc<Mutex<bool>>,
+    /// `rejectUnauthorized` 在**服务端**这侧的含义：客户端证书校验失败要不要拒绝握手。
+    /// `false` ⇒ rustls 的 `allow_unauthenticated()`（不给证书也能连，给了才校验）。
+    pub reject_unauthorized: Arc<Mutex<bool>>,
     /// #84：服务端回选的 ALPN 协议列表（rustls 的线缆形态：每项一个字节串）。
     /// `None` = 从未设置（与 rustls 默认一致，不做 ALPN）；`Some(vec![])` = 显式给了空列表，
     /// 实测 node 也是「不协商且不报错」，两者行为相同但来源不同。
@@ -157,6 +164,8 @@ impl SecureContext {
             ocsp_response: Arc::new(Mutex::new(None)),
             ticket_keys: Arc::new(Mutex::new(None)),
             alpn: Arc::new(Mutex::new(None)),
+            request_client_cert: Arc::new(Mutex::new(false)),
+            reject_unauthorized: Arc::new(Mutex::new(true)),
             server_config: Arc::new(Mutex::new(None)),
         }
     }
@@ -170,10 +179,31 @@ impl SecureContext {
         // Generate new config - prefer using resolver which holds the CertifiedKey
         let resolver_opt = self.resolver.lock().unwrap().clone();
 
+        // `requestCert: true` ⇒ 向客户端要证书。`rejectUnauthorized: false` 用
+        // `allow_unauthenticated()` 放行「没给证书」的客户端，给了就照常校验；
+        // 没有 ca ⇒ 没有可用的信任锚，退回 no_client_auth（与 rustls 的要求一致）。
+        let request_client_cert = *self.request_client_cert.lock().unwrap();
+        let reject_client = *self.reject_unauthorized.lock().unwrap();
+        let client_roots = self.root_store.lock().unwrap().clone();
         let config = if let Some(resolver) = resolver_opt {
-            ServerConfig::builder()
-                .with_no_client_auth()
-                .with_cert_resolver(resolver)
+            let builder = ServerConfig::builder();
+            let builder = if request_client_cert && !client_roots.is_empty() {
+                let mut verifier_builder =
+                    rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots));
+                if !reject_client {
+                    verifier_builder = verifier_builder.allow_unauthenticated();
+                }
+                match verifier_builder.build() {
+                    Ok(verifier) => builder.with_client_cert_verifier(verifier),
+                    Err(e) => {
+                        eprintln!("server config: client verifier build failed: {:?}; using no_client_auth", e);
+                        builder.with_no_client_auth()
+                    }
+                }
+            } else {
+                builder.with_no_client_auth()
+            };
+            builder.with_cert_resolver(resolver)
         } else {
             // No resolver set - this means we don't have cert/key configured
             return None;

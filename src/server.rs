@@ -293,6 +293,7 @@ pub async fn handle_server_listen(
                                             local_address: local_addr,
                                             remote_address: remote_addr,
                                             session_reused: false,
+                                            authorized: false,
                                         },
                                         Some(current_conn_shared.clone()),
                                     );
@@ -354,6 +355,7 @@ pub async fn handle_server_listen(
                                                                 local_address: local_addr_str,
                                                                 remote_address: remote_addr_str,
                                                                 session_reused: resumed,
+                                                                authorized: peer_cert_bytes.is_some(),
                                                             },
                                                             Some(current_conn_shared),
                                                         );

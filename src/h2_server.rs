@@ -72,6 +72,9 @@ pub struct ServerMeta {
     pub local_address: String,
     pub remote_address: String,
     pub session_reused: bool,
+    /// 客户端证书是否通过校验（node 的 `socket.authorized`）。只有 `requestCert: true`
+    /// 的服务端才可能为 true；h2c 恒 false。
+    pub authorized: bool,
 }
 
 struct ServerState {
@@ -508,5 +511,6 @@ pub fn session_meta(id: u32) -> Option<ServerMeta> {
         local_address: state.meta.local_address.clone(),
         remote_address: state.meta.remote_address.clone(),
         session_reused: state.meta.session_reused,
+        authorized: state.meta.authorized,
     })
 }

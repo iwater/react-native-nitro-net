@@ -1238,6 +1238,20 @@ pub extern "C" fn net_secure_context_create() -> u32 {
     id
 }
 
+#[no_mangle]
+pub extern "C" fn net_secure_context_set_client_auth(
+    sc_id: u32,
+    request_cert: bool,
+    reject_unauthorized: bool,
+) {
+    if let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) {
+        *sc.request_client_cert.lock().unwrap() = request_cert;
+        *sc.reject_unauthorized.lock().unwrap() = reject_unauthorized;
+        // 配置按需缓存：改了开关必须重建，否则先建过 config 的 context 永远不给客户端要证书。
+        *sc.server_config.lock().unwrap() = None;
+    }
+}
+
 /// # Safety
 ///
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），
@@ -3308,6 +3322,21 @@ fn h2_server_meta_string(
     field: fn(&crate::h2_server::ServerMeta) -> Option<String>,
 ) -> Option<String> {
     crate::h2_server::session_meta(id).and_then(|meta| field(&meta))
+}
+
+#[no_mangle]
+pub extern "C" fn net_http2_server_is_authorized(id: u32) -> bool {
+    #[cfg(not(feature = "impersonate"))]
+    {
+        let _ = id;
+        false
+    }
+    #[cfg(feature = "impersonate")]
+    {
+        crate::h2_server::session_meta(id)
+            .map(|meta| meta.authorized)
+            .unwrap_or(false)
+    }
 }
 
 #[no_mangle]

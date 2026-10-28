@@ -317,6 +317,10 @@ uintptr_t net_get_authorization_error(uint32_t id, char *buf, uintptr_t len);
 
 uint32_t net_secure_context_create();
 
+void net_secure_context_set_client_auth(uint32_t sc_id,
+                                        bool request_cert,
+                                        bool reject_unauthorized);
+
 /// # Safety
 ///
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），
@@ -648,6 +652,8 @@ bool net_h2_can_take_stream(uint32_t session_id);
 /// 在 `listen()` 之前设置监听器的 h2 模式：0=off，1=只接 h2，2=h2 + HTTP/1.1 回退。
 void net_set_http2_mode(uint32_t server_id,
                         uint8_t mode);
+
+bool net_http2_server_is_authorized(uint32_t id);
 
 uintptr_t net_http2_server_get_alpn(uint32_t id, char *buf, uintptr_t len);
 
