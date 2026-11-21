@@ -17,6 +17,7 @@ import { nextTick } from './nextTick'
 import { parseProxy, type ParsedProxy, type ProxyTlsOptions } from './proxy'
 import { armAgentSocketTimeout, validateAgentTimeout } from './agentTimeout'
 import { renderHeaderLines, type ProfileHeaderPolicy } from './httpHeaderSerializer'
+import { EMPTY_ARRAY_BUFFER, drainHttpParser } from './httpParserFeed'
 import {
     buildImpersonationConnectOptions,
     type ImpersonationConnectOptions,
@@ -364,6 +365,7 @@ function isUpgradeRequest(headers: Record<string, any> | undefined | null): bool
  */
 function requestAllowsKeepAlive(parsed: { version?: number; headers?: Record<string, any> }): boolean {
     const conn = parsed.headers && parsed.headers['connection'];
+    if (!conn) return parsed.version === 1;
     const connStr = Array.isArray(conn) ? conn.join(',') : (typeof conn === 'string' ? conn : '');
     const lower = connStr.toLowerCase();
     if (lower.includes('close')) return false;
@@ -863,14 +865,17 @@ export class OutgoingMessage extends Writable {
 
     protected _renderHeaders(firstLine: string): string {
         let headerStr = firstLine + '\r\n';
+        const onTransferEncoding = ('transfer-encoding' in this._headers)
+            ? (teVal: string) => {
+                this.chunkedEncoding = RE_TE_CHUNKED.test(teVal);
+            }
+            : undefined;
         // 隐式头在**用户头之后** —— 见 `_implicitHeaderLines()` 的注释（node `_storeHeader` 顺序）。
         headerStr += renderHeaderLines(
             this._headers,
             this._headerNames,
             this._implicitHeaderLines(),
-            (teVal) => {
-                this.chunkedEncoding = RE_TE_CHUNKED.test(teVal);
-            },
+            onTransferEncoding,
             this._hostFirst,
             this._profileHeaderPolicy
         );
@@ -1201,7 +1206,7 @@ export class ServerResponse extends OutgoingMessage {
         // HEAD 响应不允许带 body（RFC 9110 §9.3.2），但解析器不知道请求方法 —— 只有 server
         // 侧知道，所以由构造参数传进来。关掉 `_hasBody` 后：不会自动补
         // Content-Length/Transfer-Encoding（与 Node 实测行为一致），写进来的 body 也会被丢弃。
-        if (String(requestMethod).toUpperCase() === 'HEAD') {
+        if (requestMethod === 'HEAD' || (requestMethod !== 'GET' && requestMethod !== 'POST' && String(requestMethod).toUpperCase() === 'HEAD')) {
             this._hasBody = false;
         }
 
@@ -1262,14 +1267,12 @@ export class ServerResponse extends OutgoingMessage {
      * `_storeHeader` 源码与带用户头的实测都表明：用户头在前。
      */
     protected _implicitHeaderLines(): string {
-        // 三个「用户设过没有」的判据只算一次再传下去：`hasHeader` 每次都要
-        // `toLowerCase()`，而这一段每响应只跑一次、却要用到 4~6 次
-        // （实测 `toLowerCase` + `in` 约 60 ns/次 ⇒ 合并后省约 0.2 µs/响应）。
-        const contLen = this.hasHeader('Content-Length');
-        const te = this.hasHeader('Transfer-Encoding');
+        const headers = this._headers;
+        const contLen = 'content-length' in headers;
+        const te = 'transfer-encoding' in headers;
         let out = '';
         // ── Date ── node: `if (this.sendDate && !state.date) header += 'Date: …'`
-        if (this.sendDate && !this.hasHeader('Date')) {
+        if (this.sendDate && !('date' in headers)) {
             out += 'Date: ' + utcDate() + '\r\n';
         }
         // ── Connection / Keep-Alive ──
@@ -1303,7 +1306,7 @@ export class ServerResponse extends OutgoingMessage {
      */
     private _connectionLines(contLen: boolean): string {
         if (this._removedConnection) return '';
-        if (this.hasHeader('Connection')) return '';
+        if ('connection' in this._headers) return '';
         const shouldSendKeepAlive = this.shouldKeepAlive
             && (contLen || this.useChunkedEncodingByDefault);
         if (!shouldSendKeepAlive) {
@@ -1355,7 +1358,7 @@ export class ServerResponse extends OutgoingMessage {
             this._last = true;
             return '';
         }
-        if (!this.hasHeader('Trailer') && !this._removedContLen && this._autoContentLength !== null) {
+        if (!('trailer' in this._headers) && !this._removedContLen && this._autoContentLength !== null) {
             return 'Content-Length: ' + this._autoContentLength + '\r\n';
         }
         if (!this._removedTE) {
@@ -1779,13 +1782,6 @@ export class ServerResponse extends OutgoingMessage {
             return;
         }
 
-        const len = typeof chunk === 'string' ? Buffer.byteLength(chunk, encoding as any) : chunk.length;
-        // ⚠️ 这里**不再**做越界检查、也**不再**累加 `_bodyBytesWritten`（2026-09-25 挪走）：
-        //   ① 越界必须在 `write()` 里**同步**抛（node 的粒度）。`_write` 是流机制回调的、
-        //      背压下会被推迟 —— 到那时溢出的字节**已经进了缓冲**，抛了也来不及，
-        //      线缆仍会错位；而在 `write()` 里抛，溢出的字节根本不进缓冲（实测 node 亦然）。
-        //   ② 计数若两处都加会双重累加，`_underflowError()` 的判据随即失效。
-        // 见 `write()` / `end()` 里的同步检查。
         super._write(chunk, encoding, callback);
     }
 
@@ -1898,9 +1894,14 @@ export class ServerResponse extends OutgoingMessage {
         }
 
         if (chunk != null) {
-            this.write(chunk, encoding);
+            if (this.chunkedEncoding) {
+                const over = this._overflowError(chunkLen);
+                if (over) throw over;
+            }
+            if (this._hasBody) this._bodyBytesWritten += chunkLen;
+            super.write(chunk, encoding);
         }
-        super.end(callback);
+        (Writable.prototype.end as any).call(this, callback);
         return this;
     }
 }
@@ -2044,23 +2045,11 @@ export class Server extends NetServer {
         //   扫描全部连接），而不是 `socket.setTimeout`。JS 定时器在这里反而更便宜
         //   （setTimeout+clearTimeout 合计 0.69 µs，无 FFI）。
         let headersTimer: any = null;
-        // 连接是否**空闲**（上一条响应已结束、等下一条请求）。新连接也算空闲 ——
-        // 它正等着第一条请求头。两个用途：
-        //   ① 新数据到来时判断要不要（重新）武装 headersTimeout；
-        //   ② 原生不活动超时触发时判断该不该真的断开。
         let idle = true;
-        // 已武装的原生不活动超时值（仅用于诊断日志）。
+        // 已武装的原生不活动超时值，用于同一保持值免重复 FFI 调用。
         let keepAliveArmedMs = 0;
+        let shouldArmHeaders = false;
 
-        // ⚠️ 这里**不再解除**原生不活动超时。改造前 `clearTimers()` 会在「空闲连接上
-        //    来了新数据」时调 `socket.setTimeout(0)` 把它关掉、响应结束再重新武装，
-        //    于是**每请求两次跨 FFI 的原生调用**。实测单次约 1.6 µs、
-        //    两次合计 3.25 µs（占单请求预算 4.7%）；对照 JS 的
-        //    setTimeout+clearTimeout 只要 0.69 µs —— 贵的是 FFI 往返，不是定时器本身。
-        //    现在只保留「响应结束时武装」，由下面 `'timeout'` 里的「空闲才断」保证
-        //    请求处理期间不会被误砍。
-        //    语义等价性：改造前 headers 一收齐就解除了，所以处理期间本来就没有不活动
-        //    超时在跑（requestTimeout 尚未实现）—— 现在它会在处理期间到期并被忽略。
         const clearTimers = () => {
             if (headersTimer) { clearTimeout(headersTimer); headersTimer = null; }
         };
@@ -2081,273 +2070,173 @@ export class Server extends NetServer {
             clearTimers();
             idle = true;
             if (this.keepAliveTimeout > 0) {
-                socket.setTimeout(this.keepAliveTimeout);
-                keepAliveArmedMs = this.keepAliveTimeout;
+                if (keepAliveArmedMs !== this.keepAliveTimeout || socket.timeout !== this.keepAliveTimeout) {
+                    socket.setTimeout(this.keepAliveTimeout);
+                    keepAliveArmedMs = this.keepAliveTimeout;
+                }
+            } else if (keepAliveArmedMs > 0) {
+                if (socket.timeout === keepAliveArmedMs) {
+                    socket.setTimeout(0);
+                }
+                keepAliveArmedMs = 0;
             }
         };
 
         // 原生 `'timeout'` 的落点。**只有 keep-alive 不活动超时会走到这里**
-        // （headersTimeout 用的是上面的 JS 截止定时器，不经过原生超时）。
-        // Node 语义：`'timeout'` 只是通知、不自动关连接；http.Server 的默认处理是销毁。
-        //
-        // ⚠️ 必须判「空闲」：不活动超时不再随请求生命周期解除武装（见 `clearTimers`），
-        //    所以它也可能在响应处理期间到期 —— 那时**不能**断连接。
-        //    与改造前等价：那时处理期间压根没有不活动超时在跑。
         socket.on('timeout', () => {
-            if (!idle) return;
+            if (!idle) {
+                keepAliveArmedMs = 0;
+                return;
+            }
             debugLog(`Server: keepAliveTimeout (${keepAliveArmedMs}ms) reached, closing idle connection`);
             socket.destroy();
         });
 
         armHeadersTimer();
 
-        const onData = (data: Buffer) => {
-            // 空闲连接上来了数据（下一条请求）→ 从"空闲"切回"等请求头"。
-            // 判据是 `idle`（原来用「原生不活动超时还武装着」—— 那个标志已经随
-            // 「不再解除武装」的改动一起去掉了，见 `clearTimers`）。
-            if (idle) { idle = false; armHeadersTimer(); }
+        const handleParsedResult = (result: any, parsed: any | null): boolean => {
+            const metadata = result.metadata;
+            if (!parsed) {
+                shouldArmHeaders = false;
+                clearTimers();
+                socket.emit('error', parserError(metadata));
+                return false;
+            }
+            const bodyBuf = result.body ? Buffer.from(result.body) : null;
 
-            const handleParsedResult = (result: any) => {
-                const metadata = result.metadata;
-                if (metadata.startsWith('ERROR:')) {
-                    clearTimers();
-                    // ⚠️ 发到 **socket** 的 `'error'`（不是 Server 的）—— 交给上面的
-                    // `socketOnError` 接管：转 `clientError`；无监听器时按 node 默认块
-                    // 「按错误码回 400 / 431 再销毁」。
-                    //
-                    // 改之前这里是 `this.emit('error')`(**Server**) + 裸 `socket.destroy()`：
-                    //   ① Server 没有 `'error'` 监听器时 EventEmitter **直接抛**（未捕获）；
-                    //   ② **永远不回 400**，而 node 回（实测 node 侧状态行
-                    //      `HTTP/1.1 400 Bad Request`，本侧一个字节都没有）。
-                    // parity 用例 `http_client_error.js` 锁住这两条。
-                    //
-                    // 注意：有 `clientError` 监听器时 node 的契约是「监听器自己负责销毁」，
-                    // 所以这里**不再**额外 `socket.destroy()` —— 交给默认块去做。
-                    //
-                    // `parserError` 会把 `HPE_*` 那几条还原出 node 的 `err.code`
-                    // （默认块按码选报文，见 `CLIENT_ERROR_HEADER_TOO_LARGE`）。
-                    socket.emit('error', parserError(metadata));
-                    return;
-                }
-                const parsed = JSON.parse(metadata);
-                if (result.body) {
-                    parsed.body = Buffer.from(result.body);
-                }
+            let isUpgrade = false;
+            if (parsed.is_headers) {
+                shouldArmHeaders = false;
+                clearTimers();
 
-                if (parsed.is_headers) {
-                    // 请求头到齐：两个空闲计时器都不再适用（响应期间的保护是 requestTimeout
-                    // 的职责，本库尚未实现，见 Server 类上的注释）。
-                    clearTimers();
+                const httpVer = parsed.version === 1 ? '1.1' : (parsed.version === 0 ? '1.0' : '1.' + parsed.version);
 
-                    // Handle CONNECT method (HTTP Tunneling)
-                    if (parsed.is_connect) {
-                        const req = new IncomingMessage(socket);
-                        req.method = parsed.method;
-                        req.url = parsed.path;
-                        req.httpVersion = '1.' + parsed.version;
-                        req.headers = parsed.headers;
-                        req.rawHeaders = parsed.raw_headers || [];
+                // Handle CONNECT method (HTTP Tunneling)
+                if (parsed.is_connect) {
+                    const cReq = new IncomingMessage(socket);
+                    cReq.method = parsed.method;
+                    cReq.url = parsed.path;
+                    cReq.httpVersion = httpVer;
+                    cReq.headers = parsed.headers;
+                    cReq.rawHeaders = parsed.raw_headers || [];
 
-                        // Remove our data listener to stop feeding the parser
-                        // The user is responsible for handling the socket data stream from now on
-                        socket.removeListener('data', onData);
+                    socket.removeListener('data', onData);
 
-                        debugLog(`Server: CONNECT request received, emitting 'connect' event`);
+                    debugLog(`Server: CONNECT request received, emitting 'connect' event`);
 
-                        // 切分点之后的字节由解析器经 `body` 通道带出来（见
-                        // `http_parser.rs::try_parse_request_headers`）：CONNECT 之后是
-                        // 不透明隧道流，那批字节在 Node 里就是 `'connect'` 的 head 参数。
-                        // 客户端把隧道协议的初始字节与 CONNECT 请求打进**同一个 TCP 包**
-                        // 时，没有它用户就永远拿不到（此前恒为空 Buffer，R5）。
-                        const head = parsed.body ?? Buffer.alloc(0);
+                    const head = bodyBuf ?? Buffer.alloc(0);
 
-                        if (this.listenerCount('connect') > 0) {
-                            this.emit('connect', req, socket, head);
-                        } else {
-                            // Default behavior: close connection if no listener
-                            socket.destroy();
-                        }
-                        return;
-                    }
-
-                    const currentReq = new IncomingMessage(socket);
-                    currentReq.method = parsed.method;
-                    currentReq.url = parsed.path;
-                    currentReq.httpVersion = '1.' + parsed.version;
-                    currentReq.headers = parsed.headers;
-                    currentReq.rawHeaders = parsed.raw_headers || [];
-                    // node 侧服务端请求的 `statusCode` / `statusMessage` 是 **own data 且为 null**
-                    // （实测；客户端那份 `res` 才带真实状态码，见 ClientRequest 那边）。
-                    // 放在这里而不是类里统一初始化：客户端路径会被真实值覆盖，一刀切会冲掉它。
-                    currentReq.statusCode = null as any;
-                    currentReq.statusMessage = null as any;
-                    req = currentReq;
-
-                    const currentRes = new ServerResponse(socket, parsed.method ?? 'GET');
-                    // node 的 `res.req`（中间件靠它反查请求）。
-                    currentRes.req = currentReq;
-                    // 连接复用与否由**请求头**决定（HTTP/1.1 默认复用、HTTP/1.0 默认不复用），
-                    // 用户随后可以改 `res.shouldKeepAlive`。node 实测：为 false 时响应带
-                    // `Connection: close`，并在收尾后关连接。
-                    currentRes.shouldKeepAlive = requestAllowsKeepAlive(parsed);
-                    // node 的 `res._keepAliveTimeout`（实测 5000，来自 `server.keepAliveTimeout`）：
-                    // keep-alive 响应会据此发 `Keep-Alive: timeout=<秒>`。
-                    // 不注入的话那一行永远不发 —— 又是「字段在、线字节不对」。
-                    currentRes._keepAliveTimeout = this.keepAliveTimeout;
-                    // node 的 `_http_server.js` 是走 `res.assignSocket(socket)` 接线的，
-                    // 于是 `socket._httpMessage === res`。本类在构造函数里直接接 socket，
-                    // 所以这**一条**要显式补：缺了它
-                    //   ① `res.assignSocket(自己的 socket)` 不会抛 `ERR_HTTP_SOCKET_ASSIGNED`
-                    //      （node 会抛，实测）—— 「重复接线」这个错误就静默过去了；
-                    //   ② `OutgoingMessage._writeRaw` 那种「只有 `_httpMessage === this`
-                    //      才直写」的判据在别处会取到假。
-                    (socket as any)._httpMessage = currentRes;
-                    res = currentRes;
-
-                    // Support Keep-Alive: reset state once response is done
-                    currentRes.on('finish', () => {
-                        req = null;
-                        res = null;
-                        if (socket.destroyed) return;
-                        if (currentRes._shouldCloseConnection) {
-                            // 优雅收尾：`end()` 会把已排队的字节冲出去再发 FIN。
-                            // ⚠️ 这里**不能**用 `destroy()` —— 它可能把还没落到内核的
-                            // 用户态缓冲丢掉，表现为响应被截断。
-                            socket.end();
-                        } else {
-                            // 响应结束、连接回到空闲：起 keepAliveTimeout，闲置太久就回收。
-                            armKeepAliveTimer();
-                        }
-                        // The parser should already be reset in Rust
-                    });
-
-                    if (isUpgradeRequest(req.headers) && this.listenerCount('upgrade') > 0) {
-                        debugLog(`Server: Upgrade request received, emitting 'upgrade' event`);
-                        // node 的 `req.upgrade`（own data，实测默认 false）：连接被交出去
-                        // 之后就置 true。缺它的话，靠 `req.upgrade` 判别「这是升级请求还是
-                        // 普通请求」的代码会拿到 false。
-                        req.upgrade = true;
-                        // **必须摘掉 data 监听**（与上面的 CONNECT 同一条规则）：升级之后
-                        // 连接里是不透明字节流（WebSocket 帧等），parser 再喂进去会把帧
-                        // 当 HTTP 请求解析并往隧道里写错误响应 —— 表现为 ws 客户端报
-                        // `WS_ERR_UNEXPECTED_RSV_1`（T4 实测：帧后面的 "HTTP/1.1 ..." 被当成
-                        // 帧头，'H'=0x48 带 RSV1）。node 在 'upgrade' 之后也不再解析。
-                        socket.removeListener('data', onData);
-                        // 与 CONNECT 同理（R7）：升级请求之后连接被交出去、后面是不透明
-                        // 字节流，切分点之后的字节由 parser 经 `body` 通道带出来，在 Node
-                        // 里就是 `'upgrade'` 的 head 参数（此前恒为空 Buffer）。
-                        const head = parsed.body ?? Buffer.alloc(0);
-                        this.emit('upgrade', req, socket, head);
-                        return;
-                    }
-
-                    const expect = req.headers['expect'];
-                    if (expect && (typeof expect === 'string' && expect.toLowerCase() === '100-continue')) {
-                        if (this.listenerCount('checkContinue') > 0) {
-                            this.emit('checkContinue', req, res);
-                        } else {
-                            // 与公开 API `res.writeContinue()` 同一份线字节（同一个方法，
-                            // 不再内联字符串 —— 两处各写一遍迟早会漂）。
-                            res.writeContinue();
-                            this.emit('request', req, res);
-                        }
+                    if (this.listenerCount('connect') > 0) {
+                        this.emit('connect', cReq, socket, head);
                     } else {
-                        debugLog(`Server: Emitting 'request' for ${req.method} ${req.url}`);
-                        this.emit('request', req, res);
+                        socket.destroy();
                     }
+                    return false;
                 }
 
-                // Push body/EOF into IncomingMessage.
-                // CRITICAL: When headers and body arrive in the same TCP packet
-                // (parsed.is_headers && body present), the user's 'request' handler
-                // has just been called synchronously above. The readable-stream
-                // library schedules its internal resume/flow via process.nextTick.
-                // If we push() synchronously here, the data lands in the buffer
-                // *before* the Readable enters flowing mode, and since no further
-                // socket data events will arrive, the flow() loop never drains it.
-                // Solution: always defer body/EOF push via process.nextTick so the
-                // Readable has a chance to enter flowing mode first.
-                // 带 `Upgrade` 头但**没有** upgrade 监听器时（Node 也是走普通请求）：
-                // headers 消息里那批字节是**隧道流的开头**，不是本请求的 body → 丢弃，
-                // 不能 push 进 IncomingMessage（会被误当成请求体）。
-                // 只在 headers 消息上判定：带 Content-Length 的升级请求走的是 body 消息
-                // （is_headers=false），那里的字节是**真 body**，必须照常 push。
-                const _upgradeHeadDropped = !!(parsed.is_headers && req && isUpgradeRequest(req.headers));
-                const _bodyToPush = req && !_upgradeHeadDropped && parsed.body && parsed.body.length > 0
-                    ? Buffer.from(parsed.body) : null;
-                const _isComplete = !!(req && parsed.complete);
-                const _trailers = parsed.trailers;
-                const _rawTrailers = parsed.raw_trailers;
-                const _reqRef = req;
+                const currentReq = new IncomingMessage(socket);
+                currentReq.method = parsed.method;
+                currentReq.url = parsed.path;
+                currentReq.httpVersion = httpVer;
+                currentReq.headers = parsed.headers;
+                currentReq.rawHeaders = parsed.raw_headers || [];
+                currentReq.statusCode = null as any;
+                currentReq.statusMessage = null as any;
+                req = currentReq;
 
-                // Diagnostic: log body delivery state (requires debug mode)
-                // 每个数据包都会走到这里 → thunk，避免 verbose 关闭时白拼 3 段字符串
-                debugLog(() => `[Server] handleParsedResult: is_headers=${parsed.is_headers}, ` +
-                    `bodyLen=${_bodyToPush?.length ?? 0}, complete=${_isComplete}, ` +
-                    `req.readableFlowing=${(_reqRef as any)?._readableState?.flowing}`);
+                const currentRes = new ServerResponse(socket, parsed.method ?? 'GET');
+                currentRes.req = currentReq;
+                currentRes.shouldKeepAlive = requestAllowsKeepAlive(parsed);
+                currentRes._keepAliveTimeout = this.keepAliveTimeout;
+                (socket as any)._httpMessage = currentRes;
+                res = currentRes;
 
-                if (_bodyToPush !== null || _isComplete) {
-                    if (parsed.is_headers && _bodyToPush !== null) {
-                        // Same-packet case: defer to give Readable time to enter flowing mode
-                        debugLog(`[Server] Deferring body/EOF push via setImmediate (same-packet)`);
-                        setImmediate(() => {
-                            if (!_reqRef) return;
-                            debugLog(() => `[Server] setImmediate: pushing body=${_bodyToPush?.length ?? 0}, EOF=${_isComplete}`);
-                            if (_bodyToPush) _reqRef.push(_bodyToPush);
-                            if (_isComplete) {
-                                _reqRef.complete = true;
-                                if (_trailers) _reqRef.trailers = _trailers;
-                                if (_rawTrailers) _reqRef.rawTrailers = _rawTrailers;
-                                _reqRef.push(null);
-                            }
-                        });
+                // Support Keep-Alive: reset state once response is done
+                currentRes.on('finish', () => {
+                    req = null;
+                    res = null;
+                    if (socket.destroyed) return;
+                    if (currentRes._shouldCloseConnection) {
+                        socket.end();
                     } else {
-                        // Subsequent-packet case: push immediately
-                        //
-                        // 也覆盖「同一包里只有 EOF、没有 body」这一形态（GET 无 body 的常见
-                        // 情形，实测占 B2 负载的 100%）：`push(null)` **不携带数据**，不存在
-                        // 上面那个「数据先于 flowing 模式落进缓冲就再也排不空」的隐患，
-                        // 所以不必绕 `setImmediate`。省掉每请求一次任务投递 + 一次回调
-                        // （实测约 1.2–2 µs）。
-                        // 有 body 的同包情形仍然走上面的延迟分支 —— 那条不能动。
-                        debugLog(`[Server] Pushing body/EOF immediately (same-packet EOF-only or subsequent-packet)`);
-                        if (_bodyToPush) _reqRef!.push(_bodyToPush);
+                        armKeepAliveTimer();
+                    }
+                });
+
+                isUpgrade = isUpgradeRequest(currentReq.headers);
+                if (isUpgrade && this.listenerCount('upgrade') > 0) {
+                    debugLog(`Server: Upgrade request received, emitting 'upgrade' event`);
+                    currentReq.upgrade = true;
+                    socket.removeListener('data', onData);
+                    const head = bodyBuf ?? Buffer.alloc(0);
+                    this.emit('upgrade', currentReq, socket, head);
+                    return false;
+                }
+
+                const expect = currentReq.headers['expect'];
+                if (expect && (typeof expect === 'string' && expect.toLowerCase() === '100-continue')) {
+                    if (this.listenerCount('checkContinue') > 0) {
+                        this.emit('checkContinue', currentReq, currentRes);
+                    } else {
+                        currentRes.writeContinue();
+                        this.emit('request', currentReq, currentRes);
+                    }
+                } else {
+                    debugLog(`Server: Emitting 'request' for ${currentReq.method} ${currentReq.url}`);
+                    this.emit('request', currentReq, currentRes);
+                }
+            }
+
+            const _upgradeHeadDropped = !!(parsed.is_headers && req && isUpgrade);
+            const _bodyToPush = req && !_upgradeHeadDropped && bodyBuf && bodyBuf.length > 0
+                ? bodyBuf : null;
+            const _isComplete = !!(req && parsed.complete);
+            const _trailers = parsed.trailers;
+            const _rawTrailers = parsed.raw_trailers;
+            const _reqRef = req;
+
+            debugLog(() => `[Server] handleParsedResult: is_headers=${parsed.is_headers}, ` +
+                `bodyLen=${_bodyToPush?.length ?? 0}, complete=${_isComplete}, ` +
+                `req.readableFlowing=${(_reqRef as any)?._readableState?.flowing}`);
+
+            if (_bodyToPush !== null || _isComplete) {
+                if (parsed.is_headers && _bodyToPush !== null) {
+                    // Same-packet case: defer to give Readable time to enter flowing mode
+                    debugLog(`[Server] Deferring body/EOF push via setImmediate (same-packet)`);
+                    setImmediate(() => {
+                        if (!_reqRef) return;
+                        debugLog(() => `[Server] setImmediate: pushing body=${_bodyToPush?.length ?? 0}, EOF=${_isComplete}`);
+                        if (_bodyToPush) _reqRef.push(_bodyToPush);
                         if (_isComplete) {
-                            _reqRef!.complete = true;
-                            if (_trailers) _reqRef!.trailers = _trailers;
-                            if (_rawTrailers) _reqRef!.rawTrailers = _rawTrailers;
-                            _reqRef!.push(null);
+                            _reqRef.complete = true;
+                            if (_trailers) _reqRef.trailers = _trailers;
+                            if (_rawTrailers) _reqRef.rawTrailers = _rawTrailers;
+                            _reqRef.push(null);
                         }
+                    });
+                } else {
+                    debugLog(`[Server] Pushing body/EOF immediately (same-packet EOF-only or subsequent-packet)`);
+                    if (_bodyToPush) _reqRef!.push(_bodyToPush);
+                    if (_isComplete) {
+                        _reqRef!.complete = true;
+                        if (_trailers) _reqRef!.trailers = _trailers;
+                        if (_rawTrailers) _reqRef!.rawTrailers = _rawTrailers;
+                        _reqRef!.push(null);
                     }
                 }
+            }
+            return true;
+        };
 
-                // For Keep-Alive, try to parse remaining buffer in case of pipelining
-                if (parsed.complete && !req) {
-                    // This case is handled by the feed loop if multiple messages in data
-                }
-            };
-
-            let input: ArrayBuffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-            let iterations = 0;
-            const maxIterations = 2000; // Safety limit
-            while (iterations < maxIterations) {
-                iterations++;
-                const result = parser.feed(input);
-                const metadata = result.metadata;
-                if (!metadata || metadata === '') {
-                    // 空 metadata = 数据不足，等下一包
-                    break;
-                }
-                if (metadata.startsWith('ERROR:')) {
-                    // 解析失败：交给 handleParsedResult 的错误分支（emit error + destroy socket）。
-                    // 此前这里直接 break，于是坏数据留在 Rust 侧缓冲里反复失败、连接既不报错
-                    // 也不断开（TS-H6）。
-                    debugLog(`[HTTP] Server: Parser error: ${metadata}`);
-                    handleParsedResult(result);
-                    break;
-                }
-                handleParsedResult(result);
-                input = new ArrayBuffer(0); // Continue with empty input to drain Rust buffer
+        const onData = (data: Buffer) => {
+            if (idle) {
+                idle = false;
+                shouldArmHeaders = true;
+            }
+            drainHttpParser(parser, data, handleParsedResult);
+            if (shouldArmHeaders) {
+                shouldArmHeaders = false;
+                if (!socket.destroyed) armHeadersTimer();
             }
         };
         socket.on('data', onData);
@@ -3812,159 +3701,110 @@ export class ClientRequest extends OutgoingMessage {
 
         const parser = Driver.createHttpParser(1); // 1 = Response mode
 
-        const onData = (data: Buffer) => {
-            // 101 / CONNECT 2xx 之后连接被交出去，后面是不透明字节流。同一 TCP 包里
-            // 跟在响应头后面的那批字节，parser 会按「indefinite body」以**后续 body
-            // 消息**的形式吐出来（这类响应没有 Content-Length → expected_body_len =
-            // None，见 http_parser.rs::try_parse_body）—— 也就是说字节**已经在通道里**，
-            // 只是没人接。在 Node 里它就是 'upgrade' / 'connect' 的 head 参数（R7）。
-            //
-            // ⚠️ 只能在这两种情形下抽：普通响应后面的字节是真 body，抽了就没了。
-            const drainTunnelHead = (): Buffer => {
-                const chunks: Buffer[] = [];
-                for (let i = 0; i < 2000; i++) { // 上限，防御 parser 异常自激
-                    const r = parser.feed(new ArrayBuffer(0));
-                    const md = r.metadata;
-                    if (!md || md === '') break;        // 没有更多消息
-                    if (md.startsWith('ERROR:')) break; // 解析失败：不吞，留给外层处理
-                    const p = JSON.parse(md);
-                    if (r.body && r.body.byteLength > 0) chunks.push(Buffer.from(r.body));
-                    if (p.is_headers) break;            // 隧道里不该再出现 HTTP 报文头
-                }
-                return chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
-            };
-
-            const handleParsedResult = (result: any) => {
-                const metadata = result.metadata;
-                if (metadata.startsWith('ERROR:')) {
-                    this.emit('error', new Error(metadata));
-                    // `this.socket` 在这里**可以已经是 null**：错误晚于拆除到达时（实测 TLS
-                    // 校验失败 + 紧随其后的 destroy 路径），旧的 `this.socket!` 断言会在
-                    // 宿主派发的任务里抛 TypeError —— 它被事件循环吞成
-                    // `[EventLoop] uncaught exception in posted task … cannot read property
-                    // 'destroy' of null` 打到 stderr，既掩盖真实错误又破坏输出比对。
-                    this.socket?.destroy();
-                    return;
-                }
-                const parsed = JSON.parse(metadata);
-                if (result.body) {
-                    parsed.body = Buffer.from(result.body);
-                }
-                // 每个数据包一条 → thunk
-                debugLog(() => `[HTTP] _connect: Parser result: ${parsed.is_headers ? 'HEADERS' : 'DATA'}${parsed.complete ? ' (COMPLETE)' : ''}`);
-
-                if (parsed.is_headers) {
-                    const status = parsed.status || 0;
-                    if (status >= 100 && status < 200 && status !== 101) {
-                        const info = {
-                            httpVersion: '1.' + parsed.version,
-                            httpVersionMajor: 1,
-                            httpVersionMinor: parsed.version,
-                            statusCode: status,
-                            statusMessage: STATUS_CODES[status] || '',
-                            headers: parsed.headers,
-                            rawHeaders: parsed.raw_headers || []
-                        };
-                        if (status === 100) {
-                            this._continueReceived = true;
-                            this.emit('continue');
-                            this._flushPendingWrites();
-                        } else {
-                            this.emit('information', info);
-                        }
-                        return;
-                    }
-
-                    this._res = new IncomingMessage(this.socket!);
-                    this._res.statusCode = status;
-                    this._res.statusMessage = STATUS_CODES[status] || '';
-                    this._res.httpVersion = '1.' + parsed.version;
-                    this._res.headers = parsed.headers;
-                    this._res.rawHeaders = parsed.raw_headers || [];
-                    // 客户端 `res` 上 node 还挂着三样（实测初值）：
-                    //   `method = null`、`url = ''`、`req` = 发起这次请求的 ClientRequest。
-                    // ⚠️ 这里的 `req` 指向 **ClientRequest**，与服务端 `res.req` 指向
-                    //    `IncomingMessage` 是两回事，别混。
-                    this._res.method = null as any;
-                    this._res.url = '';
-                    this._res.req = this;
-                    // 服务端 `joinDuplicateHeaders` 是 `null`、客户端是 `undefined`（实测）
-                    // ⇒ 这里显式置回 undefined，别让基类构造期的 `null` 留下来。
-                    this._res.joinDuplicateHeaders = undefined as any;
-
-                    if (status === 101) {
-                        debugLog(`ClientRequest: 101 Switching Protocols received, detaching parser`);
-                        this.socket!.removeListener('data', onData);
-                        this.socket!.removeListener('error', onError);
-                        this.emit('upgrade', this._res, this.socket!, drainTunnelHead());
-                        return;
-                    }
-
-                    // Handle CONNECT method response (HTTP Tunneling)
-                    if (this.method.toUpperCase() === 'CONNECT' && status >= 200 && status < 300) {
-                        debugLog(`ClientRequest: CONNECT tunnel established (status=${status}), emitting 'connect' event`);
-                        this.socket!.removeListener('data', onData);
-                        this.socket!.removeListener('error', onError);
-                        this.emit('connect', this._res, this.socket!, drainTunnelHead());
-                        return;
-                    }
-
-                    this.emit('response', this._res);
-
-                    // HEAD 响应没有 body（RFC 9110），但解析器**不知道请求方法** —— 只有这里知道。
-                    // 服务器通常仍会带上 Content-Length/Transfer-Encoding（描述的是"本应发送"的
-                    // 表示），解析器于是会一直等一个永不到来的 body：响应既不 complete 也不 close，
-                    // 请求永久悬挂（R-M8）。这里按方法直接收尾。
-                    //
-                    // 204/304 由解析器按状态码处理（不需要方法，见 http_parser.rs）；
-                    // 1xx 在上面就 return 了。这里只管 HEAD。
-                    //
-                    // 不需要复位解析器：它是**每个请求**新建的（见 _attachSocketListeners），
-                    // 这个请求结束后会被丢弃，残留状态不会带到下一个请求。
-                    if (this.method.toUpperCase() === 'HEAD') {
-                        debugLog(`[HTTP] ClientRequest: HEAD response ends at headers (status=${status})`);
-                        parsed.complete = true;
-                    }
-                }
-
-                if (this._res && parsed.body && parsed.body.length > 0) {
-                    this._res.push(Buffer.from(parsed.body));
-                }
-
-                if (this._res && parsed.complete) {
-                    this._res.complete = true;
-                    if (parsed.trailers) {
-                        this._res.trailers = parsed.trailers;
-                    }
-                    if (parsed.raw_trailers) {
-                        this._res.rawTrailers = parsed.raw_trailers;
-                    }
-                    this._res.push(null);
-                    this._finishResponse();
-                }
-            };
-
-            let input: ArrayBuffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-            let iterations = 0;
-            const maxIterations = 2000; // Safety limit
-            while (iterations < maxIterations) {
-                iterations++;
-                const result = parser.feed(input);
-                const metadata = result.metadata;
-                if (!metadata || metadata === '') {
-                    // 空 metadata = 数据不足，等下一包
-                    break;
-                }
-                if (metadata.startsWith('ERROR:')) {
-                    // 解析失败：交给 handleParsedResult 的错误分支（emit error + destroy socket），
-                    // 不再静默 break（TS-H6）
-                    debugLog(`[HTTP] ClientRequest: Parser error: ${metadata}`);
-                    handleParsedResult(result);
-                    break;
-                }
-                handleParsedResult(result);
-                input = new ArrayBuffer(0); // Continue with empty input to drain Rust buffer
+        const drainTunnelHead = (): Buffer => {
+            const chunks: Buffer[] = [];
+            for (let i = 0; i < 2000; i++) { // 上限，防御 parser 异常自激
+                const r = parser.feed(EMPTY_ARRAY_BUFFER);
+                const md = r.metadata;
+                if (!md || md === '') break;        // 没有更多消息
+                if (md.startsWith('ERROR:')) break; // 解析失败：不吞，留给外层处理
+                const p = JSON.parse(md);
+                if (r.body && r.body.byteLength > 0) chunks.push(Buffer.from(r.body));
+                if (p.is_headers || p.has_more === false) break;
             }
+            return chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+        };
+
+        const handleParsedResult = (result: any, parsed: any | null): boolean => {
+            const metadata = result.metadata;
+            if (!parsed) {
+                this.emit('error', new Error(metadata));
+                this.socket?.destroy();
+                return false;
+            }
+            const bodyBuf = result.body ? Buffer.from(result.body) : null;
+            // 每个数据包一条 → thunk
+            debugLog(() => `[HTTP] _connect: Parser result: ${parsed.is_headers ? 'HEADERS' : 'DATA'}${parsed.complete ? ' (COMPLETE)' : ''}`);
+
+            if (parsed.is_headers) {
+                const status = parsed.status || 0;
+                const httpVer = parsed.version === 1 ? '1.1' : (parsed.version === 0 ? '1.0' : '1.' + parsed.version);
+                if (status >= 100 && status < 200 && status !== 101) {
+                    const info = {
+                        httpVersion: httpVer,
+                        httpVersionMajor: 1,
+                        httpVersionMinor: parsed.version,
+                        statusCode: status,
+                        statusMessage: STATUS_CODES[status] || '',
+                        headers: parsed.headers,
+                        rawHeaders: parsed.raw_headers || []
+                    };
+                    if (status === 100) {
+                        this._continueReceived = true;
+                        this.emit('continue');
+                        this._flushPendingWrites();
+                    } else {
+                        this.emit('information', info);
+                    }
+                    return true;
+                }
+
+                this._res = new IncomingMessage(this.socket!);
+                this._res.statusCode = status;
+                this._res.statusMessage = STATUS_CODES[status] || '';
+                this._res.httpVersion = httpVer;
+                this._res.headers = parsed.headers;
+                this._res.rawHeaders = parsed.raw_headers || [];
+                this._res.method = null as any;
+                this._res.url = '';
+                this._res.req = this;
+                this._res.joinDuplicateHeaders = undefined as any;
+
+                if (status === 101) {
+                    debugLog(`ClientRequest: 101 Switching Protocols received, detaching parser`);
+                    this.socket!.removeListener('data', onData);
+                    this.socket!.removeListener('error', onError);
+                    this.emit('upgrade', this._res, this.socket!, drainTunnelHead());
+                    return false;
+                }
+
+                // Handle CONNECT method response (HTTP Tunneling)
+                if (this.method.toUpperCase() === 'CONNECT' && status >= 200 && status < 300) {
+                    debugLog(`ClientRequest: CONNECT tunnel established (status=${status}), emitting 'connect' event`);
+                    this.socket!.removeListener('data', onData);
+                    this.socket!.removeListener('error', onError);
+                    this.emit('connect', this._res, this.socket!, drainTunnelHead());
+                    return false;
+                }
+
+                this.emit('response', this._res);
+
+                if (this.method.toUpperCase() === 'HEAD') {
+                    debugLog(`[HTTP] ClientRequest: HEAD response ends at headers (status=${status})`);
+                    parsed.complete = true;
+                }
+            }
+
+            if (this._res && bodyBuf && bodyBuf.length > 0) {
+                this._res.push(bodyBuf);
+            }
+
+            if (this._res && parsed.complete) {
+                this._res.complete = true;
+                if (parsed.trailers) {
+                    this._res.trailers = parsed.trailers;
+                }
+                if (parsed.raw_trailers) {
+                    this._res.rawTrailers = parsed.raw_trailers;
+                }
+                this._res.push(null);
+                this._finishResponse();
+            }
+            return true;
+        };
+
+        const onData = (data: Buffer) => {
+            drainHttpParser(parser, data, handleParsedResult);
         };
 
         const onError = (err: Error) => {

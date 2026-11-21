@@ -541,6 +541,7 @@ export class Socket extends Duplex {
             // Wrapping existing socket (from Server)
             this._driver = options.socketDriver;
             this._connected = true;
+            this._connectSettled = true;
             this._setupEvents();
             // Enable noDelay by default
             this._driver.setNoDelay(true);
@@ -587,7 +588,9 @@ export class Socket extends Duplex {
         if (!this._driver) return;
         const id = (this._driver as any).id ?? (this._driver as any)._id;
         this._driver.onEvent = (eventType: number, data: ArrayBuffer) => {
-            this.emit('event', eventType, data);
+            if (this.listenerCount('event') > 0) {
+                this.emit('event', eventType, data);
+            }
             if (eventType === NetSocketEvent.ERROR) {
                 const msg = decodeArrayBuffer(data) || 'Unknown error';
                 debugLog(`Socket (id: ${id}) NATIVE ERROR: ${msg}`);
@@ -615,7 +618,7 @@ export class Socket extends Duplex {
                         const buffer = Buffer.from(data);
                         this.bytesRead += buffer.length;
                         this.push(buffer);
-                        if (this.listenerCount('data') > 0 && (this as any).readableFlowing !== true) {
+                        if ((this as any).readableFlowing !== true && this.listenerCount('data') > 0) {
                             debugLog(`Socket onEvent(DATA) restoring flowing mode for attached 'data' listeners`);
                             this.resume();
                         }
@@ -1045,6 +1048,7 @@ export class Socket extends Duplex {
             return;
         }
         // 'close' 的唯一出口 —— handle-ref 在这里归零（Node：handle 销毁即 unref）
+        this._clearConnectTimer();
         this._loopRef.release();
         this._connected = false;
         this.connecting = false;
