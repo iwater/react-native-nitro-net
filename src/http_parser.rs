@@ -1,9 +1,6 @@
 use httparse;
-use serde::Serialize;
-use serde_json::Value;
-use std::collections::hash_map::Entry;
-use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 
 const MAX_READ_CHUNK: usize = 256 * 1024;
 
@@ -116,39 +113,121 @@ pub enum ParserMode {
     Response,
 }
 
-/// 插入一个 header，保留同名重复项。
-///
-/// 以前这里是 `HashMap::insert`，同名 header 后者覆盖前者 —— 多个 `Set-Cookie`
-/// 只剩最后一个（R-M8）。规则对齐 Node 的 `IncomingMessage.headers` 语义：
-///
-/// - `set-cookie` 重复时存成数组（每个值一项，顺序保留）；
-/// - 其余 header 按 RFC 7230 用 `", "` 拼接成单个字符串（这类字段本身就是逗号分隔列表）。
-///
-/// 已知边界（既有行为，本次不扩大范围）：重复的 `content-length` 拼接后解析不出数字，
-/// 请求侧因而被当成"无 body"；修复前是"后者覆盖前者"。两者都不足以防住 CL 走私，
-/// 真要收紧需要在解析层显式拒绝重复的 content-length。
-fn insert_header(map: &mut HashMap<String, Value>, name: String, value: String) {
-    match map.entry(name) {
-        Entry::Vacant(e) => {
-            e.insert(Value::String(value));
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeaderValue {
+    Single(String),
+    Multi(Vec<HeaderValue>),
+}
+
+impl HeaderValue {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            HeaderValue::Single(s) => Some(s.as_str()),
+            HeaderValue::Multi(_) => None,
         }
-        Entry::Occupied(mut e) => {
-            let is_cookie = e.key() == "set-cookie";
-            let existing = e.get_mut();
-            if is_cookie {
+    }
+
+    pub fn is_string(&self) -> bool {
+        matches!(self, HeaderValue::Single(_))
+    }
+
+    pub fn as_array(&self) -> Option<&[HeaderValue]> {
+        match self {
+            HeaderValue::Multi(arr) => Some(arr.as_slice()),
+            HeaderValue::Single(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HeaderMap(Vec<(String, HeaderValue)>);
+
+impl HeaderMap {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    pub fn from_vec(v: Vec<(String, HeaderValue)>) -> Self {
+        Self(v)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&HeaderValue> {
+        self.0.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.0.iter().any(|(k, _)| k == name)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, (String, HeaderValue)> {
+        self.0.iter()
+    }
+
+    /// 插入一个 header，保留同名重复项。
+    ///
+    /// - `set-cookie` 重复时存成数组（每个值一项，顺序保留）；
+    /// - 其余 header 按 RFC 7230 用 `", "` 拼接成单个字符串。
+    pub fn insert_header(&mut self, name: String, value: String) {
+        if let Some((_, existing)) = self.0.iter_mut().find(|(k, _)| *k == name) {
+            if name == "set-cookie" {
                 match existing {
-                    Value::Array(arr) => arr.push(Value::String(value)),
-                    Value::String(s) => {
+                    HeaderValue::Multi(arr) => arr.push(HeaderValue::Single(value)),
+                    HeaderValue::Single(s) => {
                         let first = std::mem::take(s);
-                        *existing = Value::Array(vec![Value::String(first), Value::String(value)]);
+                        *existing = HeaderValue::Multi(vec![
+                            HeaderValue::Single(first),
+                            HeaderValue::Single(value),
+                        ]);
                     }
-                    _ => {}
                 }
-            } else if let Value::String(s) = existing {
+            } else if let HeaderValue::Single(s) = existing {
                 s.push_str(", ");
                 s.push_str(&value);
             }
+        } else {
+            self.0.push((name, HeaderValue::Single(value)));
         }
+    }
+}
+
+fn find_header<'a>(map: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    map.get(name).and_then(|v| v.as_str())
+}
+
+fn has_header(map: &HeaderMap, name: &str) -> bool {
+    map.contains_key(name)
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn collect_headers(raw: &[httparse::Header<'_>]) -> (HeaderMap, Vec<String>) {
+    let mut parsed_headers = HeaderMap::with_capacity(raw.len());
+    let mut raw_headers = Vec::with_capacity(raw.len() * 2);
+    for header in raw {
+        let original_name = header.name.to_string();
+        let name = if header.name.is_ascii() {
+            header.name.to_ascii_lowercase()
+        } else {
+            header.name.to_lowercase()
+        };
+        let value = String::from_utf8_lossy(header.value).into_owned();
+        raw_headers.push(original_name);
+        raw_headers.push(value.clone());
+        parsed_headers.insert_header(name, value);
+    }
+    (parsed_headers, raw_headers)
+}
+
+fn drain_consumed(buf: &mut Vec<u8>, consumed: usize) {
+    if consumed >= buf.len() {
+        buf.clear();
+    } else if consumed > 0 {
+        buf.drain(0..consumed);
     }
 }
 
@@ -250,26 +329,13 @@ impl HttpParser {
         
         match req.parse(&self.buf) {
             Ok(httparse::Status::Complete(amt)) => {
-                let mut parsed_headers = HashMap::new();
-                let mut raw_headers = Vec::with_capacity(req.headers.len() * 2);
-                for header in req.headers {
-                    let original_name = header.name.to_string();
-                    let name = header.name.to_lowercase();
-                    let value = String::from_utf8_lossy(header.value).to_string();
-                    raw_headers.push(original_name);
-                    raw_headers.push(value.clone());
-                    insert_header(&mut parsed_headers, name, value);
-                }
+                let (parsed_headers, raw_headers) = collect_headers(req.headers);
 
-                self.is_chunked = parsed_headers
-                    .get("transfer-encoding")
-                    .and_then(|v| v.as_str())
-                    .map(|v| v.to_lowercase().contains("chunked"))
+                self.is_chunked = find_header(&parsed_headers, "transfer-encoding")
+                    .map(|v| contains_ascii_ci(v, b"chunked"))
                     .unwrap_or(false);
                 if !self.is_chunked {
-                    self.expected_body_len = parsed_headers
-                        .get("content-length")
-                        .and_then(|v| v.as_str())
+                    self.expected_body_len = find_header(&parsed_headers, "content-length")
                         .and_then(|v| v.parse::<usize>().ok());
                     // For requests, no content-length means no body
                     if self.expected_body_len.is_none() {
@@ -281,34 +347,16 @@ impl HttpParser {
                 let method = req.method.ok_or("Missing method")?.to_string();
                 let path = req.path.ok_or("Missing path")?.to_string();
                 // node `checkInvalidPathChars`：path 只允许 `\u0021-\u00ff`（空格与控制字符非法）。
-                //
-                // ⚠️ **目前是兜底，正常路径上不会触发**：实测 httparse 对含控制字符的 path
-                //    自己就返回 `Err(Token)`（`GET /a\x00b HTTP/1.1…` → `path=None`），
-                //    于是上面那条 `node_parse_error` 已经给出 `HPE_INVALID_URL`。
-                //    留着它是因为它与 `head_complete` 那道兜底**方向相反**：
-                //    这道只会让本侧**更接近** node（多拒一个 node 也拒的输入），
-                //    不会像「把 Partial 当错误」那样可能误伤合法请求 ⇒ 留着是净收益。
-                //    字节 ≥ 0x80 合法（多字节 UTF-8 path 在 node 上也能过）。
                 if path.bytes().any(|b| b < 0x21) {
                     return Err(
                         "HPE_INVALID_URL: Parse Error: Invalid char in url path".to_string()
                     );
                 }
                 let version = req.version.ok_or("Missing version")?;
-                let is_connect = method.to_uppercase() == "CONNECT";
-                // RFC 9110 §7.8 的升级请求：**同时**带 `Upgrade` 头和 `Connection: upgrade`。
-                // Node v22.22.2 实测就是这个判定（缺任一个都走普通请求）：
-                //   Upgrade + Connection: Upgrade          → 'upgrade' 事件，head=尾随字节
-                //   Upgrade + Connection: keep-alive       → 普通请求
-                //   只有 Upgrade 头 / 只有 Connection: Upgrade → 普通请求
-                // 比上层 TS 的判定**更严**（TS 只看 `headers['upgrade']`）→ 缺
-                // `Connection: upgrade` 的畸形请求 head 会是空的，但这样才不会误吃
-                // 流水线里的下一条报文。
-                let is_upgrade = parsed_headers.contains_key("upgrade")
-                    && parsed_headers
-                        .get("connection")
-                        .and_then(|v| v.as_str())
-                        .map(|v| v.to_lowercase().contains("upgrade"))
+                let is_connect = method.eq_ignore_ascii_case("CONNECT");
+                let is_upgrade = has_header(&parsed_headers, "upgrade")
+                    && find_header(&parsed_headers, "connection")
+                        .map(|v| contains_ascii_ci(v, b"upgrade"))
                         .unwrap_or(false);
 
                 let message = ParsedMessage {
@@ -326,7 +374,7 @@ impl HttpParser {
                     is_connect,
                 };
                 
-                self.buf.drain(0..amt);
+                drain_consumed(&mut self.buf, amt);
                 
                 // Body data remains in self.buf.
                 // The next feed() call (e.g. from JS while loop) will pick it up.
@@ -335,20 +383,8 @@ impl HttpParser {
                 let mut final_msg = message;
                 if self.expected_body_len == Some(0) && !self.is_chunked {
                     final_msg.complete = true;
-                    // CONNECT 之后是**不透明隧道字节流**，不再是 HTTP 报文。切分点之后
-                    // 未消费的字节必须交出去 —— 它在 Node 里就是 `'connect'` 事件的
-                    // `head` 参数。不交的话会永远滞留在本 parser 的 `buf` 里：
-                    // `feed()` 只 drain 掉请求头那 `amt` 字节，而 `reset()` 不清 buf，
-                    // 于是这批字节既拿不到也**不报错**（静默丢失，R5/R7）。
-                    //
-                    // 这里借用既有的 `body` 通道把它带出去（C++/TS 已经在读
-                    // `result.body`），于是不需要新增 FFI、不需要动 cbindgen / nitrogen。
-                    // 对 CONNECT / 升级请求而言"body"与"head"本就是同一批字节。
-                    //
-                    // ⚠️ **只对这两种做**：普通「无 body」请求后面的字节很可能是
-                    // 流水线里的下一条报文，抽干 buf 会把它吃掉。
                     if is_connect || is_upgrade {
-                        final_msg.body = self.buf.drain(..).collect();
+                        final_msg.body = std::mem::take(&mut self.buf);
                     }
                     self.reset();
                 }
@@ -367,16 +403,7 @@ impl HttpParser {
         
         match res.parse(&self.buf) {
             Ok(httparse::Status::Complete(amt)) => {
-                let mut parsed_headers = HashMap::new();
-                let mut raw_headers = Vec::with_capacity(res.headers.len() * 2);
-                for header in res.headers {
-                    let original_name = header.name.to_string();
-                    let name = header.name.to_lowercase();
-                    let value = String::from_utf8_lossy(header.value).to_string();
-                    raw_headers.push(original_name);
-                    raw_headers.push(value.clone());
-                    insert_header(&mut parsed_headers, name, value);
-                }
+                let (parsed_headers, raw_headers) = collect_headers(res.headers);
 
                 let status = res.code.ok_or("Missing status code")?;
                 let version = res.version.ok_or("Missing version")?;
@@ -389,15 +416,11 @@ impl HttpParser {
 
                 if !is_info {
                     if !no_body_status {
-                        self.is_chunked = parsed_headers
-                            .get("transfer-encoding")
-                            .and_then(|v| v.as_str())
-                            .map(|v| v.to_lowercase().contains("chunked"))
+                        self.is_chunked = find_header(&parsed_headers, "transfer-encoding")
+                            .map(|v| contains_ascii_ci(v, b"chunked"))
                             .unwrap_or(false);
                         if !self.is_chunked {
-                            self.expected_body_len = parsed_headers
-                                .get("content-length")
-                                .and_then(|v| v.as_str())
+                            self.expected_body_len = find_header(&parsed_headers, "content-length")
                                 .and_then(|v| v.parse::<usize>().ok());
                             // For responses, no content-length means read until connection close (indefinite)
                             // so we keep expected_body_len as None
@@ -421,7 +444,7 @@ impl HttpParser {
                     is_connect: false,
                 };
                 
-                self.buf.drain(0..amt);
+                drain_consumed(&mut self.buf, amt);
 
                 let mut final_msg = message;
                 if is_info {
@@ -460,7 +483,11 @@ impl HttpParser {
                 return Ok(None);
             }
 
-            let body = self.buf.drain(0..to_read).collect::<Vec<u8>>();
+            let body = if to_read >= self.buf.len() {
+                std::mem::take(&mut self.buf)
+            } else {
+                self.buf.drain(0..to_read).collect::<Vec<u8>>()
+            };
             self.body_received += body.len();
             
             let complete = if let Some(expected) = self.expected_body_len {
@@ -533,17 +560,14 @@ impl HttpParser {
                 match parse_res {
                     Ok(httparse::Status::Complete(n)) => {
                         let offset = n.0;
-                        let mut trailers_map = HashMap::new();
-                        let mut raw = Vec::new();
-                        for h in trailers_span.iter().take_while(|h| !h.name.is_empty()) {
-                            let value = String::from_utf8_lossy(h.value).to_string();
-                            raw.push(h.name.to_string());
-                            raw.push(value.clone());
-                            insert_header(&mut trailers_map, h.name.to_lowercase(), value);
-                        }
+                        let used = trailers_span
+                            .iter()
+                            .take_while(|h| !h.name.is_empty())
+                            .count();
+                        let (trailers_map, raw) = collect_headers(&trailers_span[..used]);
                         raw_trailers = Some(raw);
                         trailers = Some(trailers_map);
-                        self.buf.drain(0..env_end + 2 + offset);
+                        drain_consumed(&mut self.buf, env_end + 2 + offset);
                         complete = true;
                         break;
                     }
@@ -553,7 +577,7 @@ impl HttpParser {
                     Err(_) => {
                         // Fallback: just expect \r\n
                         if self.buf.len() >= env_end + 4 {
-                            self.buf.drain(0..env_end + 4);
+                            drain_consumed(&mut self.buf, env_end + 4);
                             complete = true;
                         }
                         break;
@@ -580,7 +604,7 @@ impl HttpParser {
             }
 
             body.extend_from_slice(&self.buf[data_start..data_end]);
-            self.buf.drain(0..needed);
+            drain_consumed(&mut self.buf, needed);
             
             if body.len() >= MAX_READ_CHUNK {
                 break;
@@ -622,38 +646,150 @@ impl HttpParser {
     }
 }
 
-#[derive(Serialize)]
+fn write_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\x08' => Some("\\b"),
+            b'\x0c' => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0..=0x1f => None,
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        if let Some(e) = esc {
+            out.push_str(e);
+        } else {
+            let _ = write!(out, "\\u{:04x}", b);
+        }
+        start = i + 1;
+    }
+    if start < s.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
+}
+
+fn write_json_headers(out: &mut String, headers: &HeaderMap) {
+    out.push('{');
+    for (i, (k, v)) in headers.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_json_str(out, k);
+        out.push(':');
+        match v {
+            HeaderValue::Single(s) => write_json_str(out, s),
+            HeaderValue::Multi(arr) => {
+                out.push('[');
+                for (j, item) in arr.iter().enumerate() {
+                    if j > 0 {
+                        out.push(',');
+                    }
+                    if let Some(s) = item.as_str() {
+                        write_json_str(out, s);
+                    }
+                }
+                out.push(']');
+            }
+        }
+    }
+    out.push('}');
+}
+
+fn write_json_str_array(out: &mut String, arr: &[String]) {
+    out.push('[');
+    for (i, s) in arr.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_json_str(out, s);
+    }
+    out.push(']');
+}
+
 pub struct ParsedMessage {
     pub method: Option<String>,
     pub path: Option<String>,
     pub status: Option<u16>,
     pub version: i32,
-    /// 单值 header 为 `Value::String`；重复的 `set-cookie` 为 `Value::Array`（其他按 RFC 7230 逗号拼接）。
-    pub headers: Option<HashMap<String, Value>>,
+    /// 单值 header 为 `HeaderValue::Single`；重复的 `set-cookie` 为 `HeaderValue::Multi`。
+    pub headers: Option<HeaderMap>,
     /// Node 的 `rawHeaders`：原始大小写、原始顺序、重复项各占一项的扁平数组。
     /// 只在 headers 消息上为 `Some`，body/trailer 消息为 `None`。
     pub raw_headers: Option<Vec<String>>,
-    /// trailers 与 headers 走同一套重复处理规则（见 `insert_header`）。
-    pub trailers: Option<HashMap<String, Value>>,
+    /// trailers 与 headers 走同一套重复处理规则（见 `HeaderMap::insert_header`）。
+    pub trailers: Option<HeaderMap>,
     /// Node 的 `rawTrailers`：原始大小写、原始顺序、重复项各占一项的扁平数组。
     pub raw_trailers: Option<Vec<String>>,
-    #[serde(skip)]
     pub body: Vec<u8>,
     pub complete: bool,
     pub is_headers: bool,
     pub is_connect: bool,
 }
 
+impl ParsedMessage {
+    pub fn to_json_string(&self, has_more: bool) -> String {
+        let cap = if self.is_headers { 384 } else { 96 };
+        let mut out = String::with_capacity(cap);
+        out.push('{');
+        if let Some(method) = &self.method {
+            out.push_str("\"method\":");
+            write_json_str(&mut out, method);
+            out.push(',');
+        }
+        if let Some(path) = &self.path {
+            out.push_str("\"path\":");
+            write_json_str(&mut out, path);
+            out.push(',');
+        }
+        if let Some(status) = self.status {
+            let _ = write!(out, "\"status\":{},", status);
+        }
+        let _ = write!(out, "\"version\":{}", self.version);
+        if let Some(headers) = &self.headers {
+            out.push_str(",\"headers\":");
+            write_json_headers(&mut out, headers);
+        }
+        if let Some(raw_headers) = &self.raw_headers {
+            out.push_str(",\"raw_headers\":");
+            write_json_str_array(&mut out, raw_headers);
+        }
+        if let Some(trailers) = &self.trailers {
+            out.push_str(",\"trailers\":");
+            write_json_headers(&mut out, trailers);
+        }
+        if let Some(raw_trailers) = &self.raw_trailers {
+            out.push_str(",\"raw_trailers\":");
+            write_json_str_array(&mut out, raw_trailers);
+        }
+        let _ = write!(
+            out,
+            ",\"complete\":{},\"is_headers\":{},\"is_connect\":{},\"has_more\":{}}}",
+            self.complete, self.is_headers, self.is_connect, has_more
+        );
+        out
+    }
+}
+
+pub enum PendingParserItem {
+    Message(ParsedMessage),
+    Serialized(String, Vec<u8>),
+    Error(String),
+}
+
 pub struct HttpParserState {
     pub parser: HttpParser,
-    /// Queue of parsed messages (JSON metadata, Body bytes) waiting to be returned
-    ///
-    /// FIFO：只从**头部**取（R-L9）。原来是 `Vec` + `remove(0)`，每次取都要把剩余元素
-    /// 整体前移；换成 `VecDeque` 后取头部是 O(1)。
-    /// ⚠️ 收益是**常数级**：这个队列的长度受"一次 feed 能解析出几条消息"限制（pipeline
-    /// 场景最多几十条），`remove(0)` 的 memcpy 也就是几十个指针 —— 改成 VecDeque
-    /// 是为了不再留一个明显写错数据结构的点，不是因为它能提速。
-    pub pending_messages: VecDeque<(String, Vec<u8>)>,
+    /// FIFO queue of parsed messages waiting to be popped across FFI
+    pub pending_messages: VecDeque<PendingParserItem>,
     /// Last body removed from the queue, temporarily held for C++ retrieval
     pub last_body: Option<Vec<u8>>,
 }
@@ -738,5 +874,157 @@ mod node_error_mapping_tests {
         let (code, rest) = s.split_once(':').expect("必须含冒号");
         assert_eq!(code, "HPE_INVALID_METHOD");
         assert_eq!(rest, " Parse Error: Invalid method encountered");
+    }
+}
+
+#[cfg(test)]
+mod serializer_and_has_more_tests {
+    use super::*;
+    use crate::ffi::{net_http_parser_create, net_http_parser_destroy, net_http_parser_feed};
+    use std::ffi::CStr;
+
+    fn feed_ffi(id: u32, input: &[u8]) -> Option<String> {
+        let mut buf = vec![0u8; 8192];
+        let rc = unsafe {
+            net_http_parser_feed(
+                id,
+                input.as_ptr(),
+                input.len(),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        };
+        if rc == 0 {
+            return None;
+        }
+        assert!(rc > 0, "unexpected feed return code: {}", rc);
+        let cstr = unsafe { CStr::from_ptr(buf.as_ptr() as *const libc::c_char) };
+        Some(cstr.to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn to_json_string_escapes_and_preserves_headers_and_cookies() {
+        let mut p = HttpParser::new(ParserMode::Request);
+        let raw = concat!(
+            "POST /p?a=\"b\"&c=\\d HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "X-Dup: first\r\n",
+            "X-Dup: second\r\n",
+            "Set-Cookie: a=1\r\n",
+            "Set-Cookie: b=\"2\"\r\n",
+            "X-Esc: v\t\\q\"z\r\n",
+            "Content-Length: 0\r\n",
+            "\r\n"
+        );
+        let msg = p.feed(raw.as_bytes()).unwrap().expect("expected parsed message");
+        let json = msg.to_json_string(false);
+        let v: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(v["method"], "POST");
+        assert_eq!(v["path"], "/p?a=\"b\"&c=\\d");
+        assert_eq!(v["version"], 1);
+        assert_eq!(v["complete"], true);
+        assert_eq!(v["is_headers"], true);
+        assert_eq!(v["is_connect"], false);
+        assert_eq!(v["has_more"], false);
+        assert_eq!(v["headers"]["x-dup"], "first, second");
+        assert_eq!(v["headers"]["set-cookie"], serde_json::json!(["a=1", "b=\"2\""]));
+        assert_eq!(v["headers"]["x-esc"], "v\t\\q\"z");
+        assert!(v["trailers"].is_null());
+        assert!(v["status"].is_null());
+
+        // 直接验证所有控制字符（\x07/\b/\f/\n/\r/\t）都能正确转义并无损往返
+        let synthetic = ParsedMessage {
+            method: Some("GET".to_string()),
+            path: Some("/ctrl".to_string()),
+            status: None,
+            version: 1,
+            headers: Some(HeaderMap::from_vec(vec![(
+                "x-ctrl".to_string(),
+                HeaderValue::Single("a\x07\x08\x0c\n\r\t\"\\b".to_string()),
+            )])),
+            raw_headers: None,
+            trailers: None,
+            raw_trailers: None,
+            body: Vec::new(),
+            complete: true,
+            is_headers: true,
+            is_connect: false,
+        };
+        let sv: serde_json::Value =
+            serde_json::from_str(&synthetic.to_json_string(true)).expect("synthetic JSON");
+        assert_eq!(sv["headers"]["x-ctrl"], "a\x07\x08\x0c\n\r\t\"\\b");
+        assert_eq!(sv["has_more"], true);
+    }
+
+    #[test]
+    fn to_json_string_serializes_response_and_chunked_trailers() {
+        let mut p = HttpParser::new(ParserMode::Response);
+        let raw = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "\r\n",
+            "5\r\nhello\r\n",
+            "0\r\n",
+            "X-Tr: a\\b\r\n",
+            "\r\n"
+        );
+        let hdr = p.feed(raw.as_bytes()).unwrap().expect("headers");
+        let hdr_v: serde_json::Value = serde_json::from_str(&hdr.to_json_string(true)).unwrap();
+        assert_eq!(hdr_v["status"], 200);
+        assert_eq!(hdr_v["version"], 1);
+        assert_eq!(hdr_v["complete"], false);
+        assert_eq!(hdr_v["is_headers"], true);
+        assert_eq!(hdr_v["has_more"], true);
+
+        let body_msg = p.feed(&[]).unwrap().expect("body+trailers");
+        let body_v: serde_json::Value =
+            serde_json::from_str(&body_msg.to_json_string(false)).unwrap();
+        assert_eq!(body_v["complete"], true);
+        assert_eq!(body_v["is_headers"], false);
+        assert_eq!(body_v["has_more"], false);
+        assert_eq!(body_v["trailers"]["x-tr"], "a\\b");
+        assert_eq!(body_v["raw_trailers"], serde_json::json!(["X-Tr", "a\\b"]));
+    }
+
+    #[test]
+    fn ffi_feed_sets_has_more_for_single_pipelined_and_partial_packets() {
+        let id = net_http_parser_create(0);
+        // 1) 单包单请求：has_more 应为 false
+        let s1 = feed_ffi(id, b"GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let v1: serde_json::Value = serde_json::from_str(&s1).unwrap();
+        assert_eq!(v1["path"], "/one");
+        assert_eq!(v1["has_more"], false);
+
+        // 2) 同包两条 pipelined 请求：第 1 条 has_more == true，第 2 条 has_more == false
+        let pipe = b"GET /p1 HTTP/1.1\r\nHost: localhost\r\n\r\nGET /p2 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let sp1 = feed_ffi(id, pipe).unwrap();
+        let vp1: serde_json::Value = serde_json::from_str(&sp1).unwrap();
+        assert_eq!(vp1["path"], "/p1");
+        assert_eq!(vp1["has_more"], true);
+
+        let sp2 = feed_ffi(id, &[]).unwrap();
+        let vp2: serde_json::Value = serde_json::from_str(&sp2).unwrap();
+        assert_eq!(vp2["path"], "/p2");
+        assert_eq!(vp2["has_more"], false);
+
+        // 3) 1 条完整 + 第 2 条半截：第 1 条 has_more == false；补齐后再产出第 2 条
+        let mixed = b"GET /full HTTP/1.1\r\nHost: localhost\r\n\r\nGET /part";
+        let sm1 = feed_ffi(id, mixed).unwrap();
+        let vm1: serde_json::Value = serde_json::from_str(&sm1).unwrap();
+        assert_eq!(vm1["path"], "/full");
+        assert_eq!(vm1["has_more"], false);
+        assert!(feed_ffi(id, &[]).is_none());
+
+        let sm2 = feed_ffi(id, b" HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let vm2: serde_json::Value = serde_json::from_str(&sm2).unwrap();
+        assert_eq!(vm2["path"], "/part");
+        assert_eq!(vm2["has_more"], false);
+
+        // 4) 畸形报文仍走 ERROR: 前缀并清空缓冲
+        let err = feed_ffi(id, b"BAD METHOD\r\n\r\n").unwrap();
+        assert!(err.starts_with("ERROR:HPE_"), "unexpected err: {}", err);
+        assert!(feed_ffi(id, &[]).is_none());
+
+        net_http_parser_destroy(id);
     }
 }

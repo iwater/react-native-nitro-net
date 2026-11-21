@@ -28,7 +28,7 @@ use crate::socket::{
 #[cfg(feature = "impersonate")]
 use crate::socket::handle_tls_socket_connection_with_profile;
 use crate::server::{handle_server_listen};
-use crate::http_parser::{HttpParserState, ParserMode};
+use crate::http_parser::{HttpParserState, ParserMode, PendingParserItem};
 // 注意：`CallbackPtr` 这个别名在 FFI 签名里**刻意不用**（net_init 的参数是内联展开的
 // `Option<extern "C" fn(...)>`）。原因见 net_init 上的注释：cbindgen 不穿透 type
 // alias，写 `Option<CallbackPtr>` 会往 C++ 头文件里吐一个只有前向声明的 `struct Option`。
@@ -2916,17 +2916,14 @@ pub unsafe extern "C" fn net_http_parser_feed(id: u32, data: *const u8, len: usi
         loop {
             match state.parser.feed(&[]) {
                 Ok(Some(msg)) => {
-                    let body = msg.body.clone();
-                    if let Ok(json) = serde_json::to_string(&msg) {
-                        state.pending_messages.push_back((json, body));
-                    }
+                    state.pending_messages.push_back(PendingParserItem::Message(msg));
                 }
                 Ok(None) => break,
                 Err(e) => {
                     // 清掉坏数据，避免下一次 feed 再次撞上同一段缓冲
                     state.parser.buf.clear();
                     // 复用既有 `ERROR:` 前缀约定，C++/TS 无需新协议
-                    state.pending_messages.push_back((format!("ERROR:{}", e), Vec::new()));
+                    state.pending_messages.push_back(PendingParserItem::Error(format!("ERROR:{}", e)));
                     break;
                 }
             }
@@ -2934,16 +2931,34 @@ pub unsafe extern "C" fn net_http_parser_feed(id: u32, data: *const u8, len: usi
         
         // Return the first pending message
         if !state.pending_messages.is_empty() {
-            let (json, _) = state.pending_messages.front().expect("checked non-empty");
-            let s_len = json.len();
-            if !buf.is_null() && buf_len > s_len {
-                let (json, body) = state.pending_messages.pop_front().expect("checked non-empty");
-                state.last_body = Some(body);
-                unsafe {
-                    std::ptr::copy_nonoverlapping(json.as_ptr() as *const c_char, buf, s_len);
-                    *buf.add(s_len) = 0;
+            let has_more = state.pending_messages.len() > 1;
+            if let Some(front) = state.pending_messages.front_mut() {
+                match front {
+                    PendingParserItem::Message(msg) => {
+                        let body = std::mem::take(&mut msg.body);
+                        let json = msg.to_json_string(has_more);
+                        *front = PendingParserItem::Serialized(json, body);
+                    }
+                    PendingParserItem::Error(err) => {
+                        let s = std::mem::take(err);
+                        *front = PendingParserItem::Serialized(s, Vec::new());
+                    }
+                    PendingParserItem::Serialized(_, _) => {}
                 }
-                return s_len as c_int;
+            }
+            let s_len = match state.pending_messages.front() {
+                Some(PendingParserItem::Serialized(json, _)) => json.len(),
+                _ => 0,
+            };
+            if !buf.is_null() && buf_len > s_len {
+                if let Some(PendingParserItem::Serialized(json, body)) = state.pending_messages.pop_front() {
+                    state.last_body = Some(body);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(json.as_ptr() as *const c_char, buf, s_len);
+                        *buf.add(s_len) = 0;
+                    }
+                    return s_len as c_int;
+                }
             } else {
                 return -(s_len as c_int);
             }
