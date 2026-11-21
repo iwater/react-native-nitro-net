@@ -2435,14 +2435,14 @@ export class Agent extends EventEmitter {
         if (this.proxy) return this.proxy;
 
         // Check environment variables (React Native may not have process.env)
-        const env = typeof process !== 'undefined' && process.env ? process.env : {};
+        const env = (typeof process !== 'undefined' && process.env ? process.env : {}) as Record<string, string | undefined>;
         const isHttps = options.protocol === 'https:';
         const host = options.hostname || options.host || 'localhost';
 
         // Check NO_PROXY first
         const noProxy = env.NO_PROXY || env.no_proxy;
         if (noProxy) {
-            const noProxyList = noProxy.split(',').map(s => s.trim().toLowerCase());
+            const noProxyList = noProxy.split(',').map((s: string) => s.trim().toLowerCase());
             const hostLower = host.toLowerCase();
             for (const pattern of noProxyList) {
                 if (pattern === '*') return null;

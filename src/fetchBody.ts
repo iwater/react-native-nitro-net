@@ -193,7 +193,7 @@ export class FetchBody {
 
   async blob(mimeType = 'text/plain'): Promise<Blob> {
     const bytes = await this.consume();
-    return new Blob([bytes as any], { type: mimeType });
+    return new Blob([bytes as any], { type: mimeType } as any);
   }
 
   destroy(err?: Error): void {
