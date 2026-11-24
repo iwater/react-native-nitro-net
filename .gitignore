@@ -7,8 +7,11 @@ lib
 .yarn
 .gradle
 
-# 预编译 mac 库（由 yarn copy-clib-mac 从 rust_c_net 产出，不入库）
+# 预编译库产物（不入库）
 /mac/
+rust-bundle/target/
+android/libs/
+ios/Frameworks/
 
 # 构建 / 打包 / 日志产物
 *.log
