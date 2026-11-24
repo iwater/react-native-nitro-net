@@ -443,6 +443,7 @@ export interface SocketOptions extends DuplexOptions {
     path?: string;
     // Extension for internal use
     socketDriver?: NetSocketDriver;
+    noNativeSocket?: boolean;
     remoteFamily?: string;
 }
 
@@ -547,7 +548,7 @@ export class Socket extends Duplex {
             this._driver.setNoDelay(true);
             // For accepted server sockets, defer resume until after the server
             // emits 'connection' so user handlers can attach first.
-        } else {
+        } else if (!options?.noNativeSocket) {
             // New client socket
             ensureInitialized();
             this._driver = Driver.createSocket();

@@ -1,3 +1,4 @@
+import { Duplex } from 'stream'
 import { Socket, Server as NetServer, SocketOptions } from './net'
 import { Driver } from './Driver'
 import { NetSocketDriver } from './Net.nitro'
@@ -300,6 +301,76 @@ export function serializeProfileProxy(
         });
     }
     return undefined;
+}
+
+function isDuplexStream(value: any): value is Duplex {
+    return (
+        value !== null &&
+        typeof value === 'object' &&
+        !(value instanceof Socket) &&
+        typeof value.read === 'function' &&
+        typeof value.write === 'function'
+    )
+}
+
+/**
+ * Lightweight Node `JSStreamSocket` compatible wrapper for generic `Duplex`
+ * streams passed to `new tls.TLSSocket(duplex)` (used e.g. by `http2-wrapper`
+ * to probe `_handle._parentWrap.constructor`).
+ */
+class JSStreamSocket extends Duplex {
+    encrypted = false
+    _handle: { getpeername: (out: Record<string, any>) => void }
+    private readonly _stream: Duplex
+
+    constructor(stream: Duplex) {
+        super()
+        this._stream = stream
+        this._handle = {
+            getpeername(out: Record<string, any>) {
+                out.family = undefined
+                out.address = undefined
+                out.port = undefined
+            },
+        }
+        stream.on('data', (chunk: any) => {
+            if (!this.push(chunk) && typeof (stream as any).pause === 'function') {
+                ;(stream as any).pause()
+            }
+        })
+        stream.on('end', () => this.push(null))
+        stream.on('error', (err: Error) => this.destroy(err))
+        stream.on('close', () => {
+            if (!this.destroyed) {
+                this.destroy()
+            }
+        })
+    }
+
+    _read(): void {
+        if (typeof (this._stream as any).resume === 'function') {
+            ;(this._stream as any).resume()
+        }
+    }
+
+    _write(chunk: any, encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+        this._stream.write(chunk, encoding, callback)
+    }
+
+    _final(callback: (error?: Error | null) => void): void {
+        if (typeof (this._stream as any).end === 'function') {
+            ;(this._stream as any).end(callback)
+        } else {
+            callback()
+        }
+    }
+
+    _destroy(err: Error | null, callback: (error?: Error | null) => void): void {
+        if (typeof this._stream.destroy === 'function') {
+            this._stream.destroy(err ?? undefined)
+        }
+        callback(err)
+    }
 }
 
 export class TLSSocket extends Socket {
@@ -703,12 +774,15 @@ export class TLSSocket extends Socket {
         throw err
     }
 
-    constructor(socket: Socket, options?: ConnectionOptions)
+    constructor(socket: Socket | Duplex, options?: ConnectionOptions)
     constructor(options: ConnectionOptions)
-    constructor(socketOrOptions: Socket | ConnectionOptions, options?: ConnectionOptions) {
+    constructor(socketOrOptions: Socket | Duplex | ConnectionOptions, options?: ConnectionOptions) {
+        const wrappingDuplex = isDuplexStream(socketOrOptions)
         let opts: ConnectionOptions = {}
         if (socketOrOptions instanceof Socket) {
             opts = { ...options, socketDriver: (socketOrOptions as any)._driver }
+        } else if (wrappingDuplex) {
+            opts = { ...options, noNativeSocket: true }
         } else {
             opts = socketOrOptions || {}
         }
@@ -717,6 +791,15 @@ export class TLSSocket extends Socket {
 
         if (socketOrOptions instanceof Socket) {
             this._servername = (socketOrOptions as any)._servername
+        } else if (wrappingDuplex) {
+            ;(this as any)._handle = {
+                _parentWrap: new JSStreamSocket(socketOrOptions),
+                getpeername(out: Record<string, any>) {
+                    out.family = undefined
+                    out.address = undefined
+                    out.port = undefined
+                },
+            }
         }
 
         this.on('event', (event: number, data?: ArrayBuffer) => {
