@@ -1,0 +1,20 @@
+[package]
+name = "m0a-baseline"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "io-util", "macros"] }
+
+[lib]
+name = "m0a_baseline"
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

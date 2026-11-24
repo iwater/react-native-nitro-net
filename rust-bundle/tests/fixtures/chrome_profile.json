@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "id": "chrome",
+  "browser": "chrome",
+  "version": "150",
+  "platform": "macos",
+  "tls": {
+    "alpn": ["h2", "http/1.1"],
+    "alps": {
+      "protocol": "h2",
+      "settingsPayload": "AAEAAQAAAAIAAAAAAAQAYAAAAAYABAAA"
+    },
+    "cipherList": "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA",
+    "curvesList": "X25519MLKEM768:X25519:P-256:P-384",
+    "sigalgsList": "mldsa44:mldsa65:mldsa87:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512",
+    "certificateCompression": ["brotli"],
+    "grease": true,
+    "permuteExtensions": true,
+    "echGrease": true,
+    "ocspStapling": true,
+    "signedCertTimestamps": true
+  },
+  "http2": {
+    "settings": [
+      { "id": 1, "value": 65536 },
+      { "id": 2, "value": 0 },
+      { "id": 4, "value": 6291456 },
+      { "id": 6, "value": 262144 }
+    ],
+    "settingsOrder": [1, 2, 4, 6],
+    "windowUpdate": 15663105,
+    "pseudoHeaderOrder": [":method", ":authority", ":scheme", ":path"],
+    "headerOrder": [
+      "sec-ch-ua",
+      "sec-ch-ua-mobile",
+      "sec-ch-ua-platform",
+      "upgrade-insecure-requests",
+      "user-agent",
+      "accept",
+      "sec-fetch-site",
+      "sec-fetch-mode",
+      "sec-fetch-user",
+      "sec-fetch-dest",
+      "accept-encoding",
+      "accept-language",
+      "priority"
+    ],
+    "priorityFrames": []
+  }
+}

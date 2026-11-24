@@ -1,0 +1,7 @@
+target
+
+# 构建产物 / 日志
+build.log
+*.dSYM/
+c_tests/test_http_parser
+c_tests/test_tls

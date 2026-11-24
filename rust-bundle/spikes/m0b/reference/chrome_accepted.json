@@ -1,0 +1,181 @@
+{
+  "captured_from": "curl_cffi 0.16.3, impersonate=chrome150 (通过 Cloudflare 的客户端)",
+  "captured_at": "2026-10-21",
+  "target": "https://mi.content.raz-plus.com/audio/845/2/raz_fr_alberteinstein_lz33_p5_text.mp3",
+  "wall_matrix": {
+    "curl_default": "403 cf-mitigated: challenge",
+    "curl_browser_headers": "403 challenge",
+    "curl_http1.1": "403 challenge",
+    "headless_chrome_155": "challenge page (cf_chl_opt / challenge-platform)",
+    "curl_cffi_chrome124": "403 challenge",
+    "curl_cffi_chrome131": "403 challenge",
+    "curl_cffi_chrome150": "200 audio/mpeg 561549 bytes"
+  },
+  "tls": {
+    "legacy_version": "0x0303",
+    "ciphers": [
+      "0x1301",
+      "0x1302",
+      "0x1303",
+      "0xc02b",
+      "0xc02f",
+      "0xc02c",
+      "0xc030",
+      "0xcca9",
+      "0xcca8",
+      "0xc013",
+      "0xc014",
+      "0x009c",
+      "0x009d",
+      "0x002f",
+      "0x0035"
+    ],
+    "extensions_in_order": [
+      "0x002d",
+      "0x000d",
+      "0x0005",
+      "0x0023",
+      "0x000a",
+      "0x000b",
+      "0x0012",
+      "0xff01",
+      "0xfe0d",
+      "0x0000",
+      "0x001b",
+      "0x0010",
+      "0x002b",
+      "0x44cd",
+      "0x0017",
+      "0x0033"
+    ],
+    "groups_non_grease": [
+      "x25519mlkem768",
+      "x25519",
+      "secp256r1",
+      "secp384r1"
+    ],
+    "sigalgs": [
+      "0x0904",
+      "0x0905",
+      "0x0906",
+      "0x0403",
+      "0x0804",
+      "0x0401",
+      "0x0503",
+      "0x0805",
+      "0x0501",
+      "0x0806",
+      "0x0601"
+    ],
+    "alpn": [
+      "h2",
+      "http/1.1"
+    ],
+    "alps_codepoint": "0x44cd (new; set_alps_use_new_codepoint(true))",
+    "ech_grease": true,
+    "sni": true,
+    "ja4": "t13d1516h2_dea800f94266_0a74d4f90525",
+    "note": "本机 Chrome 155 多一个 0xca34 (trust_anchors) 和 sigalg GREASE 0xdada，JA4 为 t13d1517h2_dea800f94266_27b08eb65014；通过墙的是 16 扩展的形态，说明 0xca34 不是必需。"
+  },
+  "h2": {
+    "settings": [
+      [
+        1,
+        65536
+      ],
+      [
+        2,
+        0
+      ],
+      [
+        4,
+        6291456
+      ],
+      [
+        6,
+        262144
+      ]
+    ],
+    "connection_window_update": 15663105,
+    "pseudo_order": [
+      ":method",
+      ":authority",
+      ":scheme",
+      ":path"
+    ],
+    "header_order": [
+      ":method",
+      ":authority",
+      ":scheme",
+      ":path",
+      "sec-ch-ua",
+      "sec-ch-ua-mobile",
+      "sec-ch-ua-platform",
+      "upgrade-insecure-requests",
+      "user-agent",
+      "accept",
+      "sec-fetch-site",
+      "sec-fetch-mode",
+      "sec-fetch-user",
+      "sec-fetch-dest",
+      "accept-encoding",
+      "accept-language",
+      "priority"
+    ]
+  },
+  "headers": [
+    [
+      "sec-ch-ua",
+      "\"Not;A=Brand\";v=\"8\", \"Chromium\";v=\"150\", \"Google Chrome\";v=\"150\""
+    ],
+    [
+      "sec-ch-ua-mobile",
+      "?0"
+    ],
+    [
+      "sec-ch-ua-platform",
+      "\"macOS\""
+    ],
+    [
+      "upgrade-insecure-requests",
+      "1"
+    ],
+    [
+      "user-agent",
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+    ],
+    [
+      "accept",
+      "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+    ],
+    [
+      "sec-fetch-site",
+      "none"
+    ],
+    [
+      "sec-fetch-mode",
+      "navigate"
+    ],
+    [
+      "sec-fetch-user",
+      "?1"
+    ],
+    [
+      "sec-fetch-dest",
+      "document"
+    ],
+    [
+      "accept-encoding",
+      "gzip, deflate, br, zstd"
+    ],
+    [
+      "accept-language",
+      "en-US,en;q=0.9"
+    ],
+    [
+      "priority",
+      "u=0, i"
+    ]
+  ],
+  "note": "headers 取自 accepted_h2.bin 的 HEADERS 帧（curl_cffi chrome150，导航请求形态）；媒体请求的 sec-fetch-dest/accept 可能不同，M1 先按这份默认，业务头由调用方覆盖。"
+}
