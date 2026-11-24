@@ -1,0 +1,4 @@
+# Test threads must run serially because net_init callback, socket/server maps,
+# and TLS context registries are process-wide singletons.
+[env]
+RUST_TEST_THREADS = "1"

@@ -3,7 +3,7 @@ import type { ChromeTlsProfile } from './types';
 /**
  * 内置 `chrome` profile（桌面参考，值为 2026-10-21 实测抓包）。
  *
- * 来源：`rust_c_net/spikes/m0b/reference/chrome_accepted.json`
+ * 来源：`rust-bundle/spikes/m0b/reference/chrome_accepted.json`
  * （curl_cffi 0.16.3 `chrome150`，对目标墙返回 200）。所有值都必须能在抓包里找到，
  * 不允许手填猜测。
  */

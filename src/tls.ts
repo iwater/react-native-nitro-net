@@ -211,7 +211,7 @@ function sessionUnsupportedError(): Error {
 }
 
 /**
- * #82：就地 TLS 升级完成的事件号。**必须与 `rust_c_net/src/types.rs` 的
+ * #82：就地 TLS 升级完成的事件号。**必须与 `rust-bundle/src/types.rs` 的
  * `NET_EVENT_TLS_READY` 保持一致**（那边是 C 侧事件通道的数字）。
  */
 const NET_EVENT_TLS_READY = 30
@@ -903,7 +903,7 @@ export class TLSSocket extends Socket {
             // cert/key/session 传了非 string 的类型（Node 的 tls 收 Buffer，用户照抄
             // `fs.readFileSync` 就会踩到）、以及 driver.connect* 自身。
             // ⚠️ 「PEM 解析失败」**不算**：原生 net_secure_context_set_cert_key 解析不出
-            // 证书时只 log + return（rust_c_net/src/ffi.rs），失败推迟到握手的异步阶段，
+            // 证书时只 log + return（rust-bundle/src/ffi.rs），失败推迟到握手的异步阶段，
             // 走正常 ERROR/CLOSE 释放 —— 别把它当成本块的抛点。
             // 同 net.ts listen / tls.Server.listen 的写法：没有 handle 就不该留下 ref。
             try {

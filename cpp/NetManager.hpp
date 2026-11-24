@@ -58,16 +58,16 @@ namespace margelo::nitro::net {
 // 内存契约（跨 Rust / C++ / JS 三层的边界，改动任何一侧前先读这里）
 //
 // 为什么写在这里而不是 `NetBindings.hpp`：那个文件是 **cbindgen 生成的**
-// （`rust_c_net/build.rs`），并由 `copy-clib-mac` 拷进本目录 —— 写在那里的内容
+// （`rust-bundle/build.rs`），并由 `copy-clib-mac` 拷进本目录 —— 写在那里的内容
 // 会在下一次刷新时被无声覆盖。这里是手写的，不会。
 //
 // ① JS → Rust：**ArrayBuffer 只在 FFI 调用期间有效**，Rust 侧同步拷走。
-//    证据：`net_write`（rust_c_net/src/ffi.rs）在 try_send 之前先
+//    证据：`net_write`（rust-bundle/src/ffi.rs）在 try_send 之前先
 //    `std::slice::from_raw_parts(data, len).to_vec()`，通道里流转的是 Rust 自己的 Vec。
 //    所以 C++ 侧把 JS 传来的 buffer 交进去之后即可放手，不需要保活。
 //
 // ② Rust → C++：**回调里的 `data` 裸指针只在本次回调期间有效**。
-//    证据：`emit_event`（rust_c_net/src/runtime.rs）把 `data.as_ptr()` 直接递给
+//    证据：`emit_event`（rust-bundle/src/runtime.rs）把 `data.as_ptr()` 直接递给
 //    CallbackPtr；而 socket.rs 的读循环传的是可复用的读缓冲 `&buf[..n]`——回调
 //    返回后同一块内存立刻会被下一次 read 覆写。
 //    因此 NetManager::dispatch 必须先把数据拷成自持的 std::vector（整个链路上

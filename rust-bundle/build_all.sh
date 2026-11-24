@@ -1,5 +1,5 @@
 #!/bin/bash
-# build_all.sh — 构建 rust_c_net（默认 rustls+H1 / 可选 impersonate BoringSSL+H2）
+# build_all.sh — 构建 rust-bundle（默认 rustls+H1 / 可选 impersonate BoringSSL+H2）
 #
 # 用法：
 #   ./build_all.sh                 # 默认变体（不链接 BoringSSL/H2）
@@ -11,9 +11,12 @@
 #   - 不加 -c 时**不清理** target；Cargo 会按 feature 自动重编译，切换变体无需 clean。
 #   - Android 的 impersonate 变体额外带 `btls/prefix-symbols`（避免与其他 BoringSSL
 #     符号冲突）；Apple 平台**绝不能**带该 feature（btls-sys 在 Apple 上会链接失败）。
-#   - 这里只构建产物；复制到 react-native-nitro-net 用 `yarn copy-clib-{mac,android,ios}`。
+#   - 这里只构建产物；在包根目录使用 `yarn copy-clib-{mac,android,ios}` 同步至对应平台目录。
 
 set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 
 usage() {
   cat <<'EOF'
@@ -221,6 +224,9 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
 
     echo "✅ Android libraries: target/<abi>/release/librust_c_net.so"
 fi
+
+echo "🧪 Running Rust tests..."
+cargo test "${FEATURE_ARGS[@]}" -- --test-threads=1 --nocapture
 
 echo ""
 echo "🎉 Build completed: $VARIANT"

@@ -475,7 +475,7 @@ export class IncomingMessage extends Readable {
      *   node  `req.headersDistinct['x-dup'] === ["1","2"]`
      *   本包  `req.headersDistinct['x-dup'] === ["1, 2"]`
      *
-     * 根因在**解析器边界**：Rust 的 `insert_header()`（`rust_c_net/src/http_parser.rs`）
+     * 根因在**解析器边界**：Rust 的 `insert_header()`（`rust-bundle/src/http_parser.rs`）
      * 按 RFC 7230 把同名头的值用 `", "` 拼成单个字符串之后才交给 JS —— 原始的
      * 多值结构从没跨过边界。`set-cookie` 是唯一例外（解析器特判成数组），所以
      * 那一类的 `headersDistinct` 是**准确**的。
@@ -2692,7 +2692,7 @@ export class Agent extends EventEmitter {
         // `docs/compatibility_audit_https.md` 记的也是这一面）。链路其余几段本来都是通的 ——
         // `serializeProfileTlsOptions` 透传 `keylog` 位、原生 `build_ssl` 装了 callback、
         // `Http2Session` 收到 KEYLOG 也 emit —— 但**没人订阅 session 的 'keylog'**，
-        // 而且原生把行发成了 socket 通道的号（详见 rust_c_net/src/impersonate.rs 的 `KeylogSink`）。
+        // 而且原生把行发成了 socket 通道的号（详见 rust-bundle/src/impersonate.rs 的 `KeylogSink`）。
         // 两处补齐后实测 H2 与 H1 同形（各 5 行 `CLIENT_HANDSHAKE_TRAFFIC_SECRET …`，#58/#61）。
         session.on('keylog', (line: Buffer) => this.emit('keylog', line, session));
 
@@ -2913,7 +2913,7 @@ export class Agent extends EventEmitter {
             // `keylog` 以前也在这张表的遗漏里（#58 实测对照：`tls.connect({keylog:true})` 能拿到
             // 5 行 NSS 密钥日志，`https.request({keylog:true})` 一行都没有 —— 断点就在这层转发，
             // **不在原生侧**，所以两份 compatibility audit 里「keylog ✅ Supported」对 https 而言
-            // 当时是假的。原生两个发出点见 `rust_c_net/src/tls.rs:32`（rustls）与
+            // 当时是假的。原生两个发出点见 `rust-bundle/src/tls.rs:32`（rustls）与
             // `src/impersonate.rs:502`（btls）。
             if (eff.keylog) connectOptions.keylog = true;
             // 请求级/agent 级的 session 也要过这张表（node 的 https 选项直接透传给 tls.connect）

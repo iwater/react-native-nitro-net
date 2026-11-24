@@ -359,7 +359,7 @@ async fn test_tls_handshake_timeout_reports_error() {
 /// 修复前 `net_set_timeout` 只在 `ctx.timeout_tx` 已存在时才发信号，而那个 sender 要到
 /// `spawn_socket_tasks`（连上之后）才创建 ⇒ 这次设置被**静默丢弃**：JS 侧 `socket.timeout`
 /// 记着值，`'timeout'` 事件却永远不来。
-/// qjs-node 实测：connect 前 arm ⇒ fired=0；connect 后 arm ⇒ fired=1；node 参照两种都是 1。
+/// 修复前实测：connect 前 arm ⇒ fired=0；connect 后 arm ⇒ fired=1；node 参照两种都是 1。
 #[tokio::test]
 async fn test_set_timeout_before_connect_still_fires() {
     let _guard = begin_event_test();
