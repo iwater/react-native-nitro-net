@@ -1,3 +1,4 @@
+import { Transform } from 'stream';
 import { decompress as zstdDecompress } from 'fzstd';
 
 /**
@@ -20,6 +21,11 @@ export interface ZlibProvider {
   brotliDecompressSync(data: Uint8Array): Uint8Array | ArrayBuffer;
   /** 可选：原生 provider 若支持 zstd，优先于内置 fzstd fallback。 */
   zstdDecompressSync?(data: Uint8Array): Uint8Array | ArrayBuffer;
+  /** 可选：流式解压工厂，存在时优先用于响应体流式解码。 */
+  createGunzip?(): Transform;
+  createInflate?(): Transform;
+  createBrotliDecompress?(): Transform;
+  createZstdDecompress?(): Transform;
 }
 
 let explicitProvider: ZlibProvider | null = null;
@@ -141,4 +147,264 @@ export function createContentDecoder(
   const normalized = encoding.trim().toLowerCase();
   if (!normalized || normalized === 'identity') return undefined;
   return (data) => decodeContentEncoding(data, encoding);
+}
+
+export interface ContentDecoderStreamFactory {
+  readonly kind: 'stream';
+  readonly encoding: string;
+  create(): Transform;
+}
+
+function toChunkBytes(chunk: any): Uint8Array {
+  if (chunk instanceof Uint8Array) return chunk;
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  if (ArrayBuffer.isView(chunk)) {
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  return new TextEncoder().encode(String(chunk));
+}
+
+function concatBytes(chunks: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const c of chunks) total += c.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+function createBufferedSyncTransform(fn: (data: Uint8Array) => Uint8Array): Transform {
+  const chunks: Uint8Array[] = [];
+  return new Transform({
+    transform(chunk: any, _enc: string, cb: (err?: Error | null) => void) {
+      const bytes = toChunkBytes(chunk);
+      if (bytes.byteLength > 0) chunks.push(bytes);
+      cb();
+    },
+    flush(cb: (err?: Error | null) => void) {
+      if (chunks.length === 0) {
+        cb();
+        return;
+      }
+      try {
+        const out = fn(concatBytes(chunks));
+        chunks.length = 0;
+        if (out.byteLength > 0) {
+          this.push(out);
+        }
+        cb();
+      } catch (err: any) {
+        chunks.length = 0;
+        cb(err);
+      }
+    },
+  });
+}
+
+function createStageTransform(item: string, fullEncoding: string, zlib: ZlibProvider): Transform {
+  switch (item) {
+    case 'gzip':
+    case 'x-gzip': {
+      if (typeof zlib.createGunzip === 'function') {
+        return zlib.createGunzip();
+      }
+      const syncFn = requireFn(zlib, 'gunzipSync', fullEncoding);
+      return createBufferedSyncTransform((data) => toUint8Array(syncFn(data)));
+    }
+    case 'deflate': {
+      if (typeof zlib.createInflate === 'function') {
+        return zlib.createInflate();
+      }
+      const syncFn = requireFn(zlib, 'inflateSync', fullEncoding);
+      return createBufferedSyncTransform((data) => toUint8Array(syncFn(data)));
+    }
+    case 'br': {
+      if (typeof zlib.createBrotliDecompress === 'function') {
+        return zlib.createBrotliDecompress();
+      }
+      const syncFn = requireFn(zlib, 'brotliDecompressSync', fullEncoding);
+      return createBufferedSyncTransform((data) => toUint8Array(syncFn(data)));
+    }
+    case 'zstd': {
+      if (typeof zlib.createZstdDecompress === 'function') {
+        return zlib.createZstdDecompress();
+      }
+      if (typeof zlib.zstdDecompressSync === 'function') {
+        const syncFn = zlib.zstdDecompressSync.bind(zlib);
+        return createBufferedSyncTransform((data) => toUint8Array(syncFn(data)));
+      }
+      return createBufferedSyncTransform((data) => zstdDecompress(data));
+    }
+    default:
+      throw errWithCode(
+        'ERR_UNSUPPORTED_CONTENT_ENCODING',
+        `Unsupported content-encoding: ${item}`
+      );
+  }
+}
+
+function buildDecoderPipeline(encoding: string): Transform[] {
+  const encodings = encoding
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter((item) => Boolean(item) && item !== 'identity');
+
+  const zlib = getZlibProvider();
+  if (!zlib) {
+    throw errWithCode(
+      'ERR_ZLIB_PROVIDER_MISSING',
+      `cannot decode Content-Encoding: ${encoding} — no zlib provider is installed. ` +
+        'Call setZlibProvider(zlib) (e.g. react-native-nitro-zlib) or set globalThis.__nitroZlib.'
+    );
+  }
+
+  const stages: Transform[] = [];
+  for (let i = encodings.length - 1; i >= 0; i--) {
+    stages.push(createStageTransform(encodings[i], encoding, zlib));
+  }
+  return stages;
+}
+
+/**
+ * 创建一个按 chunk 流式解压的 Transform：
+ * - 懒初始化：收到第一个非空字节才解析编码并创建内部解码流（空响应不会误触发解压器）。
+ * - 多级编码（如 `gzip, br`）按逆序串联内部 Transform，并在任一环节报错或销毁时级联清理。
+ */
+export function createContentDecoderStream(
+  encoding: string | undefined | null
+): Transform | undefined {
+  if (!encoding) return undefined;
+  const items = encoding
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+  if (items.length === 0 || items.every((item) => item === 'identity')) {
+    return undefined;
+  }
+
+  let stages: Transform[] | null = null;
+  let head: Transform | null = null;
+  let tail: Transform | null = null;
+  let pipelineError: Error | null = null;
+  let destroyed = false;
+  let flushCallback: ((err?: Error | null) => void) | null = null;
+
+  const cleanupStages = (err?: Error) => {
+    if (!stages) return;
+    for (const s of stages) {
+      if (typeof (s as any).destroy === 'function') {
+        try {
+          (s as any).destroy(err);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
+  const outer = new Transform({
+    transform(chunk: any, _enc: string, cb: (err?: Error | null) => void) {
+      if (pipelineError) {
+        cb(pipelineError);
+        return;
+      }
+      const bytes = toChunkBytes(chunk);
+      if (bytes.byteLength === 0) {
+        cb();
+        return;
+      }
+
+      if (!stages) {
+        try {
+          stages = buildDecoderPipeline(encoding);
+        } catch (err: any) {
+          pipelineError = err;
+          cb(err);
+          return;
+        }
+        head = stages[0];
+        tail = stages[stages.length - 1];
+
+        for (let i = 0; i < stages.length; i++) {
+          const stage = stages[i];
+          stage.on('error', (err: Error) => {
+            if (!pipelineError) {
+              pipelineError = err;
+              if (flushCallback) {
+                const fn = flushCallback;
+                flushCallback = null;
+                fn(err);
+              } else {
+                outer.destroy(err);
+              }
+            }
+          });
+          if (i < stages.length - 1) {
+            stage.pipe(stages[i + 1]);
+          }
+        }
+
+        tail.on('data', (outChunk: any) => {
+          outer.push(toChunkBytes(outChunk));
+        });
+        tail.once('end', () => {
+          if (flushCallback) {
+            const fn = flushCallback;
+            flushCallback = null;
+            fn(pipelineError);
+          }
+        });
+      }
+
+      if (destroyed || !head) {
+        cb();
+        return;
+      }
+      if (head.write(bytes)) {
+        cb();
+      } else {
+        head.once('drain', () => cb());
+      }
+    },
+    flush(cb: (err?: Error | null) => void) {
+      if (pipelineError) {
+        cb(pipelineError);
+        return;
+      }
+      if (!head || !tail) {
+        cb();
+        return;
+      }
+      flushCallback = cb;
+      head.end();
+    },
+    destroy(err: Error | null, cb: (error: Error | null) => void) {
+      destroyed = true;
+      cleanupStages(err ?? undefined);
+      cb(err);
+    },
+  });
+
+  return outer;
+}
+
+export function createContentDecoderStreamFactory(
+  encoding: string | undefined | null
+): ContentDecoderStreamFactory | undefined {
+  if (!encoding) return undefined;
+  const items = encoding
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+  if (items.length === 0 || items.every((item) => item === 'identity')) {
+    return undefined;
+  }
+  return {
+    kind: 'stream',
+    encoding,
+    create: () => createContentDecoderStream(encoding)!,
+  };
 }
