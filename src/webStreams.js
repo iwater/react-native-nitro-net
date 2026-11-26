@@ -1,0 +1,1358 @@
+/**
+ * Zero-dependency, Hermes/Babel-safe WHATWG Streams implementation.
+ * ES2020 ESM compatible with Node `--experimental-strip-types`, TypeScript (`allowJs`),
+ * CommonJS transpilation, and React Native Metro bundler.
+ */
+
+const kState = Symbol('webStreamsAsyncIteratorState');
+
+function markHandled(promise) {
+  if (promise && typeof promise.catch === 'function') {
+    promise.catch(() => {});
+  }
+  return promise;
+}
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  markHandled(promise);
+  return { promise, resolve, reject };
+}
+
+function resolveAsyncIteratorPrototype() {
+  try {
+    const genFn = async function* () {};
+    const iter = genFn();
+    if (iter && typeof iter.return === 'function') {
+      void iter.return(undefined);
+    }
+    const proto = iter ? Object.getPrototypeOf(iter) : null;
+    const parentProto = proto ? Object.getPrototypeOf(proto) : null;
+    if (parentProto && typeof parentProto === 'object') {
+      return parentProto;
+    }
+  } catch {
+    // Ignore when async generators are unavailable
+  }
+  return Object.prototype;
+}
+
+const AsyncIteratorPrototype = resolveAsyncIteratorPrototype();
+
+function extractSizeAlgorithm(strategy) {
+  if (strategy && typeof strategy.size === 'function') {
+    return (chunk) => strategy.size(chunk);
+  }
+  return undefined;
+}
+
+function extractHighWaterMark(strategy, defaultHWM) {
+  if (!strategy || strategy.highWaterMark === undefined) {
+    return defaultHWM;
+  }
+  const hwm = Number(strategy.highWaterMark);
+  if (Number.isNaN(hwm) || hwm < 0) {
+    throw new RangeError('Invalid highWaterMark');
+  }
+  return hwm;
+}
+
+function validateAndNormalizeSize(size, hasSizeAlgorithm) {
+  if (!hasSizeAlgorithm) return 1;
+  const n = Number(size);
+  if (Number.isNaN(n) || n < 0 || n === Infinity) {
+    throw new RangeError('Invalid chunk size');
+  }
+  return n;
+}
+
+/**
+ * @param {any} value
+ * @returns {boolean}
+ */
+export function isReadableStreamLike(value) {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      typeof value.getReader === 'function' &&
+      typeof value.cancel === 'function'
+  );
+}
+
+export class CountQueuingStrategy {
+  /** @param {{ highWaterMark: number }} init */
+  constructor(init) {
+    if (!init || typeof init !== 'object' || init.highWaterMark === undefined) {
+      throw new TypeError('CountQueuingStrategy requires highWaterMark');
+    }
+    this.highWaterMark = Number(init.highWaterMark);
+  }
+
+  size() {
+    return 1;
+  }
+}
+Object.defineProperty(CountQueuingStrategy.prototype, Symbol.toStringTag, {
+  value: 'CountQueuingStrategy',
+  configurable: true,
+});
+
+export class ByteLengthQueuingStrategy {
+  /** @param {{ highWaterMark: number }} init */
+  constructor(init) {
+    if (!init || typeof init !== 'object' || init.highWaterMark === undefined) {
+      throw new TypeError('ByteLengthQueuingStrategy requires highWaterMark');
+    }
+    this.highWaterMark = Number(init.highWaterMark);
+  }
+
+  /** @param {ArrayBufferView | ArrayBuffer | { byteLength?: number }} chunk */
+  size(chunk) {
+    return chunk ? chunk.byteLength : undefined;
+  }
+}
+Object.defineProperty(ByteLengthQueuingStrategy.prototype, Symbol.toStringTag, {
+  value: 'ByteLengthQueuingStrategy',
+  configurable: true,
+});
+
+// ---------------------------------------------------------------------------
+// ReadableStream
+// ---------------------------------------------------------------------------
+
+export class ReadableStreamDefaultController {
+  /** @param {ReadableStream<any>} stream */
+  constructor(stream) {
+    this._stream = stream;
+    this._queue = [];
+    this._queueTotalSize = 0;
+    this._started = false;
+    this._closeRequested = false;
+    this._pullAgain = false;
+    this._pulling = false;
+    this._strategySizeAlgorithm = undefined;
+    this._strategyHWM = 1;
+    this._pullAlgorithm = () => Promise.resolve();
+    this._cancelAlgorithm = () => Promise.resolve();
+  }
+
+  /** @returns {number | null} */
+  get desiredSize() {
+    const state = this._stream._state;
+    if (state === 'errored') return null;
+    if (state === 'closed') return 0;
+    return this._strategyHWM - this._queueTotalSize;
+  }
+
+  close() {
+    if (!this._canCloseOrEnqueue()) {
+      throw new TypeError('Cannot close a ReadableStream that is already closed or errored');
+    }
+    this._closeRequested = true;
+    if (this._queue.length === 0) {
+      this._clearAlgorithms();
+      this._stream._close();
+    }
+  }
+
+  /** @param {any} chunk */
+  enqueue(chunk) {
+    if (!this._canCloseOrEnqueue()) {
+      throw new TypeError('Cannot enqueue into a ReadableStream that is already closed or errored');
+    }
+    if (this._stream._hasWaitingReadRequest()) {
+      this._stream._fulfillReadRequest(chunk, false);
+    } else {
+      let chunkSize = 1;
+      if (this._strategySizeAlgorithm) {
+        try {
+          chunkSize = validateAndNormalizeSize(this._strategySizeAlgorithm(chunk), true);
+        } catch (err) {
+          this.error(err);
+          throw err;
+        }
+      }
+      this._queue.push({ value: chunk, size: chunkSize });
+      this._queueTotalSize += chunkSize;
+    }
+    this._callPullIfNeeded();
+  }
+
+  /** @param {any} e */
+  error(e) {
+    if (this._stream._state !== 'readable') return;
+    this._queue = [];
+    this._queueTotalSize = 0;
+    this._clearAlgorithms();
+    this._stream._error(e);
+  }
+
+  _canCloseOrEnqueue() {
+    return !this._closeRequested && this._stream._state === 'readable';
+  }
+
+  _clearAlgorithms() {
+    this._pullAlgorithm = undefined;
+    this._cancelAlgorithm = undefined;
+    this._strategySizeAlgorithm = undefined;
+  }
+
+  _shouldCallPull() {
+    if (!this._canCloseOrEnqueue()) return false;
+    if (!this._started) return false;
+    if (this._stream._hasReader() && this._stream._hasWaitingReadRequest()) {
+      return true;
+    }
+    const desired = this.desiredSize;
+    return desired !== null && desired > 0;
+  }
+
+  _callPullIfNeeded() {
+    if (!this._shouldCallPull()) return;
+    if (this._pulling) {
+      this._pullAgain = true;
+      return;
+    }
+    this._pulling = true;
+    const pullFn = this._pullAlgorithm;
+    Promise.resolve()
+      .then(() => (pullFn ? pullFn(this) : undefined))
+      .then(
+        () => {
+          this._pulling = false;
+          if (this._pullAgain) {
+            this._pullAgain = false;
+            this._callPullIfNeeded();
+          }
+        },
+        (err) => {
+          this._pulling = false;
+          this.error(err);
+        }
+      );
+  }
+
+  _pullSteps(readRequest) {
+    if (this._queue.length > 0) {
+      const entry = this._queue.shift();
+      this._queueTotalSize -= entry.size;
+      if (this._queueTotalSize < 0) this._queueTotalSize = 0;
+      if (this._closeRequested && this._queue.length === 0) {
+        this._clearAlgorithms();
+        this._stream._close();
+      } else {
+        this._callPullIfNeeded();
+      }
+      readRequest.chunkSteps(entry.value);
+      return;
+    }
+    this._stream._addReadRequest(readRequest);
+    this._callPullIfNeeded();
+  }
+
+  _cancelSteps(reason) {
+    this._queue = [];
+    this._queueTotalSize = 0;
+    const cancelFn = this._cancelAlgorithm;
+    this._clearAlgorithms();
+    return Promise.resolve().then(() => (cancelFn ? cancelFn(reason) : undefined));
+  }
+}
+Object.defineProperty(ReadableStreamDefaultController.prototype, Symbol.toStringTag, {
+  value: 'ReadableStreamDefaultController',
+  configurable: true,
+});
+
+export class ReadableStreamDefaultReader {
+  /** @param {ReadableStream<any>} stream */
+  constructor(stream) {
+    if (!(stream instanceof ReadableStream)) {
+      throw new TypeError('ReadableStreamDefaultReader requires a ReadableStream');
+    }
+    if (stream.locked) {
+      throw new TypeError('ReadableStream is locked');
+    }
+    this._stream = stream;
+    this._readRequests = [];
+    this._closedDeferred = createDeferred();
+    stream._reader = this;
+
+    if (stream._state === 'closed') {
+      this._closedDeferred.resolve(undefined);
+    } else if (stream._state === 'errored') {
+      this._closedDeferred.reject(stream._storedError);
+    }
+  }
+
+  /** @returns {Promise<void>} */
+  get closed() {
+    return this._closedDeferred.promise;
+  }
+
+  /** @returns {Promise<{ value: any, done: boolean }>} */
+  read() {
+    if (!this._stream) {
+      return Promise.reject(new TypeError('Reader has been released'));
+    }
+    this._stream._disturbed = true;
+    if (this._stream._state === 'closed') {
+      return Promise.resolve({ value: undefined, done: true });
+    }
+    if (this._stream._state === 'errored') {
+      return Promise.reject(this._stream._storedError);
+    }
+    return new Promise((resolve, reject) => {
+      this._stream._controller._pullSteps({
+        chunkSteps: (chunk) => resolve({ value: chunk, done: false }),
+        closeSteps: () => resolve({ value: undefined, done: true }),
+        errorSteps: (err) => reject(err),
+      });
+    });
+  }
+
+  /** @param {any} [reason] */
+  cancel(reason) {
+    if (!this._stream) {
+      return Promise.reject(new TypeError('Reader has been released'));
+    }
+    return this._stream._cancel(reason);
+  }
+
+  releaseLock() {
+    if (!this._stream) return;
+    if (this._readRequests.length > 0) {
+      const pending = this._readRequests.splice(0);
+      const err = new TypeError('Reader lock released while read was pending');
+      for (const req of pending) {
+        req.errorSteps(err);
+      }
+    }
+    if (this._stream._state === 'readable') {
+      this._closedDeferred.reject(new TypeError('Reader lock released'));
+    }
+    this._closedDeferred = createDeferred();
+    this._closedDeferred.reject(new TypeError('Reader lock released'));
+    this._stream._reader = undefined;
+    this._stream = undefined;
+  }
+}
+Object.defineProperty(ReadableStreamDefaultReader.prototype, Symbol.toStringTag, {
+  value: 'ReadableStreamDefaultReader',
+  configurable: true,
+});
+
+const ReadableAsyncIteratorProto = Object.create(AsyncIteratorPrototype, {
+  next: {
+    enumerable: true,
+    configurable: true,
+    writable: true,
+    value: function next() {
+      const state = this[kState];
+      const step = async () => {
+        if (state.done) return { done: true, value: undefined };
+        try {
+          const result = await state.reader.read();
+          if (result.done) {
+            state.pending = null;
+            state.done = true;
+            state.reader.releaseLock();
+          }
+          return result;
+        } catch (err) {
+          state.pending = null;
+          state.done = true;
+          state.reader.releaseLock();
+          throw err;
+        }
+      };
+      state.pending = state.pending ? state.pending.then(step, step) : step();
+      return state.pending;
+    },
+  },
+  return: {
+    enumerable: true,
+    configurable: true,
+    writable: true,
+    value: function returnFn(value) {
+      const state = this[kState];
+      const step = async () => {
+        if (state.done) return { done: true, value };
+        state.done = true;
+        if (!state.preventCancel) {
+          const cancelPromise = state.reader.cancel(value);
+          state.reader.releaseLock();
+          await cancelPromise;
+          return { done: true, value };
+        }
+        state.reader.releaseLock();
+        return { done: true, value };
+      };
+      state.pending = state.pending ? state.pending.then(step, step) : step();
+      return state.pending;
+    },
+  },
+  [Symbol.asyncIterator]: {
+    enumerable: false,
+    configurable: true,
+    writable: true,
+    value: function asyncIter() {
+      return this;
+    },
+  },
+});
+
+/**
+ * @template R
+ */
+export class ReadableStream {
+  /**
+   * @param {UnderlyingDefaultSource<R>} [underlyingSource]
+   * @param {QueuingStrategy<R>} [strategy]
+   */
+  constructor(underlyingSource = {}, strategy = {}) {
+    this._state = 'readable';
+    this._storedError = undefined;
+    this._reader = undefined;
+    this._disturbed = false;
+
+    const controller = new ReadableStreamDefaultController(this);
+    this._controller = controller;
+    controller._strategySizeAlgorithm = extractSizeAlgorithm(strategy);
+    controller._strategyHWM = extractHighWaterMark(strategy, 1);
+
+    const src = underlyingSource || {};
+    if (typeof src.pull === 'function') {
+      controller._pullAlgorithm = (ctrl) => src.pull(ctrl);
+    }
+    if (typeof src.cancel === 'function') {
+      controller._cancelAlgorithm = (reason) => src.cancel(reason);
+    }
+
+    if (typeof src.start === 'function') {
+      const startResult = src.start(controller);
+      Promise.resolve(startResult).then(
+        () => {
+          controller._started = true;
+          controller._callPullIfNeeded();
+        },
+        (err) => {
+          controller.error(err);
+        }
+      );
+    } else {
+      controller._started = true;
+      queueMicrotask(() => controller._callPullIfNeeded());
+    }
+  }
+
+  get locked() {
+    return this._reader !== undefined;
+  }
+
+  /** @returns {ReadableStreamDefaultReader<R>} */
+  getReader() {
+    return new ReadableStreamDefaultReader(this);
+  }
+
+  /** @param {any} [reason] */
+  cancel(reason) {
+    if (this.locked) {
+      return Promise.reject(new TypeError('Cannot cancel a locked ReadableStream'));
+    }
+    return this._cancel(reason);
+  }
+
+  /** @returns {[ReadableStream<R>, ReadableStream<R>]} */
+  tee() {
+    if (this.locked) {
+      throw new TypeError('Cannot tee a locked ReadableStream');
+    }
+    const reader = this.getReader();
+    let reading = false;
+    let readAgain = false;
+    let closed = false;
+    let canceled1 = false;
+    let canceled2 = false;
+    let reason1;
+    let reason2;
+    let branch1;
+    let branch2;
+    const cancelDeferred = createDeferred();
+
+    const pullAlgorithm = () => {
+      if (closed) {
+        return Promise.resolve();
+      }
+      if (reading) {
+        readAgain = true;
+        return Promise.resolve();
+      }
+      reading = true;
+      reader.read().then(
+        (result) => {
+          reading = false;
+          if (result.done) {
+            closed = true;
+            if (!canceled1 && branch1Ctrl._canCloseOrEnqueue()) branch1Ctrl.close();
+            if (!canceled2 && branch2Ctrl._canCloseOrEnqueue()) branch2Ctrl.close();
+            if (!canceled1 || !canceled2) {
+              cancelDeferred.resolve(undefined);
+            }
+            return;
+          }
+          const value = result.value;
+          if (!canceled1 && branch1Ctrl._canCloseOrEnqueue()) branch1Ctrl.enqueue(value);
+          if (!canceled2 && branch2Ctrl._canCloseOrEnqueue()) branch2Ctrl.enqueue(value);
+          if (readAgain) {
+            readAgain = false;
+            pullAlgorithm();
+          }
+        },
+        (err) => {
+          reading = false;
+          closed = true;
+          if (!canceled1 && branch1._state === 'readable') branch1Ctrl.error(err);
+          if (!canceled2 && branch2._state === 'readable') branch2Ctrl.error(err);
+          cancelDeferred.resolve(undefined);
+        }
+      );
+      return Promise.resolve();
+    };
+
+    const cancel1Algorithm = (reason) => {
+      canceled1 = true;
+      reason1 = reason;
+      if (canceled2) {
+        const p = reader.cancel([reason1, reason2]);
+        cancelDeferred.resolve(p);
+      }
+      return cancelDeferred.promise;
+    };
+
+    const cancel2Algorithm = (reason) => {
+      canceled2 = true;
+      reason2 = reason;
+      if (canceled1) {
+        const p = reader.cancel([reason1, reason2]);
+        cancelDeferred.resolve(p);
+      }
+      return cancelDeferred.promise;
+    };
+
+    let branch1Ctrl;
+    let branch2Ctrl;
+    branch1 = new ReadableStream({
+      start(c) {
+        branch1Ctrl = c;
+      },
+      pull: pullAlgorithm,
+      cancel: cancel1Algorithm,
+    });
+    branch2 = new ReadableStream({
+      start(c) {
+        branch2Ctrl = c;
+      },
+      pull: pullAlgorithm,
+      cancel: cancel2Algorithm,
+    });
+
+    reader.closed.catch((err) => {
+      branch1Ctrl.error(err);
+      branch2Ctrl.error(err);
+      cancelDeferred.resolve(undefined);
+    });
+
+    return [branch1, branch2];
+  }
+
+  /**
+   * @param {WritableStream<R>} destination
+   * @param {{ preventClose?: boolean, preventAbort?: boolean, preventCancel?: boolean, signal?: AbortSignal }} [options]
+   */
+  pipeTo(destination, options = {}) {
+    if (this.locked) {
+      return Promise.reject(new TypeError('ReadableStream is locked'));
+    }
+    if (!destination || typeof destination.getWriter !== 'function' || destination.locked) {
+      return Promise.reject(new TypeError('WritableStream is invalid or locked'));
+    }
+
+    const preventClose = Boolean(options && options.preventClose);
+    const preventAbort = Boolean(options && options.preventAbort);
+    const preventCancel = Boolean(options && options.preventCancel);
+    const signal = options && options.signal;
+
+    if (signal && signal.aborted) {
+      const reason = signal.reason !== undefined ? signal.reason : new Error('Aborted');
+      return this._abortPipe(destination, reason, preventAbort, preventCancel);
+    }
+
+    const reader = this.getReader();
+    const writer = destination.getWriter();
+    let shuttingDown = false;
+    const resultDeferred = createDeferred();
+
+    const shutdownWithAction = (action, originalError, hasError) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      Promise.resolve()
+        .then(action)
+        .then(
+          () => {
+            reader.releaseLock();
+            writer.releaseLock();
+            if (hasError) {
+              resultDeferred.reject(originalError);
+            } else {
+              resultDeferred.resolve(undefined);
+            }
+          },
+          (err) => {
+            reader.releaseLock();
+            writer.releaseLock();
+            resultDeferred.reject(err);
+          }
+        );
+    };
+
+    const onAbort = () => {
+      const reason = signal.reason !== undefined ? signal.reason : new Error('Aborted');
+      shutdownWithAction(
+        async () => {
+          if (!preventAbort) await writer.abort(reason).catch(() => {});
+          if (!preventCancel) await reader.cancel(reason).catch(() => {});
+        },
+        reason,
+        true
+      );
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    (async () => {
+      try {
+        while (!shuttingDown) {
+          await writer.ready;
+          if (shuttingDown) break;
+          const { value, done } = await reader.read();
+          if (shuttingDown) break;
+          if (done) {
+            shutdownWithAction(
+              () => (preventClose ? undefined : writer.close()),
+              undefined,
+              false
+            );
+            break;
+          }
+          await writer.write(value);
+        }
+      } catch (err) {
+        if (!shuttingDown) {
+          if (this._state === 'errored') {
+            shutdownWithAction(
+              () => (preventAbort ? undefined : writer.abort(err)),
+              err,
+              true
+            );
+          } else {
+            shutdownWithAction(
+              () => (preventCancel ? undefined : reader.cancel(err)),
+              err,
+              true
+            );
+          }
+        }
+      }
+    })();
+
+    return resultDeferred.promise;
+  }
+
+  _abortPipe(destination, reason, preventAbort, preventCancel) {
+    return Promise.all([
+      preventAbort ? Promise.resolve() : destination.abort(reason).catch(() => {}),
+      preventCancel ? Promise.resolve() : this.cancel(reason).catch(() => {}),
+    ]).then(() => {
+      throw reason;
+    });
+  }
+
+  /**
+   * @template T
+   * @param {{ writable: WritableStream<R>, readable: ReadableStream<T> }} transform
+   * @param {{ preventClose?: boolean, preventAbort?: boolean, preventCancel?: boolean, signal?: AbortSignal }} [options]
+   * @returns {ReadableStream<T>}
+   */
+  pipeThrough(transform, options) {
+    if (!transform || !transform.writable || !transform.readable) {
+      throw new TypeError('pipeThrough requires a { writable, readable } pair');
+    }
+    this.pipeTo(transform.writable, options).catch(() => {});
+    return transform.readable;
+  }
+
+  /**
+   * @param {{ preventCancel?: boolean }} [options]
+   * @returns {AsyncIterableIterator<R>}
+   */
+  values(options = {}) {
+    const reader = this.getReader();
+    const iter = Object.create(ReadableAsyncIteratorProto);
+    iter[kState] = {
+      reader,
+      preventCancel: Boolean(options && options.preventCancel),
+      done: false,
+      pending: null,
+    };
+    return iter;
+  }
+
+  [Symbol.asyncIterator]() {
+    return this.values();
+  }
+
+  /**
+   * @template T
+   * @param {Iterable<T> | AsyncIterable<T>} asyncIterable
+   * @returns {ReadableStream<T>}
+   */
+  static from(asyncIterable) {
+    const iteratorMethod =
+      asyncIterable &&
+      (asyncIterable[Symbol.asyncIterator] || asyncIterable[Symbol.iterator]);
+    if (typeof iteratorMethod !== 'function') {
+      throw new TypeError('ReadableStream.from requires an iterable or async iterable');
+    }
+    const iterator = iteratorMethod.call(asyncIterable);
+    return new ReadableStream({
+      async pull(controller) {
+        const step = await iterator.next();
+        if (step.done) {
+          controller.close();
+        } else {
+          controller.enqueue(step.value);
+        }
+      },
+      async cancel(reason) {
+        if (typeof iterator.return === 'function') {
+          await iterator.return(reason);
+        }
+      },
+    });
+  }
+
+  _hasReader() {
+    return this._reader !== undefined;
+  }
+
+  _hasWaitingReadRequest() {
+    return Boolean(this._reader && this._reader._readRequests.length > 0);
+  }
+
+  _addReadRequest(req) {
+    this._reader._readRequests.push(req);
+  }
+
+  _fulfillReadRequest(chunk, done) {
+    const req = this._reader._readRequests.shift();
+    if (!req) return;
+    if (done) req.closeSteps();
+    else req.chunkSteps(chunk);
+  }
+
+  _close() {
+    if (this._state !== 'readable') return;
+    this._state = 'closed';
+    const reader = this._reader;
+    if (!reader) return;
+    const reqs = reader._readRequests.splice(0);
+    for (const req of reqs) {
+      req.closeSteps();
+    }
+    reader._closedDeferred.resolve(undefined);
+  }
+
+  _error(e) {
+    if (this._state !== 'readable') return;
+    this._state = 'errored';
+    this._storedError = e;
+    const reader = this._reader;
+    if (!reader) return;
+    const reqs = reader._readRequests.splice(0);
+    for (const req of reqs) {
+      req.errorSteps(e);
+    }
+    reader._closedDeferred.reject(e);
+  }
+
+  _cancel(reason) {
+    this._disturbed = true;
+    if (this._state === 'closed') return Promise.resolve(undefined);
+    if (this._state === 'errored') return Promise.reject(this._storedError);
+    this._close();
+    return this._controller._cancelSteps(reason).then(() => undefined);
+  }
+}
+Object.defineProperty(ReadableStream.prototype, Symbol.toStringTag, {
+  value: 'ReadableStream',
+  configurable: true,
+});
+
+// ---------------------------------------------------------------------------
+// WritableStream
+// ---------------------------------------------------------------------------
+
+export class WritableStreamDefaultController {
+  /** @param {WritableStream<any>} stream */
+  constructor(stream) {
+    this._stream = stream;
+    this._queue = [];
+    this._queueTotalSize = 0;
+    this._started = false;
+    this._strategySizeAlgorithm = undefined;
+    this._strategyHWM = 1;
+    this._writeAlgorithm = () => Promise.resolve();
+    this._closeAlgorithm = () => Promise.resolve();
+    this._abortAlgorithm = () => Promise.resolve();
+    this._inFlightWriteRequest = undefined;
+    this._inFlightCloseRequest = undefined;
+    this._closeRequest = undefined;
+  }
+
+  /** @param {any} [e] */
+  error(e) {
+    const state = this._stream._state;
+    if (state !== 'writable') return;
+    this._stream._startErroring(e);
+  }
+
+  _getDesiredSize() {
+    const state = this._stream._state;
+    if (state === 'errored' || state === 'erroring') return null;
+    if (state === 'closed') return 0;
+    return this._strategyHWM - this._queueTotalSize;
+  }
+
+  _enqueueWrite(chunk, deferred) {
+    let chunkSize = 1;
+    if (this._strategySizeAlgorithm) {
+      try {
+        chunkSize = validateAndNormalizeSize(this._strategySizeAlgorithm(chunk), true);
+      } catch (err) {
+        deferred.reject(err);
+        this._stream._errorIfNeeded(err);
+        return;
+      }
+    }
+    this._queue.push({ type: 'write', value: chunk, size: chunkSize, deferred });
+    this._queueTotalSize += chunkSize;
+    this._stream._updateBackpressure();
+    this._advanceQueueIfNeeded();
+  }
+
+  _enqueueClose(deferred) {
+    this._closeRequest = deferred;
+    this._queue.push({ type: 'close', deferred });
+    this._advanceQueueIfNeeded();
+  }
+
+  _advanceQueueIfNeeded() {
+    if (!this._started) return;
+    if (this._inFlightWriteRequest || this._inFlightCloseRequest) return;
+    if (this._stream._state === 'erroring') {
+      this._stream._finishErroring();
+      return;
+    }
+    if (this._queue.length === 0) return;
+
+    const entry = this._queue[0];
+    if (entry.type === 'close') {
+      this._queue.shift();
+      this._inFlightCloseRequest = entry.deferred;
+      const closeFn = this._closeAlgorithm;
+      this._clearAlgorithms();
+      Promise.resolve()
+        .then(() => (closeFn ? closeFn() : undefined))
+        .then(
+          () => {
+            this._inFlightCloseRequest = undefined;
+            if (this._stream._state === 'erroring') {
+              entry.deferred.reject(this._stream._storedError);
+              this._stream._finishErroring();
+            } else {
+              this._stream._state = 'closed';
+              entry.deferred.resolve(undefined);
+              if (this._stream._writer) {
+                this._stream._writer._closedDeferred.resolve(undefined);
+              }
+            }
+          },
+          (err) => {
+            this._inFlightCloseRequest = undefined;
+            entry.deferred.reject(err);
+            this._stream._dealWithRejection(err);
+          }
+        );
+      return;
+    }
+
+    this._inFlightWriteRequest = entry;
+    const writeFn = this._writeAlgorithm;
+    Promise.resolve()
+      .then(() => (writeFn ? writeFn(entry.value, this) : undefined))
+      .then(
+        () => {
+          this._queue.shift();
+          this._queueTotalSize -= entry.size;
+          if (this._queueTotalSize < 0) this._queueTotalSize = 0;
+          this._inFlightWriteRequest = undefined;
+          entry.deferred.resolve(undefined);
+          this._stream._updateBackpressure();
+          this._advanceQueueIfNeeded();
+        },
+        (err) => {
+          this._queue.shift();
+          this._queueTotalSize -= entry.size;
+          if (this._queueTotalSize < 0) this._queueTotalSize = 0;
+          this._inFlightWriteRequest = undefined;
+          entry.deferred.reject(err);
+          this._stream._dealWithRejection(err);
+        }
+      );
+  }
+
+  _clearAlgorithms() {
+    this._writeAlgorithm = undefined;
+    this._closeAlgorithm = undefined;
+    this._abortAlgorithm = undefined;
+    this._strategySizeAlgorithm = undefined;
+  }
+
+  _abortSteps(reason) {
+    const abortFn = this._abortAlgorithm;
+    this._clearAlgorithms();
+    return Promise.resolve().then(() => (abortFn ? abortFn(reason) : undefined));
+  }
+}
+Object.defineProperty(WritableStreamDefaultController.prototype, Symbol.toStringTag, {
+  value: 'WritableStreamDefaultController',
+  configurable: true,
+});
+
+export class WritableStreamDefaultWriter {
+  /** @param {WritableStream<any>} stream */
+  constructor(stream) {
+    if (!(stream instanceof WritableStream)) {
+      throw new TypeError('WritableStreamDefaultWriter requires a WritableStream');
+    }
+    if (stream.locked) {
+      throw new TypeError('WritableStream is locked');
+    }
+    this._stream = stream;
+    stream._writer = this;
+
+    this._readyDeferred = createDeferred();
+    this._closedDeferred = createDeferred();
+
+    const state = stream._state;
+    if (state === 'writable') {
+      if (!stream._backpressure) {
+        this._readyDeferred.resolve(undefined);
+      }
+    } else if (state === 'erroring') {
+      this._readyDeferred.reject(stream._storedError);
+    } else if (state === 'closed') {
+      this._readyDeferred.resolve(undefined);
+      this._closedDeferred.resolve(undefined);
+    } else if (state === 'errored') {
+      this._readyDeferred.reject(stream._storedError);
+      this._closedDeferred.reject(stream._storedError);
+    }
+  }
+
+  get closed() {
+    return this._closedDeferred.promise;
+  }
+
+  get desiredSize() {
+    if (!this._stream) {
+      throw new TypeError('Writer has been released');
+    }
+    return this._stream._controller._getDesiredSize();
+  }
+
+  get ready() {
+    return this._readyDeferred.promise;
+  }
+
+  /** @param {any} [reason] */
+  abort(reason) {
+    if (!this._stream) {
+      return Promise.reject(new TypeError('Writer has been released'));
+    }
+    return this._stream._abort(reason);
+  }
+
+  close() {
+    if (!this._stream) {
+      return Promise.reject(new TypeError('Writer has been released'));
+    }
+    const state = this._stream._state;
+    if (state === 'closed' || state === 'errored') {
+      return Promise.reject(new TypeError('WritableStream is closed or errored'));
+    }
+    if (this._stream._closeQueuedOrInFlight()) {
+      return Promise.reject(new TypeError('WritableStream is already closing'));
+    }
+    const d = createDeferred();
+    this._stream._controller._enqueueClose(d);
+    return d.promise;
+  }
+
+  releaseLock() {
+    if (!this._stream) return;
+    const err = new TypeError('Writer lock released');
+    if (this._stream._state === 'writable' && this._stream._backpressure) {
+      this._readyDeferred.reject(err);
+    }
+    if (this._stream._state === 'writable' || this._stream._state === 'erroring') {
+      this._closedDeferred.reject(err);
+    }
+    this._stream._writer = undefined;
+    this._stream = undefined;
+  }
+
+  /** @param {any} chunk */
+  write(chunk) {
+    if (!this._stream) {
+      return Promise.reject(new TypeError('Writer has been released'));
+    }
+    const state = this._stream._state;
+    if (state === 'errored' || state === 'erroring') {
+      return Promise.reject(this._stream._storedError);
+    }
+    if (state === 'closed' || this._stream._closeQueuedOrInFlight()) {
+      return Promise.reject(new TypeError('WritableStream is closed or closing'));
+    }
+    const d = createDeferred();
+    this._stream._controller._enqueueWrite(chunk, d);
+    return d.promise;
+  }
+}
+Object.defineProperty(WritableStreamDefaultWriter.prototype, Symbol.toStringTag, {
+  value: 'WritableStreamDefaultWriter',
+  configurable: true,
+});
+
+/**
+ * @template W
+ */
+export class WritableStream {
+  /**
+   * @param {UnderlyingSink<W>} [underlyingSink]
+   * @param {QueuingStrategy<W>} [strategy]
+   */
+  constructor(underlyingSink = {}, strategy = {}) {
+    this._state = 'writable';
+    this._storedError = undefined;
+    this._writer = undefined;
+    this._backpressure = false;
+    this._pendingAbortRequest = undefined;
+
+    const controller = new WritableStreamDefaultController(this);
+    this._controller = controller;
+    controller._strategySizeAlgorithm = extractSizeAlgorithm(strategy);
+    controller._strategyHWM = extractHighWaterMark(strategy, 1);
+
+    const sink = underlyingSink || {};
+    if (typeof sink.write === 'function') {
+      controller._writeAlgorithm = (chunk, ctrl) => sink.write(chunk, ctrl);
+    }
+    if (typeof sink.close === 'function') {
+      controller._closeAlgorithm = () => sink.close();
+    }
+    if (typeof sink.abort === 'function') {
+      controller._abortAlgorithm = (reason) => sink.abort(reason);
+    }
+
+    this._updateBackpressure();
+
+    if (typeof sink.start === 'function') {
+      Promise.resolve()
+        .then(() => sink.start(controller))
+        .then(
+          () => {
+            controller._started = true;
+            controller._advanceQueueIfNeeded();
+          },
+          (err) => {
+            controller._started = true;
+            this._dealWithRejection(err);
+          }
+        );
+    } else {
+      controller._started = true;
+      queueMicrotask(() => controller._advanceQueueIfNeeded());
+    }
+  }
+
+  get locked() {
+    return this._writer !== undefined;
+  }
+
+  /** @param {any} [reason] */
+  abort(reason) {
+    if (this.locked) {
+      return Promise.reject(new TypeError('Cannot abort a locked WritableStream'));
+    }
+    return this._abort(reason);
+  }
+
+  close() {
+    if (this.locked) {
+      return Promise.reject(new TypeError('Cannot close a locked WritableStream'));
+    }
+    if (this._closeQueuedOrInFlight()) {
+      return Promise.reject(new TypeError('WritableStream is already closing'));
+    }
+    const writer = this.getWriter();
+    const p = writer.close();
+    writer.releaseLock();
+    return p;
+  }
+
+  /** @returns {WritableStreamDefaultWriter<W>} */
+  getWriter() {
+    return new WritableStreamDefaultWriter(this);
+  }
+
+  _closeQueuedOrInFlight() {
+    return Boolean(this._controller._closeRequest || this._controller._inFlightCloseRequest);
+  }
+
+  _updateBackpressure() {
+    const desired = this._controller._getDesiredSize();
+    const newBackpressure = desired !== null && desired <= 0;
+    if (newBackpressure === this._backpressure) return;
+    this._backpressure = newBackpressure;
+    if (this._writer && this._state === 'writable') {
+      if (newBackpressure) {
+        this._writer._readyDeferred = createDeferred();
+      } else {
+        this._writer._readyDeferred.resolve(undefined);
+      }
+    }
+  }
+
+  _dealWithRejection(err) {
+    if (this._state === 'writable') {
+      this._startErroring(err);
+    } else if (this._state === 'erroring') {
+      this._finishErroring();
+    }
+  }
+
+  _errorIfNeeded(err) {
+    if (this._state === 'writable') {
+      this._startErroring(err);
+    }
+  }
+
+  _startErroring(reason) {
+    this._state = 'erroring';
+    this._storedError = reason;
+    if (this._writer) {
+      this._writer._readyDeferred.reject(reason);
+    }
+    if (!this._controller._inFlightWriteRequest && this._controller._started) {
+      this._finishErroring();
+    }
+  }
+
+  _finishErroring() {
+    this._state = 'errored';
+    const queued = this._controller._queue.splice(0);
+    this._controller._queueTotalSize = 0;
+    for (const entry of queued) {
+      entry.deferred.reject(this._storedError);
+    }
+    this._controller._clearAlgorithms();
+    if (this._pendingAbortRequest) {
+      const req = this._pendingAbortRequest;
+      this._pendingAbortRequest = undefined;
+      if (req.wasAlreadyErroring) {
+        req.deferred.reject(this._storedError);
+      } else {
+        req.deferred.resolve(undefined);
+      }
+    }
+    if (this._writer) {
+      this._writer._closedDeferred.reject(this._storedError);
+    }
+  }
+
+  _abort(reason) {
+    if (this._state === 'closed' || this._state === 'errored') {
+      return Promise.resolve(undefined);
+    }
+    if (this._pendingAbortRequest) {
+      return this._pendingAbortRequest.deferred.promise;
+    }
+    const wasAlreadyErroring = this._state === 'erroring';
+    const d = createDeferred();
+    this._pendingAbortRequest = { deferred: d, reason, wasAlreadyErroring };
+    if (!wasAlreadyErroring) {
+      this._startErroring(reason);
+    }
+    this._controller._abortSteps(reason).then(
+      () => {
+        if (this._pendingAbortRequest === undefined) return;
+        const req = this._pendingAbortRequest;
+        this._pendingAbortRequest = undefined;
+        if (this._state === 'erroring') {
+          this._finishErroring();
+        }
+        req.deferred.resolve(undefined);
+      },
+      (err) => {
+        if (this._pendingAbortRequest === undefined) return;
+        const req = this._pendingAbortRequest;
+        this._pendingAbortRequest = undefined;
+        req.deferred.reject(err);
+      }
+    );
+    return d.promise;
+  }
+}
+Object.defineProperty(WritableStream.prototype, Symbol.toStringTag, {
+  value: 'WritableStream',
+  configurable: true,
+});
+
+// ---------------------------------------------------------------------------
+// TransformStream
+// ---------------------------------------------------------------------------
+
+export class TransformStreamDefaultController {
+  /** @param {TransformStream<any, any>} stream */
+  constructor(stream) {
+    this._stream = stream;
+  }
+
+  get desiredSize() {
+    return this._stream._readable._controller.desiredSize;
+  }
+
+  /** @param {any} chunk */
+  enqueue(chunk) {
+    try {
+      this._stream._readable._controller.enqueue(chunk);
+    } catch (err) {
+      this._stream._writable._controller.error(err);
+      throw err;
+    }
+  }
+
+  /** @param {any} [reason] */
+  error(reason) {
+    this._stream._readable._controller.error(reason);
+    this._stream._writable._controller.error(reason);
+  }
+
+  terminate() {
+    this._stream._readable._controller.close();
+    this._stream._writable._controller.error(new TypeError('TransformStream terminated'));
+  }
+}
+Object.defineProperty(TransformStreamDefaultController.prototype, Symbol.toStringTag, {
+  value: 'TransformStreamDefaultController',
+  configurable: true,
+});
+
+/**
+ * @template I, O
+ */
+export class TransformStream {
+  /**
+   * @param {Transformer<I, O>} [transformer]
+   * @param {QueuingStrategy<I>} [writableStrategy]
+   * @param {QueuingStrategy<O>} [readableStrategy]
+   */
+  constructor(transformer = {}, writableStrategy = {}, readableStrategy = {}) {
+    const t = transformer || {};
+    const controller = new TransformStreamDefaultController(this);
+    this._controller = controller;
+
+    let startDeferred;
+    if (typeof t.start === 'function') {
+      startDeferred = createDeferred();
+      Promise.resolve()
+        .then(() => t.start(controller))
+        .then(
+          () => startDeferred.resolve(undefined),
+          (err) => startDeferred.reject(err)
+        );
+    }
+
+    this._readable = new ReadableStream(
+      {
+        start: () => (startDeferred ? startDeferred.promise : undefined),
+        pull: () => Promise.resolve(),
+        cancel: (reason) => {
+          this._writable._controller.error(reason);
+          return Promise.resolve();
+        },
+      },
+      readableStrategy
+    );
+
+    this._writable = new WritableStream(
+      {
+        start: () => (startDeferred ? startDeferred.promise : undefined),
+        write: async (chunk) => {
+          if (typeof t.transform === 'function') {
+            await t.transform(chunk, controller);
+          } else {
+            controller.enqueue(chunk);
+          }
+        },
+        close: async () => {
+          if (typeof t.flush === 'function') {
+            await t.flush(controller);
+          }
+          if (this._readable._state === 'readable') {
+            this._readable._controller.close();
+          }
+        },
+        abort: (reason) => {
+          this._readable._controller.error(reason);
+        },
+      },
+      writableStrategy
+    );
+  }
+
+  /** @returns {ReadableStream<O>} */
+  get readable() {
+    return this._readable;
+  }
+
+  /** @returns {WritableStream<I>} */
+  get writable() {
+    return this._writable;
+  }
+}
+Object.defineProperty(TransformStream.prototype, Symbol.toStringTag, {
+  value: 'TransformStream',
+  configurable: true,
+});
