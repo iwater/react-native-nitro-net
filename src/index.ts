@@ -3,7 +3,30 @@ import * as tls from './tls'
 import * as http from './http'
 import * as https from './https'
 import * as http2 from './http2'
-import { fetch, FetchHeaders, FetchResponse } from './fetch'
+import {
+    fetch,
+    FetchHeaders,
+    FetchRequest,
+    FetchResponse,
+    FetchFormData,
+    FetchBlob,
+    FetchFile,
+    Headers,
+    Request,
+    Response,
+    FormData,
+    Blob,
+    File,
+    setUriFileResolver,
+    getUriFileResolver,
+} from './fetch'
+import {
+    ReadableStream,
+    WritableStream,
+    TransformStream,
+    ByteLengthQueuingStrategy,
+    CountQueuingStrategy,
+} from './webStreams.js'
 import { setZlibProvider, getZlibProvider } from './contentDecoder'
 import { Http2Session, Http2SessionError } from './http2Session'
 import {
@@ -26,9 +49,26 @@ export {
     // `res` 就是这两个类的实例。若全局用另一份实现，
     // `res instanceof Response` / `res.headers instanceof Headers` 会是 false。
     FetchHeaders,
+    FetchRequest,
     FetchResponse,
+    FetchFormData,
+    FetchBlob,
+    FetchFile,
+    Headers,
+    Request,
+    Response,
+    FormData,
+    Blob,
+    File,
+    ReadableStream,
+    WritableStream,
+    TransformStream,
+    ByteLengthQueuingStrategy,
+    CountQueuingStrategy,
     setZlibProvider,
     getZlibProvider,
+    setUriFileResolver,
+    getUriFileResolver,
     configure,
     defineProfile,
     listProfiles,
@@ -53,7 +93,22 @@ type NitroNet = typeof net & {
     http2: typeof http2;
     fetch: typeof fetch;
     FetchHeaders: typeof FetchHeaders;
+    FetchRequest: typeof FetchRequest;
     FetchResponse: typeof FetchResponse;
+    FetchFormData: typeof FetchFormData;
+    FetchBlob: typeof FetchBlob;
+    FetchFile: typeof FetchFile;
+    Headers: typeof Headers;
+    Request: typeof Request;
+    Response: typeof Response;
+    FormData: typeof FormData;
+    Blob: typeof Blob;
+    File: typeof File;
+    ReadableStream: typeof ReadableStream;
+    WritableStream: typeof WritableStream;
+    TransformStream: typeof TransformStream;
+    ByteLengthQueuingStrategy: typeof ByteLengthQueuingStrategy;
+    CountQueuingStrategy: typeof CountQueuingStrategy;
     configure: typeof configure;
     defineProfile: typeof defineProfile;
     listProfiles: typeof listProfiles;
@@ -71,7 +126,22 @@ const nitroNet: NitroNet = {
     http2,
     fetch,
     FetchHeaders,
+    FetchRequest,
     FetchResponse,
+    FetchFormData,
+    FetchBlob,
+    FetchFile,
+    Headers,
+    Request,
+    Response,
+    FormData,
+    Blob,
+    File,
+    ReadableStream,
+    WritableStream,
+    TransformStream,
+    ByteLengthQueuingStrategy,
+    CountQueuingStrategy,
     configure,
     defineProfile,
     listProfiles,

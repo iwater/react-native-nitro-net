@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 // 否则这里的 `instanceof Readable` 判的是另一个家族，测试会假绿。
 import { Readable } from 'stream';
 import { FetchBody } from '../../src/fetchBody.ts';
+import { ReadableStream } from '../../src/webStreams.js';
 
 function streamOf(...chunks: string[]): Readable {
   let index = 0;
@@ -93,4 +94,70 @@ test('空 body 不调用 decoder（HEAD/204 带 content-encoding 时也不会误
   });
   assert.equal(await body.text(), '');
   assert.equal(calls, 0);
+});
+
+test('body 返回 ReadableStream，支持 getReader() 与 for await...of，并与 bodyUsed/locked 联动', async () => {
+  const fb = new FetchBody(streamOf('he', 'llo'));
+  assert.ok(fb.body instanceof ReadableStream);
+  assert.equal(fb.body, fb.body);
+  assert.equal(fb.bodyUsed, false);
+
+  const reader = fb.body!.getReader();
+  assert.equal(fb.body!.locked, true);
+  assert.equal(fb.bodyUsed, true);
+  assert.throws(() => fb.clone(), TypeError);
+  await assert.rejects(() => fb.text(), TypeError);
+
+  const parts: string[] = [];
+  const dec = new TextDecoder();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(dec.decode(value));
+  }
+  assert.equal(parts.join(''), 'hello');
+
+  const fb2 = new FetchBody(streamOf('foo', 'bar'));
+  const chunks: string[] = [];
+  for await (const chunk of fb2.body!) {
+    chunks.push(dec.decode(chunk));
+  }
+  assert.equal(chunks.join(''), 'foobar');
+  assert.equal(fb2.bodyUsed, true);
+});
+
+test('reader.cancel() 触发底层 Readable.destroy()', async () => {
+  let destroyed = false;
+  const raw = new Readable({
+    read() {
+      this.push(Buffer.from('chunk1'));
+    },
+    destroy(_err, cb) {
+      destroyed = true;
+      cb(null);
+    },
+  });
+  const fb = new FetchBody(raw);
+  const reader = fb.body!.getReader();
+  const first = await reader.read();
+  assert.equal(first.done, false);
+  await reader.cancel('user-cancelled');
+  assert.equal(destroyed, true);
+});
+
+test('null body 返回 null，ReadableStream 可直接作为 FetchBodySource', async () => {
+  const nullBody = new FetchBody(null);
+  assert.equal(nullBody.body, null);
+  assert.equal(nullBody.bodyUsed, false);
+  assert.equal(await nullBody.text(), '');
+
+  const webSrc = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(new TextEncoder().encode('from-web-stream'));
+      c.close();
+    },
+  });
+  const webBody = new FetchBody(webSrc);
+  assert.equal(webBody.body, webSrc);
+  assert.equal(await webBody.text(), 'from-web-stream');
 });
