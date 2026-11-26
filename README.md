@@ -212,12 +212,12 @@ console.log('HTTP/2 available:', isHttp2Available());
 * Without calling `configure(...)`, behavior remains standard: Rustls + HTTP/1.1.
 * Custom `lookup` / `createConnection` / `checkServerIdentity`, `Upgrade`, and `CONNECT` stay on H1.
 
-### Fetch API (Web Standard)
+### Fetch API (Node.js / Web Standard)
 
-Web-standard `fetch` implementation powered by the high-performance Nitro Net core with immediate header return and streaming body reading:
+Complete Node.js / WHATWG `fetch` API family (`fetch`, `Headers`, `Request`, `Response`, `FormData`, `Blob`, `File`) powered by the Nitro Net core with immediate header return, `response.body` (`ReadableStream<Uint8Array>`), `clone()` via `tee()`, streaming request bodies, redirect handling, and `onUploadProgress`:
 
 ```typescript
-import { fetch, FetchHeaders, FetchResponse } from 'react-native-nitro-net';
+import { fetch, Headers, Request, Response, FormData, Blob, File } from 'react-native-nitro-net';
 
 const response = await fetch('https://api.example.com/data', {
   method: 'POST',
@@ -228,11 +228,37 @@ const response = await fetch('https://api.example.com/data', {
 console.log('Status:', response.status);
 const data = await response.json();
 const blob = await response.blob(); // Proper binary data support
+
+// Multipart FormData upload with progress callback (use timeout: 0 for large files)
+const form = new FormData();
+form.append('model', 'whisper-1');
+form.append('file', new File([new Uint8Array([1, 2, 3])], 'sample.bin', { type: 'application/octet-stream' }));
+
+await fetch('https://api.example.com/upload', {
+  method: 'POST',
+  body: form,
+  timeout: 0,
+  onUploadProgress: ({ loaded, total, progress, lengthComputable }) => {
+    console.log({ loaded, total, progress, lengthComputable });
+  },
+});
+
+// Streaming consumption (SSE / chunked downloads)
+const streamRes = await fetch('https://api.example.com/stream');
+if (streamRes.body) {
+  for await (const chunk of streamRes.body) {
+    console.log('Chunk bytes:', chunk.byteLength);
+  }
+}
 ```
+
+* Request bodies support `string`, `URLSearchParams`, `Uint8Array`/`ArrayBuffer`, `Blob`/`File`, `FormData`, `ReadableStream`, Node `Readable`, and `AsyncIterable`.
+* `Response` / `Request` support `text()`, `json()`, `bytes()`, `arrayBuffer()`, `blob()`, `formData()`, `clone()`, `Response.json()`, `Response.redirect()`, and `Response.error()`.
+* To support React Native `{ uri, name, type }` descriptors in `FormData` without coupling `react-native-nitro-net` to a filesystem package, register a resolver via `setUriFileResolver(resolver)` (automatically wired by `react-native-nitro-node-api`).
 
 ### Compression
 
-`fetch` automatically decodes gzip / deflate / br / zstd when a zlib provider is supplied:
+`fetch` automatically decodes `gzip` / `deflate` / `br` / `zstd` chunk-by-chunk as a streaming pipeline when a zlib provider is supplied:
 
 ```typescript
 import { setZlibProvider } from 'react-native-nitro-net';
@@ -241,7 +267,7 @@ import * as zlib from 'react-native-nitro-zlib';
 setZlibProvider(zlib);
 ```
 
-* If the external provider lacks zstd, it automatically falls back to the bundled pure-JS zstd decoder.
+* Providers implementing streaming factories (`createGunzip`, `createInflate`, `createBrotliDecompress`, `createZstdDecompress`) decode incrementally per chunk; sync-only providers and the bundled pure-JS `fzstd` fallback are wrapped as buffered `Transform` streams automatically.
 * `http.request` / `https.request` retain Node semantics and return raw compressed bytes.
 
 ### Proxy Support
@@ -364,7 +390,8 @@ Supported options: `ALPNProtocols` (negotiate ALPN), `requestCert` / `rejectUnau
 | `isHttp2Available()` | Reports whether the native build supports the HTTP/2 engine. |
 | `isImpersonationAvailable()` | Reports whether the native build supports Chrome impersonation. |
 | `networkInterfaces()` | Returns local network interfaces object (similar to Node's `os.networkInterfaces()`). |
-| `FetchHeaders` / `FetchResponse` | Exported classes for standard Web Fetch headers and response. |
+| `FetchHeaders` / `FetchResponse` | Exported classes for standard Web Fetch headers and response (with `ReadableStream` `body`). |
+| `ReadableStream` / `WritableStream` / `TransformStream` | Built-in zero-dependency WHATWG Web Streams and queuing strategies (`ByteLengthQueuingStrategy`, `CountQueuingStrategy`). |
 | `setZlibProvider(provider)` | Injects an external decompression provider (e.g., `react-native-nitro-zlib`). |
 
 ## Debugging

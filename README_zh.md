@@ -207,12 +207,12 @@ console.log('HTTP/2 支持:', isHttp2Available());
 * 不调用 `configure(...)` 时行为完全不变：Rustls + HTTP/1.1。
 * 自定义 `lookup` / `createConnection` / `checkServerIdentity`、`Upgrade`、`CONNECT` 保持走 H1。
 
-### Fetch API (Web 标准)
+### Fetch API (Node.js / Web 标准)
 
-基于 Nitro Net 高性能核心实现的 Web 标准 `fetch` API，响应头到达即刻返回，支持真正的按需流式读取：
+基于 Nitro Net 高性能核心实现的完整 Node.js / WHATWG `fetch` API 家族（`fetch`、`Headers`、`Request`、`Response`、`FormData`、`Blob`、`File`），响应头到达即刻返回，暴露标准 `response.body`（`ReadableStream<Uint8Array>`），支持基于 `tee()` 的 `clone()`、流式请求体、标准重定向策略与 `onUploadProgress` 上传进度回调：
 
 ```typescript
-import { fetch, FetchHeaders, FetchResponse } from 'react-native-nitro-net';
+import { fetch, Headers, Request, Response, FormData, Blob, File } from 'react-native-nitro-net';
 
 const response = await fetch('https://api.example.com/data', {
   method: 'POST',
@@ -223,11 +223,37 @@ const response = await fetch('https://api.example.com/data', {
 console.log('状态码:', response.status);
 const data = await response.json();
 const blob = await response.blob(); // 支持二进制 Blob
+
+// Multipart FormData 上传与进度回调（大文件建议搭配 timeout: 0）
+const form = new FormData();
+form.append('model', 'whisper-1');
+form.append('file', new File([new Uint8Array([1, 2, 3])], 'sample.bin', { type: 'application/octet-stream' }));
+
+await fetch('https://api.example.com/upload', {
+  method: 'POST',
+  body: form,
+  timeout: 0,
+  onUploadProgress: ({ loaded, total, progress, lengthComputable }) => {
+    console.log({ loaded, total, progress, lengthComputable });
+  },
+});
+
+// 流式消费（SSE / 大文件分块下载）
+const streamRes = await fetch('https://api.example.com/stream');
+if (streamRes.body) {
+  for await (const chunk of streamRes.body) {
+    console.log('收到分块:', chunk.byteLength);
+  }
+}
 ```
+
+* 请求体支持 `string`、`URLSearchParams`、`Uint8Array`/`ArrayBuffer`、`Blob`/`File`、`FormData`、`ReadableStream`、Node `Readable` 与 `AsyncIterable`。
+* `Response` / `Request` 完整支持 `text()`、`json()`、`bytes()`、`arrayBuffer()`、`blob()`、`formData()`、`clone()`、`Response.json()`、`Response.redirect()` 与 `Response.error()`。
+* 为保持纯网络包零 `fs` 耦合，React Native `{ uri, name, type }` 文件描述符可通过 `setUriFileResolver(resolver)` 按需注入解析器（`react-native-nitro-node-api` 已自动完成桥接）。
 
 ### 解压支持
 
-提供 zlib provider 后，`fetch` 会自动解码 gzip / deflate / br / zstd：
+提供 zlib provider 后，`fetch` 会按流式管道逐 chunk 自动解码 `gzip` / `deflate` / `br` / `zstd`：
 
 ```typescript
 import { setZlibProvider } from 'react-native-nitro-net';
@@ -236,7 +262,7 @@ import * as zlib from 'react-native-nitro-zlib';
 setZlibProvider(zlib);
 ```
 
-* 如果外部 provider 未提供 zstd，会自动回退到内置的纯 JS zstd 解码器。
+* 若 provider 提供流式工厂（`createGunzip`、`createInflate`、`createBrotliDecompress`、`createZstdDecompress`）将按 chunk 增量解压；仅实现同步接口的 provider 或内置纯 JS `fzstd` 兜底会自动包装为缓冲 `Transform` 流。
 * `http.request` / `https.request` 保持 Node 语义，返回原始未解压字节。
 
 ### 代理支持
@@ -359,7 +385,8 @@ const tlsProxy = new https.Agent({
 | `isHttp2Available()` | 返回当前原生二进制是否支持 HTTP/2 引擎。 |
 | `isImpersonationAvailable()` | 返回当前原生二进制是否支持 Chrome 指纹伪装。 |
 | `networkInterfaces()` | 返回本地网络接口对象 (类似于 Node 的 `os.networkInterfaces()`)。 |
-| `FetchHeaders` / `FetchResponse` | 导出的标准 Web Fetch 请求头与响应构造类型。 |
+| `FetchHeaders` / `FetchResponse` | 导出的标准 Web Fetch 请求头与响应构造类型（支持 `ReadableStream` `body`）。 |
+| `ReadableStream` / `WritableStream` / `TransformStream` | 内置零依赖 WHATWG Web Streams 及队列策略（`ByteLengthQueuingStrategy`、`CountQueuingStrategy`）。 |
 | `setZlibProvider(provider)` | 注入外部解压模块（如 `react-native-nitro-zlib`）。 |
 
 ## 调试
