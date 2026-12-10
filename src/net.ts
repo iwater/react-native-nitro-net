@@ -336,7 +336,7 @@ export class SocketAddress {
         this.address = addr;
         this.family = optFamily ?? (ipVer === 6 ? 'ipv6' : 'ipv4');
         this.port = port;
-        this.flowlabel = flowlabel;
+        this.flowlabel = this.family === 'ipv4' ? 0 : flowlabel;
     }
 
     static isSocketAddress(value: unknown): value is SocketAddress {
@@ -857,11 +857,11 @@ export class Socket extends Duplex {
         }
     }
 
-    address(): { port?: number; family?: string; address?: string } | null {
+    address(): { port?: number; family?: string; address?: string } {
         // node 实测：Unix 连接上 `address()` 是**空对象**（不是 null、也不是 {address,path,family}）。
         // 监听器则返回路径字符串，那是 Server.address() 的事（#71）。
         if (this._isUnix) return {};
-        if (!this.localAddress) return null;
+        if (!this.localAddress) return {};
         return {
             port: this.localPort || 0,
             family: this.localAddress.includes(':') ? 'IPv6' : 'IPv4',
@@ -1047,9 +1047,7 @@ export class Socket extends Duplex {
             }
             return false;
         }
-        const ret = super.write(chunk, encoding, callback);
-        // 原生写通道仍有在途写（等 WRITTEN/BUSY 裁决）时，如实返回 false 作为背压信号
-        return this._pendingNativeWrite ? false : ret;
+        return super.write(chunk, encoding, callback);
     }
 
     _write(chunk: any, encoding: string, callback: (error?: Error | null) => void): void {
@@ -1210,14 +1208,22 @@ export class Socket extends Duplex {
 
     // Standard net.Socket methods
     setTimeout(msecs: number, callback?: () => void): this {
+        if (typeof msecs !== 'number') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "msecs" argument must be of type number. Received ${formatReceived(msecs)}`);
+        }
         // 对齐 Node（实测 v22）：负数 / NaN / ±Infinity 抛
         // `ERR_OUT_OF_RANGE: The value of "msecs" is out of range. It must be a non-negative finite number`。
         // 0 是合法的（= 取消超时）。
         // 原生侧另有钳制（HybridNetSocketDriver::clampMillis），但那是**纵深防御**——
         // 负 double 转 uint64_t 是 UB（实测绕成 ~1.8e19 ms）。这里才是给调用方的报错面。
-        if (typeof msecs !== 'number' || !isFinite(msecs) || msecs < 0) {
+        if (!isFinite(msecs) || msecs < 0) {
             throw errWithCode(RangeError, 'ERR_OUT_OF_RANGE',
                 `The value of "msecs" is out of range. It must be a non-negative finite number. Received ${msecs}`);
+        }
+        if (callback !== undefined && typeof callback !== 'function') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "callback" argument must be of type function. Received ${formatReceived(callback)}`);
         }
         this._timeout = msecs;
         if (this._driver) {
@@ -1306,7 +1312,14 @@ export class Socket extends Duplex {
      * Use 'utf8', 'hex', etc.
      */
     setEncoding(encoding: BufferEncoding): this {
-        super.setEncoding(encoding);
+        try {
+            super.setEncoding(encoding);
+        } catch (err: any) {
+            if (err && typeof err.message === 'string' && err.message.startsWith('Unknown encoding:')) {
+                throw errWithCode(TypeError, 'ERR_UNKNOWN_ENCODING', err.message);
+            }
+            throw err;
+        }
         return this;
     }
 
@@ -1322,6 +1335,7 @@ export class Socket extends Duplex {
     resetAndDestroy(): this {
         // 绕过 _destroy 的独立销毁路径（它直接清 driver 并置 destroyed），
         // 必须自己归零 handle-ref，否则进程挂死。
+        const wasDestroyed = this.destroyed;
         this._loopRef.release();
         if (this._driver) {
             this._driver.resetAndDestroy();
@@ -1330,6 +1344,11 @@ export class Socket extends Duplex {
         this._connected = false;
         this.connecting = false;
         this.destroyed = true;
+        if (!wasDestroyed) {
+            nextTick(() => {
+                this.emit('close', false);
+            });
+        }
         return this;
     }
 }
