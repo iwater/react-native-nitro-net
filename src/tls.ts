@@ -1306,7 +1306,7 @@ export class Server extends NetServer {
     setSecureContext(options: { key: PemInput, cert: PemInput, ca?: PemInput | PemInput[] }): void {
         if (options === null || typeof options !== 'object') {
             throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
-                `The "options" argument must be of type object. Received ${describeReceivedValue(options)}`);
+                `The "options" argument must be of type object. Received ${options === undefined ? 'undefined' : describeReceivedValue(options)}`);
         }
         this._secureContextId = createSecureContext(options).id;
         // 上下文换了 ⇒ ALPN 要重新落上去（node 的 setSecureContext 同样重发
@@ -1330,6 +1330,9 @@ export class Server extends NetServer {
     }
 
     getTicketKeys(): Buffer {
+        if (this === null) {
+            throw new TypeError("Cannot read properties of null (reading '_sharedCreds')");
+        }
         if (!(this instanceof Server)) {
             throw new TypeError("Cannot read properties of undefined (reading 'context')");
         }
@@ -1347,7 +1350,7 @@ export class Server extends NetServer {
     setTicketKeys(keys: ArrayBuffer | ArrayBufferView): void {
         if (!Buffer.isBuffer(keys) && !ArrayBuffer.isView(keys)) {
             throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
-                `The "buffer" argument must be an instance of Buffer, TypedArray, or DataView. Received ${describeReceivedValue(keys)}`);
+                `The "buffer" argument must be an instance of Buffer, TypedArray, or DataView. Received ${keys === undefined ? 'undefined' : describeReceivedValue(keys)}`);
         }
         if (keys.byteLength !== 48) {
             throw errWithCode(Error, 'ERR_INTERNAL_ASSERTION',
