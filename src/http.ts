@@ -3368,6 +3368,9 @@ export class ClientRequest extends OutgoingMessage {
                 this.setHeader(key, options.headers[key]);
             }
         }
+        if (!this.hasHeader('host') && (options as any).setHost !== false) {
+            this.setHeader('Host', this._hostHeader());
+        }
 
         // `options.auth` ⇒ `Authorization: Basic …`（Node 在构造期就做，实测 v22/v24）。
         // 三条边界都是量出来的，不是猜的：
