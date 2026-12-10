@@ -1174,7 +1174,7 @@ export class WritableStream {
     if (this._writer) {
       this._writer._readyDeferred.reject(reason);
     }
-    if (!this._controller._inFlightWriteRequest && this._controller._started) {
+    if (!this._controller._inFlightWriteRequest && this._controller._started && !this._pendingAbortRequest) {
       this._finishErroring();
     }
   }
