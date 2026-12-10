@@ -135,6 +135,9 @@ export function request(
 
     if (typeof optionsOrCallback === 'function') {
         cb = optionsOrCallback;
+    } else if (optionsOrCallback !== undefined && (optionsOrCallback === null || typeof optionsOrCallback !== 'object') && cb === undefined) {
+        throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+            `The "listener" argument must be of type function. Received ${formatReceived(optionsOrCallback)}`);
     } else if (optionsOrCallback) {
         opts = { ...opts, ...optionsOrCallback };
     }

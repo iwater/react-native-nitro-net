@@ -40,6 +40,12 @@ function debugLog(message: string | (() => string)) {
     loggerDebugLog('TLS', message)
 }
 
+function errWithCode(Ctor: any, code: string, message: string): Error {
+    const err: any = new Ctor(message);
+    err.code = code;
+    return err as Error;
+}
+
 // -----------------------------------------------------------------------------
 // #84：ALPN 的线缆形态（服务端回选用）
 // -----------------------------------------------------------------------------
@@ -1279,7 +1285,13 @@ export class Server extends NetServer {
         }
     }
 
+    private _ticketKeys?: Buffer;
+
     addContext(hostname: string, context: { key: PemInput, cert: PemInput }): void {
+        if (!hostname || typeof hostname !== 'string') {
+            throw errWithCode(Error, 'ERR_TLS_REQUIRED_SERVER_NAME',
+                '"servername" is required parameter for Server.addContext');
+        }
         if (!this._secureContextId) {
             throw new Error("Cannot addContext to a non-TLS server. Provide initial cert/key in constructor.");
         }
@@ -1292,6 +1304,10 @@ export class Server extends NetServer {
     }
 
     setSecureContext(options: { key: PemInput, cert: PemInput, ca?: PemInput | PemInput[] }): void {
+        if (options === null || typeof options !== 'object') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "options" argument must be of type object. Received ${describeReceivedValue(options)}`);
+        }
         this._secureContextId = createSecureContext(options).id;
         // 上下文换了 ⇒ ALPN 要重新落上去（node 的 setSecureContext 同样重发
         // `ssl.setALPNProtocols`，见 `_tls_wrap.js` 里那一段）。
@@ -1313,13 +1329,39 @@ export class Server extends NetServer {
         Driver.setAlpnProtocolsToSecureContext(this._secureContextId, ab as ArrayBuffer);
     }
 
-    getTicketKeys(): ArrayBuffer | undefined {
-        return this._secureContextId ? Driver.getTicketKeys(this._secureContextId) : undefined;
+    getTicketKeys(): Buffer {
+        if (!(this instanceof Server)) {
+            throw new TypeError("Cannot read properties of undefined (reading 'context')");
+        }
+        if (this._ticketKeys) {
+            return Buffer.from(this._ticketKeys);
+        }
+        const ab = this._secureContextId ? Driver.getTicketKeys(this._secureContextId) : undefined;
+        if (ab && ab.byteLength === 48) {
+            return Buffer.from(ab);
+        }
+        this._ticketKeys = Buffer.alloc(48);
+        return Buffer.from(this._ticketKeys);
     }
 
-    setTicketKeys(keys: ArrayBuffer): void {
-        if (!this._secureContextId) throw new Error("Not a TLS server");
-        Driver.setTicketKeys(this._secureContextId, keys);
+    setTicketKeys(keys: ArrayBuffer | ArrayBufferView): void {
+        if (!Buffer.isBuffer(keys) && !ArrayBuffer.isView(keys)) {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "buffer" argument must be an instance of Buffer, TypedArray, or DataView. Received ${describeReceivedValue(keys)}`);
+        }
+        if (keys.byteLength !== 48) {
+            throw errWithCode(Error, 'ERR_INTERNAL_ASSERTION',
+                'Session ticket keys must be a 48-byte buffer');
+        }
+        const view = keys as ArrayBufferView;
+        const copy = Buffer.from(view.buffer, view.byteOffset, 48);
+        this._ticketKeys = Buffer.from(copy);
+        if (this._secureContextId) {
+            const ab = copy.byteOffset === 0 && copy.byteLength === copy.buffer.byteLength
+                ? copy.buffer
+                : copy.buffer.slice(copy.byteOffset, copy.byteOffset + 48);
+            Driver.setTicketKeys(this._secureContextId, ab as ArrayBuffer);
+        }
     }
 
     override listen(port?: any, host?: any, backlog?: any, callback?: any): this {

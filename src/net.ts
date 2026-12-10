@@ -1823,6 +1823,10 @@ export class Server extends EventEmitter {
     }
 
     getConnections(cb: (err: Error | null, count: number) => void): void {
+        if (typeof cb !== 'function') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "callback" argument must be of type function. Received ${formatReceived(cb)}`);
+        }
         cb(null, this._connections);
     }
 }
