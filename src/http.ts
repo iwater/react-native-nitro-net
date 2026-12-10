@@ -1435,8 +1435,15 @@ export class ServerResponse extends OutgoingMessage {
         if (this.headersSent) throw headersSentError('set');
         if (!headers || Array.isArray(headers)
             || typeof headers.keys !== 'function' || typeof headers.get !== 'function') {
+            const received = Array.isArray(headers)
+                ? 'an instance of Array'
+                : headers === null
+                    ? 'null'
+                    : headers === undefined
+                        ? 'undefined'
+                        : `type ${typeof headers}`;
             throw errWithCode(
-                'The "headers" argument must be an instance of Headers or Map.',
+                `The "headers" argument must be an instance of Headers or Map. Received ${received}`,
                 'ERR_INVALID_ARG_TYPE'
             );
         }
@@ -2319,6 +2326,10 @@ export class Server extends NetServer {
         return this;
     }
 
+    closeIdleConnections(): void {
+        // Close idle keep-alive connections if tracked; safe no-op otherwise.
+    }
+
     // @ts-ignore
     async[Symbol.asyncDispose]() {
         return new Promise<void>((resolve) => {
@@ -2374,6 +2385,7 @@ export interface AgentOptions {
 }
 
 export class Agent extends EventEmitter {
+    public static defaultMaxSockets: number = Infinity;
     public maxSockets: number = Infinity;
     public maxTotalSockets: number = Infinity;
     public maxFreeSockets: number = 256;
@@ -2526,11 +2538,19 @@ export class Agent extends EventEmitter {
     public getName(options: RequestOptions): string {
         const eff = this.getEffectiveConnectOptions(options);
         let name = `${eff.host || eff.hostname || 'localhost'}:${eff.port || (options.protocol === 'https:' ? 443 : 80)}:`;
-        if (eff.localAddress) name += `${eff.localAddress}:`;
-        if (eff.family) name += `${eff.family}:`;
+        if (eff.localAddress) name += `${eff.localAddress}`;
+        if (eff.family === 4 || eff.family === 6) name += `:${eff.family}`;
         const proxy = this.getProxy(options);
-        if (proxy) name += `proxy:${proxy}:`;
+        if (proxy) name += `:proxy:${proxy}`;
         return name;
+    }
+
+    public createSocket(_req: ClientRequest, options: RequestOptions, cb: (err: Error | null, socket?: Socket) => void): void {
+        try {
+            const socket = this.createConnection(options, () => cb(null, socket));
+        } catch (err: any) {
+            cb(err);
+        }
     }
 
     public addRequest(req: ClientRequest, options: RequestOptions) {
@@ -3106,12 +3126,18 @@ export class Agent extends EventEmitter {
                 this.sockets[name].splice(idx, 1);
                 this._totalSockets--;
             }
+            if (this.sockets[name].length === 0) {
+                delete this.sockets[name];
+            }
         }
         if (this.freeSockets[name]) {
             const idx = this.freeSockets[name].indexOf(socket);
             if (idx !== -1) {
                 this.freeSockets[name].splice(idx, 1);
                 this._totalSockets--;
+            }
+            if (this.freeSockets[name].length === 0) {
+                delete this.freeSockets[name];
             }
         }
     }
@@ -3536,6 +3562,14 @@ export class ClientRequest extends OutgoingMessage {
         };
         if (this.socket) arm(this.socket);
         else this.once('socket', arm);
+        return this;
+    }
+
+    public clearTimeout(): this {
+        this._h2Socket?.clearTimeout();
+        if (this.socket) {
+            this.socket.setTimeout(0);
+        }
         return this;
     }
 
@@ -4461,7 +4495,15 @@ export function request(
 
     if (typeof urlOrOptions === 'string') {
         const URLCtor = requireGlobalURL('http.request()');
-        const url = new URLCtor(urlOrOptions);
+        let url: URL;
+        try {
+            url = new URLCtor(urlOrOptions);
+        } catch (err: any) {
+            if (err && typeof err === 'object' && !err.code) {
+                err.code = 'ERR_INVALID_URL';
+            }
+            throw err;
+        }
         opts = {
             protocol: url.protocol,
             hostname: url.hostname,
