@@ -9,6 +9,26 @@ import { tlsPoolKeySuffix, type PoolKeyOptions } from './tlsPoolKey'
 import { TLS_CONNECT_FIELDS } from './agentConnectOptions'
 import { getImpersonationConfig } from './profiles/registry'
 
+function errWithCode(Ctor: any, code: string, message: string): Error {
+    const err: any = new Ctor(message);
+    err.code = code;
+    return err as Error;
+}
+
+function formatReceived(value: unknown): string {
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    const t = typeof value;
+    if (t === 'string') return `type string ('${value}')`;
+    if (t === 'number') return `type number (${value})`;
+    if (t === 'boolean') return `type boolean (${value})`;
+    if (t === 'bigint') return `type bigint (${value}n)`;
+    if (t === 'symbol') return `type symbol (${String(value)})`;
+    if (t === 'function') return `function ${(value as Function).name || ''}`.trim();
+    const ctor = (value as any).constructor?.name;
+    return `an instance of ${ctor || 'Object'}`;
+}
+
 // ========== Server ==========
 
 export class Server extends tls.Server {
@@ -16,6 +36,7 @@ export class Server extends tls.Server {
     public maxHeaderSize: number = 16384;
     public headersTimeout: number = 60000;
     public keepAliveTimeout: number = 5000;
+    public timeout: number | undefined = 0;
     // 同 http.Server：requestTimeout / maxRequestsPerSocket 这两个从未生效的字段已删除（Task 26）
 
     constructor(options?: any, requestListener?: (req: http.IncomingMessage, res: http.ServerResponse) => void) {
@@ -43,14 +64,19 @@ export class Server extends tls.Server {
         });
     }
 
-    public setTimeout(ms: number, callback?: () => void): this {
+    public setTimeout(ms?: number, callback?: () => void): this {
         // 走继承链上的 net.Server.setTimeout。
         // 此前这里写的是 `(this as any)._netServer.setTimeout(...)` —— 但 https.Server 的
         // 继承链是 https.Server → tls.Server → net.Server，**没有** _netServer 字段，
         // 于是 undefined.setTimeout 直接 TypeError（TS-H7）。
         // 保留这个显式覆盖（而不是直接删掉）是为了让 tsc 校验基类方法确实存在。
-        super.setTimeout(ms, callback);
+        this.timeout = ms;
+        super.setTimeout(ms as any, callback);
         return this;
+    }
+
+    public closeIdleConnections(): void {
+        (http.Server.prototype as any).closeIdleConnections.call(this);
     }
 }
 
@@ -113,6 +139,15 @@ export function request(
         opts = { ...opts, ...optionsOrCallback };
     }
 
+    if (opts.protocol && opts.protocol !== 'https:') {
+        throw errWithCode(TypeError, 'ERR_INVALID_PROTOCOL',
+            `Protocol "${opts.protocol}" not supported. Expected "https:"`);
+    }
+    if (cb !== undefined && typeof cb !== 'function') {
+        throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+            `The "listener" argument must be of type function. Received ${formatReceived(cb)}`);
+    }
+
     opts.protocol = 'https:';
     return new ClientRequest(opts, cb);
 }
@@ -132,9 +167,13 @@ export function get(
 export class Agent extends http.Agent {
     /** `poolKeyOptions` 的记忆化表（键 = 请求 options 对象身份）。 */
     private _poolKeyOptionsCache = new WeakMap<object, PoolKeyOptions>();
+    public defaultPort: number = 443;
+    public protocol: string = 'https:';
 
     constructor(options?: any) {
         super(options);
+        this.defaultPort = 443;
+        this.protocol = 'https:';
     }
 
     /**
@@ -156,8 +195,9 @@ export class Agent extends http.Agent {
      * `createSocket` 里先合并、再算 `getName`，所以 agent 上的 `ca` 同样参与池键。
      * 直接用请求级 `{...options}` 的话，「agent A 带 CA1、agent B 带 CA2」会得到同一个键。
      */
-    public getName(options: http.RequestOptions): string {
-        return super.getName(options) + tlsPoolKeySuffix(this.poolKeyOptions(options));
+    public getName(options: http.RequestOptions = {}): string {
+        const opts = (options !== null && typeof options === 'object') ? options : {};
+        return super.getName(opts) + tlsPoolKeySuffix(this.poolKeyOptions(opts));
     }
 
     /**
@@ -165,11 +205,14 @@ export class Agent extends http.Agent {
      * 记忆化不是微优化：`getName` 一个请求要算 3–4 次，而 PEM（整份 CA 包）每次都要转
      * 字符串 —— tlsPoolKey.ts 内部那张 WeakMap 只有拿到**同一个对象**才会命中。
      */
-    private poolKeyOptions(options: http.RequestOptions): PoolKeyOptions {
-        const key = options as unknown as object;
-        const hit = this._poolKeyOptionsCache.get(key);
-        if (hit !== undefined) return hit;
-        const eff = this.getEffectiveConnectOptions(options);
+    private poolKeyOptions(options: http.RequestOptions = {}): PoolKeyOptions {
+        const isObj = options !== null && typeof options === 'object';
+        const key = isObj ? (options as unknown as object) : undefined;
+        if (key) {
+            const hit = this._poolKeyOptionsCache.get(key);
+            if (hit !== undefined) return hit;
+        }
+        const eff = this.getEffectiveConnectOptions(isObj ? options : {});
         // 全局 configure 开启时，请求上没有显式字段也要把模式/profile 纳入池键，
         // 否则运行中切换配置可能复用旧模式的连接。
         const config = getImpersonationConfig();
@@ -180,7 +223,9 @@ export class Agent extends http.Agent {
             forceHttp1: eff.forceHttp1,
             alpnProtocols: eff.ALPNProtocols,
         };
-        this._poolKeyOptionsCache.set(key, merged);
+        if (key) {
+            this._poolKeyOptionsCache.set(key, merged);
+        }
         return merged;
     }
 }
