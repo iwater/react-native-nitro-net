@@ -43,6 +43,26 @@ function errWithCode(message: string, code: string): Error {
     return error
 }
 
+function typeErrorWithCode(message: string, code: string): TypeError {
+    const error = new TypeError(message) as TypeError & { code?: string }
+    error.code = code
+    return error
+}
+
+function formatReceived(value: unknown): string {
+    if (value === null) return 'null'
+    if (value === undefined) return 'undefined'
+    const t = typeof value
+    if (t === 'string') return `type string ('${value}')`
+    if (t === 'number') return `type number (${value})`
+    if (t === 'boolean') return `type boolean (${value})`
+    if (t === 'bigint') return `type bigint (${value}n)`
+    if (t === 'symbol') return `type symbol (${String(value)})`
+    if (t === 'function') return `function ${(value as Function).name || ''}`.trim()
+    const ctor = (value as any).constructor?.name
+    return `an instance of ${ctor || 'Object'}`
+}
+
 const GOAWAY_CODES: Record<string, number> = {
     NO_ERROR: 0,
     PROTOCOL_ERROR: 1,
@@ -1511,23 +1531,50 @@ export class Http2ServerResponse extends Writable {
         this.socket = (stream as any).session?.socket
     }
 
-    setHeader(name: string, value: any): this {
+    setHeader(name: string, value: any): void {
+        if (typeof name !== 'string') {
+            throw typeErrorWithCode(
+                `The "name" argument must be of type string. Received ${formatReceived(name)}`,
+                'ERR_INVALID_ARG_TYPE'
+            )
+        }
         this._assertHeadersNotSent()
-        this._headers[String(name).toLowerCase()] = value
-        return this
+        this._headers[name.toLowerCase()] = value
     }
 
     getHeader(name: string): any {
-        return this._headers[String(name).toLowerCase()]
+        if (typeof name !== 'string') {
+            throw typeErrorWithCode(
+                `The "name" argument must be of type string. Received ${formatReceived(name)}`,
+                'ERR_INVALID_ARG_TYPE'
+            )
+        }
+        return this._headers[name.toLowerCase()]
+    }
+
+    hasHeader(name: string): boolean {
+        if (typeof name !== 'string') {
+            throw typeErrorWithCode(
+                `The "name" argument must be of type string. Received ${formatReceived(name)}`,
+                'ERR_INVALID_ARG_TYPE'
+            )
+        }
+        return Object.prototype.hasOwnProperty.call(this._headers, name.toLowerCase())
     }
 
     getHeaders(): Record<string, any> {
-        return { ...this._headers }
+        return Object.assign(Object.create(null), this._headers)
     }
 
     removeHeader(name: string): void {
+        if (typeof name !== 'string') {
+            throw typeErrorWithCode(
+                `The "name" argument must be of type string. Received ${formatReceived(name)}`,
+                'ERR_INVALID_ARG_TYPE'
+            )
+        }
         this._assertHeadersNotSent()
-        delete this._headers[String(name).toLowerCase()]
+        delete this._headers[name.toLowerCase()]
     }
 
     writeHead(statusCode: number, statusMessage?: any, headers?: any): this {

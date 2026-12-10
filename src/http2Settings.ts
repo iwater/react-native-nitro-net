@@ -54,6 +54,7 @@ function fail(Ctor: new (message: string) => Error, code: string, message: strin
 /** node 的 `Received ...` 描述（只覆盖门面会遇到的形状；类实例不保证）。 */
 function describe(value: unknown): string {
     if (value === null) return 'null'
+    if (value === undefined) return 'undefined'
     if (Array.isArray(value)) return 'an instance of Array'
     return `type ${typeof value} (${typeof value === 'string' ? `'${value}'` : String(value)})`
 }
@@ -105,7 +106,7 @@ function bool(name: string, value: unknown): boolean {
 
 /** node 的默认 SETTINGS（每次返回新对象）。 */
 export function defaultSettings(): Required<Omit<Http2Settings, 'customSettings'>> {
-    return {
+    return Object.assign(Object.create(null), {
         headerTableSize: 4096,
         enablePush: true,
         initialWindowSize: 65535,
@@ -114,7 +115,7 @@ export function defaultSettings(): Required<Omit<Http2Settings, 'customSettings'
         maxHeaderSize: 65535,
         maxHeaderListSize: 65535,
         enableConnectProtocol: false,
-    }
+    })
 }
 
 /**
