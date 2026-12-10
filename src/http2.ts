@@ -390,12 +390,16 @@ class ClientHttp2Session extends EventEmitter {
         }
     }
 
+    get encrypted(): boolean {
+        return true
+    }
+
     private _wireSession(): void {
         this._session.on('ready', () => {
             this.connecting = false
             this.alpnProtocol = this._session.alpnProtocol
             this._refreshTimeout()
-            this.emit('connect')
+            this.emit('connect', this, this.socket)
         })
         this._session.on('error', (error: Error) => {
             // 会话级错误：node 先发 'error'，随后 'close'。
@@ -1513,6 +1517,18 @@ export class Http2ServerRequest extends Readable {
     _read(): void {
         this.stream.resume()
     }
+
+    setEncoding(encoding: BufferEncoding): this {
+        try {
+            super.setEncoding(encoding)
+        } catch (err: any) {
+            if (err && typeof err.message === 'string' && err.message.startsWith('Unknown encoding:')) {
+                throw typeErrorWithCode(err.message, 'ERR_UNKNOWN_ENCODING')
+            }
+            throw err
+        }
+        return this
+    }
 }
 
 /** node 的 **h2 兼容层**响应对象：writeHead/end 映射到 `stream.respond()`/`stream.end()`。 */
@@ -1578,6 +1594,7 @@ export class Http2ServerResponse extends Writable {
     }
 
     writeHead(statusCode: number, statusMessage?: any, headers?: any): this {
+        if (this.stream.closed) return this
         this._assertHeadersNotSent()
         if (statusMessage && typeof statusMessage === 'object') {
             headers = statusMessage
@@ -1588,6 +1605,7 @@ export class Http2ServerResponse extends Writable {
         for (const name of Object.keys(headers || {})) {
             this._headers[name.toLowerCase()] = headers[name]
         }
+        this._ensureHeaders()
         return this
     }
 
@@ -1610,7 +1628,7 @@ export class Http2ServerResponse extends Writable {
 
     private _assertHeadersNotSent(): void {
         if (this.headersSent) {
-            throw errWithCode('Headers have already been sent', 'ERR_HTTP2_HEADERS_SENT')
+            throw errWithCode('Response has already been initiated.', 'ERR_HTTP2_HEADERS_SENT')
         }
     }
 }
@@ -1648,6 +1666,11 @@ export function createServer(
     if (typeof options === 'function') {
         onStream = options
         options = {}
+    } else if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw typeErrorWithCode(
+            `The "options" argument must be of type object. Received ${formatReceived(options)}`,
+            'ERR_INVALID_ARG_TYPE'
+        )
     }
     const opts = options || {}
     if (opts.settings !== undefined) {
@@ -1678,6 +1701,11 @@ export function createSecureServer(
     if (typeof options === 'function') {
         onStream = options
         options = {}
+    } else if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw typeErrorWithCode(
+            `The "options" argument must be of type object. Received ${formatReceived(options)}`,
+            'ERR_INVALID_ARG_TYPE'
+        )
     }
     const opts = options || {}
     if (opts.settings !== undefined) {
