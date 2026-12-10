@@ -649,6 +649,13 @@ export class Socket extends Duplex {
         return this.connecting;
     }
     constructor(options?: SocketOptions) {
+        if (options && options.fd !== undefined) {
+            if (typeof options.fd !== 'number') {
+                throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                    `The "fd" argument must be of type number. Received ${formatReceived(options.fd)}`);
+            }
+            throw errWithCode(TypeError, 'ERR_INVALID_FD_TYPE', 'Unsupported fd type: UNKNOWN');
+        }
         // `readable`/`writable`/`autoDestroy` 是 Duplex 构造函数**运行期**认的开关：
         // readable-stream 的类型里声明了前两个，`@types/node` 的 `DuplexOptions` 三个都没声明，
         // 所以这里整体断言（原先是逐行 `@ts-ignore`），传值不变。
