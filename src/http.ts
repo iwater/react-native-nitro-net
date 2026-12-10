@@ -214,6 +214,36 @@ function errWithCode(message: string, code: string): TypeError {
     return err;
 }
 
+function validateTimeoutMsecs(msecs: any): void {
+    if (typeof msecs !== 'number') {
+        const received = msecs === undefined
+            ? 'undefined'
+            : msecs === null
+                ? 'null'
+                : typeof msecs === 'string'
+                    ? `type string ('${msecs}')`
+                    : `type ${typeof msecs}`;
+        throw errWithCode(
+            `The "msecs" argument must be of type number. Received ${received}`,
+            'ERR_INVALID_ARG_TYPE'
+        );
+    }
+    if (Number.isNaN(msecs) || msecs < 0) {
+        const err = new RangeError(`The value of "msecs" is out of range. It must be a non-negative finite number. Received ${msecs}`);
+        (err as any).code = 'ERR_OUT_OF_RANGE';
+        throw err;
+    }
+}
+
+function validateTrailerName(name: string): void {
+    if (typeof name !== 'string' || !HTTP_TOKEN_RE.test(name)) {
+        throw errWithCode(
+            `Trailer name must be a valid HTTP token ["${name}"]`,
+            'ERR_INVALID_HTTP_TOKEN'
+        );
+    }
+}
+
 /**
  * node 的 `ERR_HTTP_HEADERS_SENT` —— **普通 `Error`**（不是 `TypeError`），文案里带**动作名**。
  *
@@ -515,6 +545,7 @@ export class IncomingMessage extends Readable {
     }
 
     public setTimeout(msecs: number, callback?: () => void): this {
+        validateTimeoutMsecs(msecs);
         this.socket.setTimeout(msecs, callback);
         return this;
     }
@@ -752,6 +783,12 @@ export class OutgoingMessage extends Writable {
         // 注入校验放在这里：`_headers` 只由本方法写入，所以这是唯一的收口点
         // （`_renderHeaders` 不需要再校验一遍）。数组值（如 Set-Cookie）逐项校验。
         validateHeaderName(name);
+        if (value === undefined) {
+            throw errWithCode(
+                `Invalid value "undefined" for header "${name}"`,
+                'ERR_HTTP_INVALID_HEADER_VALUE'
+            );
+        }
         if (Array.isArray(value)) {
             for (const v of value) validateHeaderValue(name, String(v));
         } else {
@@ -823,6 +860,7 @@ export class OutgoingMessage extends Writable {
     }
 
     public setTimeout(ms: number, callback?: () => void): this {
+        validateTimeoutMsecs(ms);
         if (this.socket) {
             this.socket.setTimeout(ms, () => {
                 this.emit('timeout');
@@ -1056,6 +1094,19 @@ export class OutgoingMessage extends Writable {
     }
 
     public addTrailers(headers: Record<string, string>) {
+        if (headers === null || headers === undefined) {
+            throw new TypeError('Cannot convert undefined or null to object');
+        }
+        const keys = Object.keys(headers);
+        for (const key of keys) {
+            validateTrailerName(key);
+            const val = headers[key];
+            if (Array.isArray(val)) {
+                for (const v of val) validateHeaderValue(key, String(v));
+            } else {
+                validateHeaderValue(key, String(val));
+            }
+        }
         if (this.headersSent && !this.chunkedEncoding) {
             throw new Error('Trailers can only be used with chunked encoding');
         }
@@ -1545,8 +1596,15 @@ export class ServerResponse extends OutgoingMessage {
      */
     public writeEarlyHints(hints: Record<string, any>, callback?: () => void): void {
         if (hints === null || hints === undefined || typeof hints !== 'object') {
+            const received = hints === null
+                ? 'null'
+                : hints === undefined
+                    ? 'undefined'
+                    : typeof hints === 'string'
+                        ? `type string ('${hints}')`
+                        : `type ${typeof hints} (${String(hints)})`;
             throw errWithCode(
-                `The "hints" argument must be of type object. Received ${hints === null ? 'null' : typeof hints}`,
+                `The "hints" argument must be of type object. Received ${received}`,
                 'ERR_INVALID_ARG_TYPE'
             );
         }
@@ -3246,6 +3304,7 @@ export class ClientRequest extends OutgoingMessage {
     public method: string;
     public path: string;
     public host: string;
+    public protocol: string;
     private _res?: IncomingMessage;
     /**
      * node 的 `request.res`：已到达的响应对象。follow-redirects / axios 用它
@@ -3347,6 +3406,7 @@ export class ClientRequest extends OutgoingMessage {
         this.method = options.method || 'GET';
         this.path = options.path || '/';
         this.host = options.hostname || options.host || 'localhost';
+        this.protocol = options.protocol || 'http:';
 
         // 请求行的校验放在**构造期**（= http.request() 的调用点），对齐 Node。
         // 实测 Node v22：`http.request({ path: '/a b' })` 同步抛
@@ -3559,6 +3619,7 @@ export class ClientRequest extends OutgoingMessage {
      * （服务端 `res.setTimeout` 仍走基类，那边没有这条转发。）
      */
     public setTimeout(msecs: number, callback?: () => void): this {
+        validateTimeoutMsecs(msecs);
         const arm = (s: Socket) => {
             s.setTimeout(msecs);
             if (callback) this.once('timeout', callback);
