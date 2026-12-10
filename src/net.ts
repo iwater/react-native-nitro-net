@@ -96,6 +96,20 @@ function errWithCode(Ctor: any, code: string, message: string): Error {
     return err as Error;
 }
 
+function formatReceived(value: unknown): string {
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    const t = typeof value;
+    if (t === 'string') return `type string ('${value}')`;
+    if (t === 'number') return `type number (${value})`;
+    if (t === 'boolean') return `type boolean (${value})`;
+    if (t === 'bigint') return `type bigint (${value}n)`;
+    if (t === 'symbol') return `type symbol (${String(value)})`;
+    if (t === 'function') return `function ${(value as Function).name || ''}`.trim();
+    const ctor = (value as any).constructor?.name;
+    return `an instance of ${ctor || 'Object'}`;
+}
+
 function isIPv4(input: string): boolean {
     return isIP(input) === 4;
 }
@@ -146,7 +160,7 @@ function enrichSystemError<T extends Error>(error: T): T {
 // Global Configuration
 // -----------------------------------------------------------------------------
 
-let _autoSelectFamilyDefault = 4; // Node default is usually 4/6 independent, but we mock it.
+let _autoSelectFamilyDefault = true;
 let _isInitialized = false;
 
 
@@ -155,13 +169,16 @@ function debugLog(message: string | (() => string)) {
     loggerDebugLog('NET', message)
 }
 
-function getDefaultAutoSelectFamily(): number {
+function getDefaultAutoSelectFamily(): boolean {
     return _autoSelectFamilyDefault;
 }
 
-function setDefaultAutoSelectFamily(family: number): void {
-    if (family !== 4 && family !== 6) throw new Error('Family must be 4 or 6');
-    _autoSelectFamilyDefault = family;
+function setDefaultAutoSelectFamily(value: boolean): void {
+    if (typeof value !== 'boolean') {
+        throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+            `The "value" argument must be of type boolean. Received ${formatReceived(value)}`);
+    }
+    _autoSelectFamilyDefault = value;
 }
 
 /**
@@ -203,7 +220,7 @@ function getDefaultAutoSelectFamilyAttemptTimeout(): number {
 function setDefaultAutoSelectFamilyAttemptTimeout(value: number): void {
     if (typeof value !== 'number') {
         throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
-            `The "value" argument must be of type number. Received ${value === null ? 'null' : typeof value}`);
+            `The "value" argument must be of type number. Received ${formatReceived(value)}`);
     }
     if (!Number.isInteger(value)) {
         throw errWithCode(RangeError, 'ERR_OUT_OF_RANGE',
@@ -280,10 +297,59 @@ export class SocketAddress {
     readonly flowlabel: number;
 
     constructor(options: SocketAddressOptions = {}) {
-        this.address = options.address ?? (options.family === 'ipv6' ? '::' : '127.0.0.1');
-        this.family = options.family || (isIPv6(this.address) ? 'ipv6' : 'ipv4');
-        this.port = options.port ?? 0;
-        this.flowlabel = options.flowlabel ?? 0;
+        if (options === null || typeof options !== 'object') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "options" argument must be of type object. Received ${formatReceived(options)}`);
+        }
+        const optFamily = options.family;
+        if (optFamily !== undefined && optFamily !== 'ipv4' && optFamily !== 'ipv6') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_VALUE',
+                `The property 'options.family' is invalid. Received '${String(optFamily)}'`);
+        }
+        const addr = options.address ?? (optFamily === 'ipv6' ? '::' : '127.0.0.1');
+        if (typeof addr !== 'string') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "options.address" property must be of type string. Received ${formatReceived(addr)}`);
+        }
+        const ipVer = isIP(addr);
+        if (ipVer === 0 || (optFamily === 'ipv4' && ipVer !== 4) || (optFamily === 'ipv6' && ipVer !== 6)) {
+            throw errWithCode(Error, 'ERR_INVALID_ADDRESS', 'Invalid socket address');
+        }
+        const port = options.port ?? 0;
+        if (typeof port !== 'number') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "options.port" property must be of type number. Received ${formatReceived(port)}`);
+        }
+        if (!Number.isInteger(port) || port < 0 || port >= 65536) {
+            throw errWithCode(RangeError, 'ERR_SOCKET_BAD_PORT',
+                `options.port should be >= 0 and < 65536. Received ${formatReceived(port)}.`);
+        }
+        const flowlabel = options.flowlabel ?? 0;
+        if (typeof flowlabel !== 'number') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "options.flowlabel" property must be of type number. Received ${formatReceived(flowlabel)}`);
+        }
+        if (!Number.isInteger(flowlabel) || flowlabel < 0 || flowlabel > 4294967295) {
+            throw errWithCode(RangeError, 'ERR_OUT_OF_RANGE',
+                `The value of "options.flowlabel" is out of range. It must be >= 0 && <= 4294967295. Received ${flowlabel}`);
+        }
+        this.address = addr;
+        this.family = optFamily ?? (ipVer === 6 ? 'ipv6' : 'ipv4');
+        this.port = port;
+        this.flowlabel = flowlabel;
+    }
+
+    static isSocketAddress(value: unknown): value is SocketAddress {
+        return value instanceof SocketAddress;
+    }
+
+    toJSON(): { address: string | null; family: string | null; flowlabel: number | null; port: number | null } {
+        return {
+            address: this.address ?? null,
+            family: this.family ?? null,
+            flowlabel: this.flowlabel ?? null,
+            port: this.port ?? null,
+        };
     }
 
     /**
@@ -348,33 +414,80 @@ export interface BlockListRule {
 export class BlockList {
     private _rules: Array<{ type: 'address' | 'range' | 'subnet', data: any }> = [];
 
+    private _validateAddress(address: unknown, argName: string, family?: unknown): 'ipv4' | 'ipv6' {
+        if (typeof address !== 'string') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "${argName}" argument must be of type string. Received ${formatReceived(address)}`);
+        }
+        if (family !== undefined && family !== 'ipv4' && family !== 'ipv6') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_VALUE',
+                `The property 'options.family' is invalid. Received '${String(family)}'`);
+        }
+        const ipVer = isIP(address);
+        if (ipVer === 0 || (family === 'ipv4' && ipVer !== 4) || (family === 'ipv6' && ipVer !== 6)) {
+            throw errWithCode(Error, 'ERR_INVALID_ADDRESS', 'Invalid socket address');
+        }
+        return ipVer === 6 ? 'ipv6' : 'ipv4';
+    }
+
     /** Returns an array of rules added to the blocklist. */
-    get rules(): BlockListRule[] {
+    get rules(): string[] {
         return this._rules.map(r => {
+            const fam = r.data.family === 'ipv6' ? 'IPv6' : 'IPv4';
             if (r.type === 'address') {
-                return { type: 'address' as const, address: r.data.address, family: r.data.family };
+                return `Address: ${fam} ${r.data.address}`;
             } else if (r.type === 'range') {
-                return { type: 'range' as const, start: r.data.start, end: r.data.end, family: r.data.family };
+                return `Range: ${fam} ${r.data.start}-${r.data.end}`;
             } else {
-                return { type: 'subnet' as const, address: r.data.net, prefix: r.data.prefix, family: r.data.family };
+                return `Subnet: ${fam} ${r.data.net}/${r.data.prefix}`;
             }
         });
     }
 
     addAddress(address: string, family?: 'ipv4' | 'ipv6'): void {
-        this._rules.push({ type: 'address', data: { address, family: family || (isIPv6(address) ? 'ipv6' : 'ipv4') } });
+        const resolvedFamily = this._validateAddress(address, 'address', family);
+        this._rules.push({ type: 'address', data: { address, family: resolvedFamily } });
     }
 
     addRange(start: string, end: string, family?: 'ipv4' | 'ipv6'): void {
-        this._rules.push({ type: 'range', data: { start, end, family: family || (isIPv6(start) ? 'ipv6' : 'ipv4') } });
+        const startFamily = this._validateAddress(start, 'start', family);
+        const endFamily = this._validateAddress(end, 'end', family);
+        if (startFamily !== endFamily) {
+            throw errWithCode(Error, 'ERR_INVALID_ADDRESS', 'Invalid socket address');
+        }
+        if (startFamily === 'ipv4' && ipv4ToLong(start) > ipv4ToLong(end)) {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_VALUE',
+                `The argument 'start' must come before end. Received SocketAddress { address: '${start}', port: 0, family: 'ipv4', flowlabel: 0 }`);
+        }
+        this._rules.push({ type: 'range', data: { start, end, family: startFamily } });
     }
 
     addSubnet(net: string, prefix: number, family?: 'ipv4' | 'ipv6'): void {
-        this._rules.push({ type: 'subnet', data: { net, prefix, family: family || (isIPv6(net) ? 'ipv6' : 'ipv4') } });
+        const resolvedFamily = this._validateAddress(net, 'net', family);
+        if (typeof prefix !== 'number') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "prefix" argument must be of type number. Received ${formatReceived(prefix)}`);
+        }
+        const maxPrefix = resolvedFamily === 'ipv6' ? 128 : 32;
+        if (!Number.isInteger(prefix) || prefix < 0 || prefix > maxPrefix) {
+            throw errWithCode(RangeError, 'ERR_OUT_OF_RANGE',
+                `The value of "prefix" is out of range. It must be >= 0 && <= ${maxPrefix}. Received ${prefix}`);
+        }
+        this._rules.push({ type: 'subnet', data: { net, prefix, family: resolvedFamily } });
     }
 
     check(address: string, family?: 'ipv4' | 'ipv6'): boolean {
-        const addrFamily = family || (isIPv6(address) ? 'ipv6' : 'ipv4');
+        if (typeof address !== 'string') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "address" argument must be of type string. Received ${formatReceived(address)}`);
+        }
+        if (family !== undefined && family !== 'ipv4' && family !== 'ipv6') {
+            return false;
+        }
+        const ipVer = isIP(address);
+        if (ipVer === 0) return false;
+        const addrFamily = ipVer === 6 ? 'ipv6' : 'ipv4';
+        if (family && family !== addrFamily) return false;
         const addrNum = addrFamily === 'ipv4' ? ipv4ToLong(address) : null;
 
         for (const rule of this._rules) {
@@ -399,7 +512,15 @@ export class BlockList {
      * Serializes the BlockList to a JSON-compatible format.
      */
     toJSON(): BlockListRule[] {
-        return this.rules;
+        return this._rules.map(r => {
+            if (r.type === 'address') {
+                return { type: 'address' as const, address: r.data.address, family: r.data.family };
+            } else if (r.type === 'range') {
+                return { type: 'range' as const, start: r.data.start, end: r.data.end, family: r.data.family };
+            } else {
+                return { type: 'subnet' as const, address: r.data.net, prefix: r.data.prefix, family: r.data.family };
+            }
+        });
     }
 
     /**
@@ -1031,6 +1152,14 @@ export class Socket extends Duplex {
         return super.destroy(reason);
     }
 
+    destroySoon(): void {
+        if (this.writable) {
+            this.end();
+        } else {
+            this.destroy();
+        }
+    }
+
     _destroy(err: Error | null, callback: (error: Error | null) => void) {
         debugLog(`Socket (localPort: ${this.localPort}) ._destroy() called`);
         // #82：已被就地升级收编 ⇒ 连接归 TLS socket 所有，销毁转交（node 同行为）。
@@ -1321,15 +1450,18 @@ export class Server extends EventEmitter {
 
     constructor(options?: any, connectionListener?: (socket: Socket) => void) {
         super();
-        ensureInitialized();
-        this._driver = Driver.createServer();
-
         if (typeof options === 'function') {
             connectionListener = options;
             options = {};
+        } else if (options !== undefined && options !== null && typeof options !== 'object') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "options" argument must be of type object. Received ${formatReceived(options)}`);
         }
 
-        if (connectionListener) {
+        ensureInitialized();
+        this._driver = Driver.createServer();
+
+        if (typeof connectionListener === 'function') {
             this.on('connection', connectionListener);
         }
 
@@ -1615,10 +1747,17 @@ export class Server extends EventEmitter {
      * 自己监听各连接的 `'close'`，或先 `closeAllConnections()`。
      */
     close(callback?: (err?: Error) => void): this {
+        const wasListening = this.listening;
         // node：`_handle = null` 同步发生 ⇒ listening 立刻 false、可立刻重听。
         this._closeRequested = true;
         this._driver.close();
-        if (callback) this.once('close', callback);
+        if (!wasListening) {
+            if (typeof callback === 'function') {
+                nextTick(() => callback(errWithCode(Error, 'ERR_SERVER_NOT_RUNNING', 'Server is not running.')));
+            }
+            return this;
+        }
+        if (typeof callback === 'function') this.once('close', callback);
         return this;
     }
 
