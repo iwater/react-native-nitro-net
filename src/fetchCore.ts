@@ -148,20 +148,20 @@ function parseRequestUrl(input: string): { protocol: string; hostname: string; p
 // RFC 7230 HTTP token characters
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
-function validateHeaderName(name: string): string {
+function validateHeaderName(name: string, method = 'append'): string {
   const str = String(name);
   if (!HEADER_NAME_RE.test(str)) {
-    throw new TypeError(`Invalid header name: ${JSON.stringify(str)}`);
+    throw new TypeError(`Headers.${method}: ${JSON.stringify(str)} is an invalid header name.`);
   }
   return str.toLowerCase();
 }
 
-function normalizeHeaderValue(value: unknown): string {
+function normalizeHeaderValue(value: unknown, method = 'append'): string {
   const str = String(value);
   for (let i = 0; i < str.length; i++) {
     const code = str.charCodeAt(i);
     if (code === 0x00 || code === 0x0a || code === 0x0d) {
-      throw new TypeError(`Invalid header value: contains forbidden characters`);
+      throw new TypeError(`Headers.${method}: ${JSON.stringify(str)} is an invalid header value.`);
     }
   }
   // Trim leading/trailing HTTP whitespace (SP / HTAB)
@@ -258,7 +258,7 @@ export class FetchHeaders {
   get(name: string): string | null {
     if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     if (arguments.length < 1) throw new TypeError('Headers.get: 1 argument required, but 0 found.');
-    const key = validateHeaderName(name);
+    const key = validateHeaderName(name, 'get');
     if (key === 'set-cookie') {
       return this._setCookies.length > 0 ? this._setCookies.join(', ') : null;
     }
@@ -269,8 +269,8 @@ export class FetchHeaders {
   set(name: string, value: string): void {
     if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     if (arguments.length < 2) throw new TypeError(`Headers.set: 2 arguments required, but ${arguments.length} found.`);
-    const key = validateHeaderName(name);
-    const val = normalizeHeaderValue(value);
+    const key = validateHeaderName(name, 'set');
+    const val = normalizeHeaderValue(value, 'set');
     if (key === 'set-cookie') {
       this._setCookies = [val];
       return;
@@ -281,8 +281,8 @@ export class FetchHeaders {
   append(name: string, value: string): void {
     if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     if (arguments.length < 2) throw new TypeError(`Headers.append: 2 arguments required, but ${arguments.length} found.`);
-    const key = validateHeaderName(name);
-    const val = normalizeHeaderValue(value);
+    const key = validateHeaderName(name, 'append');
+    const val = normalizeHeaderValue(value, 'append');
     if (key === 'set-cookie') {
       this._setCookies.push(val);
       return;
@@ -294,7 +294,7 @@ export class FetchHeaders {
   delete(name: string): void {
     if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     if (arguments.length < 1) throw new TypeError('Headers.delete: 1 argument required, but 0 found.');
-    const key = validateHeaderName(name);
+    const key = validateHeaderName(name, 'delete');
     if (key === 'set-cookie') {
       this._setCookies = [];
       return;
@@ -305,7 +305,7 @@ export class FetchHeaders {
   has(name: string): boolean {
     if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     if (arguments.length < 1) throw new TypeError('Headers.has: 1 argument required, but 0 found.');
-    const key = validateHeaderName(name);
+    const key = validateHeaderName(name, 'has');
     if (key === 'set-cookie') {
       return this._setCookies.length > 0;
     }
@@ -350,7 +350,7 @@ export class FetchHeaders {
     return out;
   }
 
-  forEach(callback: (value: string, name: string, headers: FetchHeaders) => void, thisArg?: any): void {
+  forEach(callback: (value: string, name: string, headers: FetchHeaders) => void, thisArg: any = undefined): void {
     if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     if (typeof callback !== 'function') throw new TypeError('Headers.forEach: callback must be a function');
     for (const [k, v] of this._sortedPairs()) {
