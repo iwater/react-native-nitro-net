@@ -567,13 +567,13 @@ export class ReadableByteStreamController {
         }
       }
       const outView = cloneViewWithLength(view, filled);
+      resolve({ value: outView, done: false });
       if (this._closeRequested && this._queue.length === 0) {
         this._clearAlgorithms();
         this._stream._close();
       } else {
         this._callPullIfNeeded();
       }
-      resolve({ value: outView, done: false });
       return;
     }
     this._pendingPullIntos.push({ view, resolve, reject, autoAllocated: false });
