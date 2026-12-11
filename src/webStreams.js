@@ -75,6 +75,26 @@ function validateAndNormalizeSize(size, hasSizeAlgorithm) {
  * @param {any} value
  * @returns {boolean}
  */
+const kInternal = Symbol('kWebStreamsInternal');
+
+function makeCodedTypeError(code, msg) {
+  const err = new TypeError(msg);
+  err.code = code;
+  return err;
+}
+
+function assertReceiver(self, Ctor) {
+  if (!(self instanceof Ctor)) {
+    throw makeCodedTypeError('ERR_INVALID_THIS', 'Illegal invocation');
+  }
+}
+
+function assertDictionaryArg(val, name) {
+  if (val !== undefined && (val === null || (typeof val !== 'object' && typeof val !== 'function'))) {
+    throw makeCodedTypeError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be an object`);
+  }
+}
+
 export function isReadableStreamLike(value) {
   return Boolean(
     value &&
@@ -113,7 +133,7 @@ export class ByteLengthQueuingStrategy {
 
   /** @param {ArrayBufferView | ArrayBuffer | { byteLength?: number }} chunk */
   size(chunk) {
-    return chunk ? chunk.byteLength : undefined;
+    return chunk.byteLength;
   }
 }
 Object.defineProperty(ByteLengthQueuingStrategy.prototype, Symbol.toStringTag, {
@@ -127,7 +147,10 @@ Object.defineProperty(ByteLengthQueuingStrategy.prototype, Symbol.toStringTag, {
 
 export class ReadableStreamDefaultController {
   /** @param {ReadableStream<any>} stream */
-  constructor(stream) {
+  constructor(stream, token) {
+    if (token !== kInternal) {
+      throw new TypeError('Illegal constructor');
+    }
     this._stream = stream;
     this._queue = [];
     this._queueTotalSize = 0;
@@ -143,6 +166,7 @@ export class ReadableStreamDefaultController {
 
   /** @returns {number | null} */
   get desiredSize() {
+    assertReceiver(this, ReadableStreamDefaultController);
     const state = this._stream._state;
     if (state === 'errored') return null;
     if (state === 'closed') return 0;
@@ -150,8 +174,9 @@ export class ReadableStreamDefaultController {
   }
 
   close() {
+    assertReceiver(this, ReadableStreamDefaultController);
     if (!this._canCloseOrEnqueue()) {
-      throw new TypeError('Cannot close a ReadableStream that is already closed or errored');
+      throw makeCodedTypeError('ERR_INVALID_STATE', 'Cannot close a ReadableStream that is already closed or errored');
     }
     this._closeRequested = true;
     if (this._queue.length === 0) {
@@ -162,8 +187,9 @@ export class ReadableStreamDefaultController {
 
   /** @param {any} chunk */
   enqueue(chunk) {
+    assertReceiver(this, ReadableStreamDefaultController);
     if (!this._canCloseOrEnqueue()) {
-      throw new TypeError('Cannot enqueue into a ReadableStream that is already closed or errored');
+      throw makeCodedTypeError('ERR_INVALID_STATE', 'Cannot enqueue into a ReadableStream that is already closed or errored');
     }
     if (this._stream._hasWaitingReadRequest()) {
       this._stream._fulfillReadRequest(chunk, false);
@@ -184,7 +210,8 @@ export class ReadableStreamDefaultController {
   }
 
   /** @param {any} e */
-  error(e) {
+  error(e = undefined) {
+    assertReceiver(this, ReadableStreamDefaultController);
     if (this._stream._state !== 'readable') return;
     this._queue = [];
     this._queueTotalSize = 0;
@@ -272,10 +299,10 @@ export class ReadableStreamDefaultReader {
   /** @param {ReadableStream<any>} stream */
   constructor(stream) {
     if (!(stream instanceof ReadableStream)) {
-      throw new TypeError('ReadableStreamDefaultReader requires a ReadableStream');
+      throw makeCodedTypeError('ERR_INVALID_ARG_TYPE', 'ReadableStreamDefaultReader requires a ReadableStream');
     }
     if (stream.locked) {
-      throw new TypeError('ReadableStream is locked');
+      throw makeCodedTypeError('ERR_INVALID_STATE', 'ReadableStream is locked');
     }
     this._stream = stream;
     this._readRequests = [];
@@ -291,13 +318,15 @@ export class ReadableStreamDefaultReader {
 
   /** @returns {Promise<void>} */
   get closed() {
+    assertReceiver(this, ReadableStreamDefaultReader);
     return this._closedDeferred.promise;
   }
 
   /** @returns {Promise<{ value: any, done: boolean }>} */
   read() {
+    assertReceiver(this, ReadableStreamDefaultReader);
     if (!this._stream) {
-      return Promise.reject(new TypeError('Reader has been released'));
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'Reader has been released'));
     }
     this._stream._disturbed = true;
     if (this._stream._state === 'closed') {
@@ -316,14 +345,16 @@ export class ReadableStreamDefaultReader {
   }
 
   /** @param {any} [reason] */
-  cancel(reason) {
+  cancel(reason = undefined) {
+    assertReceiver(this, ReadableStreamDefaultReader);
     if (!this._stream) {
-      return Promise.reject(new TypeError('Reader has been released'));
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'Reader has been released'));
     }
     return this._stream._cancel(reason);
   }
 
   releaseLock() {
+    assertReceiver(this, ReadableStreamDefaultReader);
     if (!this._stream) return;
     if (this._readRequests.length > 0) {
       const pending = this._readRequests.splice(0);
@@ -415,12 +446,14 @@ export class ReadableStream {
    * @param {QueuingStrategy<R>} [strategy]
    */
   constructor(underlyingSource = {}, strategy = {}) {
+    assertDictionaryArg(underlyingSource, 'underlyingSource');
+    assertDictionaryArg(strategy, 'strategy');
     this._state = 'readable';
     this._storedError = undefined;
     this._reader = undefined;
     this._disturbed = false;
 
-    const controller = new ReadableStreamDefaultController(this);
+    const controller = new ReadableStreamDefaultController(this, kInternal);
     this._controller = controller;
     controller._strategySizeAlgorithm = extractSizeAlgorithm(strategy);
     controller._strategyHWM = extractHighWaterMark(strategy, 1);
@@ -451,26 +484,30 @@ export class ReadableStream {
   }
 
   get locked() {
+    assertReceiver(this, ReadableStream);
     return this._reader !== undefined;
   }
 
   /** @returns {ReadableStreamDefaultReader<R>} */
   getReader() {
+    assertReceiver(this, ReadableStream);
     return new ReadableStreamDefaultReader(this);
   }
 
   /** @param {any} [reason] */
-  cancel(reason) {
+  cancel(reason = undefined) {
+    assertReceiver(this, ReadableStream);
     if (this.locked) {
-      return Promise.reject(new TypeError('Cannot cancel a locked ReadableStream'));
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'Cannot cancel a locked ReadableStream'));
     }
     return this._cancel(reason);
   }
 
   /** @returns {[ReadableStream<R>, ReadableStream<R>]} */
   tee() {
+    assertReceiver(this, ReadableStream);
     if (this.locked) {
-      throw new TypeError('Cannot tee a locked ReadableStream');
+      throw makeCodedTypeError('ERR_INVALID_STATE', 'Cannot tee a locked ReadableStream');
     }
     const reader = this.getReader();
     let reading = false;
@@ -693,9 +730,10 @@ export class ReadableStream {
    * @param {{ preventClose?: boolean, preventAbort?: boolean, preventCancel?: boolean, signal?: AbortSignal }} [options]
    * @returns {ReadableStream<T>}
    */
-  pipeThrough(transform, options) {
+  pipeThrough(transform, options = {}) {
+    assertReceiver(this, ReadableStream);
     if (!transform || !transform.writable || !transform.readable) {
-      throw new TypeError('pipeThrough requires a { writable, readable } pair');
+      throw makeCodedTypeError('ERR_INVALID_ARG_TYPE', 'pipeThrough requires a { writable, readable } pair');
     }
     this.pipeTo(transform.writable, options).catch(() => {});
     return transform.readable;
@@ -706,6 +744,7 @@ export class ReadableStream {
    * @returns {AsyncIterableIterator<R>}
    */
   values(options = {}) {
+    assertReceiver(this, ReadableStream);
     const reader = this.getReader();
     const iter = Object.create(ReadableAsyncIteratorProto);
     iter[kState] = {
@@ -715,10 +754,6 @@ export class ReadableStream {
       pending: null,
     };
     return iter;
-  }
-
-  [Symbol.asyncIterator]() {
-    return this.values();
   }
 
   /**
@@ -803,6 +838,11 @@ export class ReadableStream {
     return this._controller._cancelSteps(reason).then(() => undefined);
   }
 }
+Object.defineProperty(ReadableStream.prototype, Symbol.asyncIterator, {
+  value: ReadableStream.prototype.values,
+  writable: true,
+  configurable: true,
+});
 Object.defineProperty(ReadableStream.prototype, Symbol.toStringTag, {
   value: 'ReadableStream',
   configurable: true,
@@ -814,7 +854,10 @@ Object.defineProperty(ReadableStream.prototype, Symbol.toStringTag, {
 
 export class WritableStreamDefaultController {
   /** @param {WritableStream<any>} stream */
-  constructor(stream) {
+  constructor(stream, token) {
+    if (token !== kInternal) {
+      throw new TypeError('Illegal constructor');
+    }
     this._stream = stream;
     this._queue = [];
     this._queueTotalSize = 0;
@@ -830,7 +873,8 @@ export class WritableStreamDefaultController {
   }
 
   /** @param {any} [e] */
-  error(e) {
+  error(e = undefined) {
+    assertReceiver(this, WritableStreamDefaultController);
     const state = this._stream._state;
     if (state !== 'writable') return;
     this._stream._startErroring(e);
@@ -953,10 +997,10 @@ export class WritableStreamDefaultWriter {
   /** @param {WritableStream<any>} stream */
   constructor(stream) {
     if (!(stream instanceof WritableStream)) {
-      throw new TypeError('WritableStreamDefaultWriter requires a WritableStream');
+      throw makeCodedTypeError('ERR_INVALID_ARG_TYPE', 'WritableStreamDefaultWriter requires a WritableStream');
     }
     if (stream.locked) {
-      throw new TypeError('WritableStream is locked');
+      throw makeCodedTypeError('ERR_INVALID_STATE', 'WritableStream is locked');
     }
     this._stream = stream;
     stream._writer = this;
@@ -981,38 +1025,43 @@ export class WritableStreamDefaultWriter {
   }
 
   get closed() {
+    assertReceiver(this, WritableStreamDefaultWriter);
     return this._closedDeferred.promise;
   }
 
   get desiredSize() {
+    assertReceiver(this, WritableStreamDefaultWriter);
     if (!this._stream) {
-      throw new TypeError('Writer has been released');
+      throw makeCodedTypeError('ERR_INVALID_STATE', 'Writer has been released');
     }
     return this._stream._controller._getDesiredSize();
   }
 
   get ready() {
+    assertReceiver(this, WritableStreamDefaultWriter);
     return this._readyDeferred.promise;
   }
 
   /** @param {any} [reason] */
-  abort(reason) {
+  abort(reason = undefined) {
+    assertReceiver(this, WritableStreamDefaultWriter);
     if (!this._stream) {
-      return Promise.reject(new TypeError('Writer has been released'));
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'Writer has been released'));
     }
     return this._stream._abort(reason);
   }
 
   close() {
+    assertReceiver(this, WritableStreamDefaultWriter);
     if (!this._stream) {
-      return Promise.reject(new TypeError('Writer has been released'));
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'Writer has been released'));
     }
     const state = this._stream._state;
     if (state === 'closed' || state === 'errored') {
-      return Promise.reject(new TypeError('WritableStream is closed or errored'));
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'WritableStream is closed or errored'));
     }
     if (this._stream._closeQueuedOrInFlight()) {
-      return Promise.reject(new TypeError('WritableStream is already closing'));
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'WritableStream is already closing'));
     }
     const d = createDeferred();
     this._stream._controller._enqueueClose(d);
@@ -1020,6 +1069,7 @@ export class WritableStreamDefaultWriter {
   }
 
   releaseLock() {
+    assertReceiver(this, WritableStreamDefaultWriter);
     if (!this._stream) return;
     const err = new TypeError('Writer lock released');
     if (this._stream._state === 'writable' && this._stream._backpressure) {
@@ -1033,16 +1083,17 @@ export class WritableStreamDefaultWriter {
   }
 
   /** @param {any} chunk */
-  write(chunk) {
+  write(chunk = undefined) {
+    assertReceiver(this, WritableStreamDefaultWriter);
     if (!this._stream) {
-      return Promise.reject(new TypeError('Writer has been released'));
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'Writer has been released'));
     }
     const state = this._stream._state;
     if (state === 'errored' || state === 'erroring') {
       return Promise.reject(this._stream._storedError);
     }
     if (state === 'closed' || this._stream._closeQueuedOrInFlight()) {
-      return Promise.reject(new TypeError('WritableStream is closed or closing'));
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'WritableStream is closed or closing'));
     }
     const d = createDeferred();
     this._stream._controller._enqueueWrite(chunk, d);
@@ -1063,13 +1114,15 @@ export class WritableStream {
    * @param {QueuingStrategy<W>} [strategy]
    */
   constructor(underlyingSink = {}, strategy = {}) {
+    assertDictionaryArg(underlyingSink, 'underlyingSink');
+    assertDictionaryArg(strategy, 'strategy');
     this._state = 'writable';
     this._storedError = undefined;
     this._writer = undefined;
     this._backpressure = false;
     this._pendingAbortRequest = undefined;
 
-    const controller = new WritableStreamDefaultController(this);
+    const controller = new WritableStreamDefaultController(this, kInternal);
     this._controller = controller;
     controller._strategySizeAlgorithm = extractSizeAlgorithm(strategy);
     controller._strategyHWM = extractHighWaterMark(strategy, 1);
@@ -1107,23 +1160,29 @@ export class WritableStream {
   }
 
   get locked() {
+    assertReceiver(this, WritableStream);
     return this._writer !== undefined;
   }
 
   /** @param {any} [reason] */
-  abort(reason) {
+  abort(reason = undefined) {
+    assertReceiver(this, WritableStream);
     if (this.locked) {
-      return Promise.reject(new TypeError('Cannot abort a locked WritableStream'));
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'Cannot abort a locked WritableStream'));
     }
     return this._abort(reason);
   }
 
   close() {
+    assertReceiver(this, WritableStream);
     if (this.locked) {
-      return Promise.reject(new TypeError('Cannot close a locked WritableStream'));
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'Cannot close a locked WritableStream'));
+    }
+    if (this._state === 'closed' || this._state === 'errored') {
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'WritableStream is closed or errored'));
     }
     if (this._closeQueuedOrInFlight()) {
-      return Promise.reject(new TypeError('WritableStream is already closing'));
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'WritableStream is already closing'));
     }
     const writer = this.getWriter();
     const p = writer.close();
@@ -1133,6 +1192,7 @@ export class WritableStream {
 
   /** @returns {WritableStreamDefaultWriter<W>} */
   getWriter() {
+    assertReceiver(this, WritableStream);
     return new WritableStreamDefaultWriter(this);
   }
 
@@ -1245,16 +1305,21 @@ Object.defineProperty(WritableStream.prototype, Symbol.toStringTag, {
 
 export class TransformStreamDefaultController {
   /** @param {TransformStream<any, any>} stream */
-  constructor(stream) {
+  constructor(stream, token) {
+    if (token !== kInternal) {
+      throw new TypeError('Illegal constructor');
+    }
     this._stream = stream;
   }
 
   get desiredSize() {
+    assertReceiver(this, TransformStreamDefaultController);
     return this._stream._readable._controller.desiredSize;
   }
 
   /** @param {any} chunk */
-  enqueue(chunk) {
+  enqueue(chunk = undefined) {
+    assertReceiver(this, TransformStreamDefaultController);
     try {
       this._stream._readable._controller.enqueue(chunk);
     } catch (err) {
@@ -1264,12 +1329,14 @@ export class TransformStreamDefaultController {
   }
 
   /** @param {any} [reason] */
-  error(reason) {
+  error(reason = undefined) {
+    assertReceiver(this, TransformStreamDefaultController);
     this._stream._readable._controller.error(reason);
     this._stream._writable._controller.error(reason);
   }
 
   terminate() {
+    assertReceiver(this, TransformStreamDefaultController);
     this._stream._readable._controller.close();
     this._stream._writable._controller.error(new TypeError('TransformStream terminated'));
   }
@@ -1289,8 +1356,11 @@ export class TransformStream {
    * @param {QueuingStrategy<O>} [readableStrategy]
    */
   constructor(transformer = {}, writableStrategy = {}, readableStrategy = {}) {
+    assertDictionaryArg(transformer, 'transformer');
+    assertDictionaryArg(writableStrategy, 'writableStrategy');
+    assertDictionaryArg(readableStrategy, 'readableStrategy');
     const t = transformer || {};
-    const controller = new TransformStreamDefaultController(this);
+    const controller = new TransformStreamDefaultController(this, kInternal);
     this._controller = controller;
 
     let startDeferred;
@@ -1344,11 +1414,13 @@ export class TransformStream {
 
   /** @returns {ReadableStream<O>} */
   get readable() {
+    assertReceiver(this, TransformStream);
     return this._readable;
   }
 
   /** @returns {WritableStream<I>} */
   get writable() {
+    assertReceiver(this, TransformStream);
     return this._writable;
   }
 }

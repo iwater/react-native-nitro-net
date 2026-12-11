@@ -22,8 +22,13 @@ import {
 } from './fetch'
 import {
     ReadableStream,
+    ReadableStreamDefaultController,
+    ReadableStreamDefaultReader,
     WritableStream,
+    WritableStreamDefaultController,
+    WritableStreamDefaultWriter,
     TransformStream,
+    TransformStreamDefaultController,
     ByteLengthQueuingStrategy,
     CountQueuingStrategy,
 } from './webStreams.js'
@@ -61,8 +66,13 @@ export {
     Blob,
     File,
     ReadableStream,
+    ReadableStreamDefaultController,
+    ReadableStreamDefaultReader,
     WritableStream,
+    WritableStreamDefaultController,
+    WritableStreamDefaultWriter,
     TransformStream,
+    TransformStreamDefaultController,
     ByteLengthQueuingStrategy,
     CountQueuingStrategy,
     setZlibProvider,
@@ -105,8 +115,13 @@ type NitroNet = typeof net & {
     Blob: typeof Blob;
     File: typeof File;
     ReadableStream: typeof ReadableStream;
+    ReadableStreamDefaultController: typeof ReadableStreamDefaultController;
+    ReadableStreamDefaultReader: typeof ReadableStreamDefaultReader;
     WritableStream: typeof WritableStream;
+    WritableStreamDefaultController: typeof WritableStreamDefaultController;
+    WritableStreamDefaultWriter: typeof WritableStreamDefaultWriter;
     TransformStream: typeof TransformStream;
+    TransformStreamDefaultController: typeof TransformStreamDefaultController;
     ByteLengthQueuingStrategy: typeof ByteLengthQueuingStrategy;
     CountQueuingStrategy: typeof CountQueuingStrategy;
     configure: typeof configure;
@@ -138,8 +153,13 @@ const nitroNet: NitroNet = {
     Blob,
     File,
     ReadableStream,
+    ReadableStreamDefaultController,
+    ReadableStreamDefaultReader,
     WritableStream,
+    WritableStreamDefaultController,
+    WritableStreamDefaultWriter,
     TransformStream,
+    TransformStreamDefaultController,
     ByteLengthQueuingStrategy,
     CountQueuingStrategy,
     configure,
