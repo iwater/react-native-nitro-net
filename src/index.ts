@@ -24,6 +24,9 @@ import {
     ReadableStream,
     ReadableStreamDefaultController,
     ReadableStreamDefaultReader,
+    ReadableByteStreamController,
+    ReadableStreamBYOBReader,
+    ReadableStreamBYOBRequest,
     WritableStream,
     WritableStreamDefaultController,
     WritableStreamDefaultWriter,
@@ -72,6 +75,9 @@ export {
     ReadableStream,
     ReadableStreamDefaultController,
     ReadableStreamDefaultReader,
+    ReadableByteStreamController,
+    ReadableStreamBYOBReader,
+    ReadableStreamBYOBRequest,
     WritableStream,
     WritableStreamDefaultController,
     WritableStreamDefaultWriter,
@@ -125,6 +131,9 @@ type NitroNet = typeof net & {
     ReadableStream: typeof ReadableStream;
     ReadableStreamDefaultController: typeof ReadableStreamDefaultController;
     ReadableStreamDefaultReader: typeof ReadableStreamDefaultReader;
+    ReadableByteStreamController: typeof ReadableByteStreamController;
+    ReadableStreamBYOBReader: typeof ReadableStreamBYOBReader;
+    ReadableStreamBYOBRequest: typeof ReadableStreamBYOBRequest;
     WritableStream: typeof WritableStream;
     WritableStreamDefaultController: typeof WritableStreamDefaultController;
     WritableStreamDefaultWriter: typeof WritableStreamDefaultWriter;
@@ -167,6 +176,9 @@ const nitroNet: NitroNet = {
     ReadableStream,
     ReadableStreamDefaultController,
     ReadableStreamDefaultReader,
+    ReadableByteStreamController,
+    ReadableStreamBYOBReader,
+    ReadableStreamBYOBRequest,
     WritableStream,
     WritableStreamDefaultController,
     WritableStreamDefaultWriter,

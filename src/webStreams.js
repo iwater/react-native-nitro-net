@@ -8,7 +8,7 @@ const kState = Symbol('webStreamsAsyncIteratorState');
 
 function markHandled(promise) {
   if (promise && typeof promise.catch === 'function') {
-    promise.catch(() => {});
+    promise.catch(() => { });
   }
   return promise;
 }
@@ -26,7 +26,7 @@ function createDeferred() {
 
 function resolveAsyncIteratorPrototype() {
   try {
-    const genFn = async function* () {};
+    const genFn = async function* () { };
     const iter = genFn();
     if (iter && typeof iter.return === 'function') {
       void iter.return(undefined);
@@ -105,9 +105,9 @@ function assertOptionalFn(obj, key, code) {
 export function isReadableStreamLike(value) {
   return Boolean(
     value &&
-      typeof value === 'object' &&
-      typeof value.getReader === 'function' &&
-      typeof value.cancel === 'function'
+    typeof value === 'object' &&
+    typeof value.getReader === 'function' &&
+    typeof value.cancel === 'function'
   );
 }
 
@@ -303,6 +303,436 @@ Object.defineProperty(ReadableStreamDefaultController.prototype, Symbol.toString
   configurable: true,
 });
 
+function cloneViewWithLength(view, byteLength) {
+  if (view instanceof DataView) {
+    return new DataView(view.buffer, view.byteOffset, byteLength);
+  }
+  const Ctor = /** @type {any} */ (view.constructor);
+  const bpe = view.BYTES_PER_ELEMENT || 1;
+  return new Ctor(view.buffer, view.byteOffset, Math.floor(byteLength / bpe));
+}
+
+export class ReadableStreamBYOBRequest {
+  constructor(...args) {
+    const [controller, view, token] = args;
+    if (token !== kInternal) {
+      throw makeCodedTypeError('ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
+    }
+    this._controller = controller;
+    this._view = view;
+  }
+
+  get view() {
+    assertReceiver(this, ReadableStreamBYOBRequest);
+    return this._view;
+  }
+
+  respond(bytesWritten) {
+    assertReceiver(this, ReadableStreamBYOBRequest);
+    if (!this._controller || !this._view) {
+      throw makeCodedTypeError('ERR_INVALID_STATE', 'BYOB request has been invalidated');
+    }
+    const n = Number(bytesWritten);
+    if (!Number.isFinite(n) || n > this._view.byteLength) {
+      throw new RangeError('bytesWritten is out of range');
+    }
+    const written = n < 0 ? 0 : Math.floor(n);
+    const controller = this._controller;
+    const view = this._view;
+    this._controller = undefined;
+    this._view = null;
+    if (controller._pendingBYOBRequest === this) {
+      controller._pendingBYOBRequest = undefined;
+    }
+    controller._respondInternal(view, written);
+  }
+
+  respondWithNewView(view) {
+    assertReceiver(this, ReadableStreamBYOBRequest);
+    if (!this._controller || !this._view) {
+      throw makeCodedTypeError('ERR_INVALID_STATE', 'BYOB request has been invalidated');
+    }
+    if (!ArrayBuffer.isView(view)) {
+      throw makeCodedTypeError('ERR_INVALID_ARG_TYPE', 'The "view" argument must be an ArrayBufferView');
+    }
+    if (
+      view.buffer !== this._view.buffer ||
+      view.byteOffset !== this._view.byteOffset ||
+      view.byteLength > this._view.byteLength
+    ) {
+      throw new RangeError('The new view does not match the original BYOB request view');
+    }
+    const controller = this._controller;
+    this._controller = undefined;
+    this._view = null;
+    if (controller._pendingBYOBRequest === this) {
+      controller._pendingBYOBRequest = undefined;
+    }
+    controller._respondWithNewViewInternal(view);
+  }
+}
+Object.defineProperty(ReadableStreamBYOBRequest.prototype, Symbol.toStringTag, {
+  value: 'ReadableStreamBYOBRequest',
+  configurable: true,
+});
+
+export class ReadableByteStreamController {
+  constructor(...args) {
+    const [stream, token] = args;
+    if (token !== kInternal) {
+      throw makeCodedTypeError('ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
+    }
+    this._stream = stream;
+    this._queue = [];
+    this._queueTotalSize = 0;
+    this._started = false;
+    this._closeRequested = false;
+    this._pullAgain = false;
+    this._pulling = false;
+    this._strategyHWM = 0;
+    this._autoAllocateChunkSize = undefined;
+    this._pendingPullIntos = [];
+    this._pendingBYOBRequest = undefined;
+    this._pullAlgorithm = () => Promise.resolve();
+    this._cancelAlgorithm = () => Promise.resolve();
+  }
+
+  get byobRequest() {
+    assertReceiver(this, ReadableByteStreamController);
+    if (this._pendingBYOBRequest) {
+      return this._pendingBYOBRequest;
+    }
+    if (this._pendingPullIntos.length > 0) {
+      const first = this._pendingPullIntos[0];
+      this._pendingBYOBRequest = new ReadableStreamBYOBRequest(this, first.view, kInternal);
+      return this._pendingBYOBRequest;
+    }
+    if (this._autoAllocateChunkSize !== undefined && this._stream._hasWaitingReadRequest()) {
+      const buf = new ArrayBuffer(this._autoAllocateChunkSize);
+      const view = new Uint8Array(buf);
+      const desc = { view, autoAllocated: true };
+      this._pendingPullIntos.push(desc);
+      this._pendingBYOBRequest = new ReadableStreamBYOBRequest(this, view, kInternal);
+      return this._pendingBYOBRequest;
+    }
+    return null;
+  }
+
+  get desiredSize() {
+    assertReceiver(this, ReadableByteStreamController);
+    const state = this._stream._state;
+    if (state === 'errored') return null;
+    if (state === 'closed') return 0;
+    return this._strategyHWM - this._queueTotalSize;
+  }
+
+  close() {
+    assertReceiver(this, ReadableByteStreamController);
+    if (this._closeRequested || this._stream._state !== 'readable') {
+      throw makeCodedTypeError('ERR_INVALID_STATE', 'Cannot close a ReadableStream that is already closed or errored');
+    }
+    this._closeRequested = true;
+    if (this._queue.length === 0) {
+      this._invalidateBYOBRequest();
+      this._clearAlgorithms();
+      this._stream._close();
+    }
+  }
+
+  enqueue(chunk) {
+    assertReceiver(this, ReadableByteStreamController);
+    if (arguments.length < 1 || !ArrayBuffer.isView(chunk)) {
+      throw makeCodedTypeError('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be an ArrayBufferView');
+    }
+    if (this._closeRequested || this._stream._state !== 'readable') {
+      return;
+    }
+    const bytes = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    let offset = 0;
+
+    while (offset < bytes.byteLength && this._pendingPullIntos.length > 0) {
+      const req = this._pendingPullIntos.shift();
+      this._invalidateBYOBRequest();
+      const target = new Uint8Array(req.view.buffer, req.view.byteOffset, req.view.byteLength);
+      const copyLen = Math.min(target.byteLength, bytes.byteLength - offset);
+      target.set(bytes.subarray(offset, offset + copyLen), 0);
+      offset += copyLen;
+      const outView = cloneViewWithLength(req.view, copyLen);
+      if (req.autoAllocated) {
+        if (this._stream._hasWaitingReadRequest()) {
+          this._stream._fulfillReadRequest(outView, false);
+        }
+      } else if (req.resolve) {
+        req.resolve({ value: outView, done: false });
+      }
+    }
+
+    if (offset < bytes.byteLength) {
+      const rem = bytes.slice(offset);
+      if (this._stream._hasWaitingReadRequest()) {
+        this._stream._fulfillReadRequest(rem, false);
+      } else {
+        this._queue.push(rem);
+        this._queueTotalSize += rem.byteLength;
+      }
+    }
+
+    this._callPullIfNeeded();
+  }
+
+  error(e = undefined) {
+    assertReceiver(this, ReadableByteStreamController);
+    if (this._stream._state !== 'readable') return;
+    this._queue = [];
+    this._queueTotalSize = 0;
+    this._invalidateBYOBRequest();
+    const pending = this._pendingPullIntos.splice(0);
+    for (const req of pending) {
+      if (req.reject) req.reject(e);
+    }
+    this._clearAlgorithms();
+    this._stream._error(e);
+  }
+
+  _respondInternal(view, bytesWritten) {
+    const req = this._pendingPullIntos.shift();
+    if (!req) return;
+    const outView = cloneViewWithLength(view, bytesWritten);
+    if (this._stream._state === 'closed') {
+      if (req.resolve) req.resolve({ value: cloneViewWithLength(view, 0), done: true });
+      return;
+    }
+    if (req.autoAllocated) {
+      if (bytesWritten > 0 && this._stream._hasWaitingReadRequest()) {
+        this._stream._fulfillReadRequest(outView, false);
+      }
+    } else if (req.resolve) {
+      req.resolve({ value: outView, done: false });
+    }
+    this._callPullIfNeeded();
+  }
+
+  _respondWithNewViewInternal(view) {
+    const req = this._pendingPullIntos.shift();
+    if (!req) return;
+    if (req.autoAllocated) {
+      if (view.byteLength > 0 && this._stream._hasWaitingReadRequest()) {
+        this._stream._fulfillReadRequest(view, false);
+      }
+    } else if (req.resolve) {
+      req.resolve({ value: view, done: false });
+    }
+    this._callPullIfNeeded();
+  }
+
+  _invalidateBYOBRequest() {
+    if (this._pendingBYOBRequest) {
+      this._pendingBYOBRequest._controller = undefined;
+      this._pendingBYOBRequest._view = null;
+      this._pendingBYOBRequest = undefined;
+    }
+  }
+
+  _pullSteps(req) {
+    if (this._queue.length > 0) {
+      const chunk = this._queue.shift();
+      this._queueTotalSize -= chunk.byteLength;
+      if (this._closeRequested && this._queue.length === 0) {
+        this._clearAlgorithms();
+        this._stream._close();
+      } else {
+        this._callPullIfNeeded();
+      }
+      req.chunkSteps(chunk);
+    } else {
+      this._stream._addReadRequest(req);
+      this._callPullIfNeeded();
+    }
+  }
+
+  _pullIntoSteps(view, resolve, reject) {
+    if (this._queue.length > 0) {
+      const target = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+      let filled = 0;
+      while (filled < target.byteLength && this._queue.length > 0) {
+        const head = this._queue[0];
+        const take = Math.min(target.byteLength - filled, head.byteLength);
+        target.set(head.subarray(0, take), filled);
+        filled += take;
+        this._queueTotalSize -= take;
+        if (take < head.byteLength) {
+          this._queue[0] = head.subarray(take);
+        } else {
+          this._queue.shift();
+        }
+      }
+      const outView = cloneViewWithLength(view, filled);
+      if (this._closeRequested && this._queue.length === 0) {
+        this._clearAlgorithms();
+        this._stream._close();
+      } else {
+        this._callPullIfNeeded();
+      }
+      resolve({ value: outView, done: false });
+      return;
+    }
+    this._pendingPullIntos.push({ view, resolve, reject, autoAllocated: false });
+    this._callPullIfNeeded();
+  }
+
+  _cancelSteps(reason) {
+    this._queue = [];
+    this._queueTotalSize = 0;
+    this._invalidateBYOBRequest();
+    const pending = this._pendingPullIntos.splice(0);
+    for (const req of pending) {
+      if (req.resolve) req.resolve({ value: cloneViewWithLength(req.view, 0), done: true });
+    }
+    const result = Promise.resolve(this._cancelAlgorithm(reason));
+    this._clearAlgorithms();
+    return result;
+  }
+
+  _shouldCallPull() {
+    if (this._stream._state !== 'readable') return false;
+    if (this._closeRequested || !this._started) return false;
+    if (this._stream._hasWaitingReadRequest() || this._pendingPullIntos.length > 0) return true;
+    return (this.desiredSize ?? 0) > 0;
+  }
+
+  _callPullIfNeeded() {
+    if (!this._shouldCallPull()) return;
+    if (this._pulling) {
+      this._pullAgain = true;
+      return;
+    }
+    this._pulling = true;
+    Promise.resolve(this._pullAlgorithm(this)).then(
+      () => {
+        this._pulling = false;
+        if (this._pullAgain) {
+          this._pullAgain = false;
+          this._callPullIfNeeded();
+        }
+      },
+      (err) => {
+        this._pulling = false;
+        this.error(err);
+      }
+    );
+  }
+
+  _clearAlgorithms() {
+    this._pullAlgorithm = () => Promise.resolve();
+    this._cancelAlgorithm = () => Promise.resolve();
+  }
+}
+Object.defineProperty(ReadableByteStreamController.prototype, Symbol.toStringTag, {
+  value: 'ReadableByteStreamController',
+  configurable: true,
+});
+
+export class ReadableStreamBYOBReader {
+  /** @param {ReadableStream<Uint8Array>} stream */
+  constructor(stream) {
+    if (!(stream instanceof ReadableStream)) {
+      throw makeCodedTypeError('ERR_INVALID_ARG_TYPE', 'ReadableStreamBYOBReader requires a ReadableStream');
+    }
+    if (!(stream._controller instanceof ReadableByteStreamController)) {
+      throw makeCodedTypeError('ERR_INVALID_ARG_TYPE', 'ReadableStreamBYOBReader requires a byte ReadableStream');
+    }
+    if (stream.locked) {
+      throw makeCodedTypeError('ERR_INVALID_STATE', 'ReadableStream is locked');
+    }
+    this._stream = stream;
+    this._readIntoRequests = [];
+    this._closedDeferred = createDeferred();
+    stream._reader = this;
+
+    if (stream._state === 'closed') {
+      this._closedDeferred.resolve(undefined);
+    } else if (stream._state === 'errored') {
+      this._closedDeferred.reject(stream._storedError);
+    }
+  }
+
+  /** @returns {Promise<void>} */
+  get closed() {
+    assertReceiver(this, ReadableStreamBYOBReader);
+    return this._closedDeferred.promise;
+  }
+
+  /** @param {ArrayBufferView} view */
+  read(view) {
+    assertReceiver(this, ReadableStreamBYOBReader);
+    if (arguments.length < 1 || !ArrayBuffer.isView(view)) {
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_ARG_TYPE', 'The "view" argument must be an ArrayBufferView'));
+    }
+    if (!this._stream) {
+      return Promise.reject(makeCodedTypeError('ERR_INVALID_STATE', 'Reader has been released'));
+    }
+    if (view.byteLength === 0) {
+      return Promise.reject(new TypeError('The "view" byteLength must be greater than 0'));
+    }
+    this._stream._disturbed = true;
+    if (this._stream._state === 'closed') {
+      return Promise.resolve({ value: cloneViewWithLength(view, 0), done: true });
+    }
+    if (this._stream._state === 'errored') {
+      return Promise.reject(this._stream._storedError);
+    }
+    return new Promise((resolve, reject) => {
+      const req = { view, resolve, reject };
+      this._readIntoRequests.push(req);
+      this._stream._controller._pullIntoSteps(
+        view,
+        (res) => {
+          const idx = this._readIntoRequests.indexOf(req);
+          if (idx >= 0) this._readIntoRequests.splice(idx, 1);
+          resolve(res);
+        },
+        (err) => {
+          const idx = this._readIntoRequests.indexOf(req);
+          if (idx >= 0) this._readIntoRequests.splice(idx, 1);
+          reject(err);
+        }
+      );
+    });
+  }
+
+  /** @param {any} [reason] */
+  cancel(reason = undefined) {
+    assertReceiver(this, ReadableStreamBYOBReader);
+    if (!this._stream) {
+      return Promise.resolve(undefined);
+    }
+    return this._stream._cancel(reason);
+  }
+
+  releaseLock() {
+    assertReceiver(this, ReadableStreamBYOBReader);
+    if (!this._stream) return;
+    if (this._readIntoRequests.length > 0) {
+      const pending = this._readIntoRequests.splice(0);
+      const err = makeCodedTypeError('ERR_INVALID_STATE', 'Reader lock released while read was pending');
+      for (const req of pending) {
+        req.reject(err);
+      }
+    }
+    if (this._stream._state === 'readable') {
+      this._closedDeferred.reject(makeCodedTypeError('ERR_INVALID_STATE', 'Reader lock released'));
+    }
+    this._closedDeferred = createDeferred();
+    this._closedDeferred.reject(makeCodedTypeError('ERR_INVALID_STATE', 'Reader lock released'));
+    this._stream._reader = undefined;
+    this._stream = undefined;
+  }
+}
+Object.defineProperty(ReadableStreamBYOBReader.prototype, Symbol.toStringTag, {
+  value: 'ReadableStreamBYOBReader',
+  configurable: true,
+});
+
 export class ReadableStreamDefaultReader {
   /** @param {ReadableStream<any>} stream */
   constructor(stream) {
@@ -461,12 +891,29 @@ export class ReadableStream {
     this._reader = undefined;
     this._disturbed = false;
 
-    const controller = new ReadableStreamDefaultController(this, kInternal);
-    this._controller = controller;
-    controller._strategySizeAlgorithm = extractSizeAlgorithm(strategy);
-    controller._strategyHWM = extractHighWaterMark(strategy, 1);
-
     const src = underlyingSource || {};
+    if (src.type !== undefined && src.type !== 'bytes') {
+      throw new RangeError('Invalid ReadableStream type');
+    }
+    const isByteStream = src.type === 'bytes';
+    const controller = isByteStream
+      ? new ReadableByteStreamController(this, kInternal)
+      : new ReadableStreamDefaultController(this, kInternal);
+    this._controller = controller;
+    if (isByteStream) {
+      controller._strategyHWM = extractHighWaterMark(strategy, 0);
+      if (src.autoAllocateChunkSize !== undefined) {
+        const chunkSize = Number(src.autoAllocateChunkSize);
+        if (!Number.isInteger(chunkSize) || chunkSize <= 0) {
+          throw new RangeError('autoAllocateChunkSize must be a positive integer');
+        }
+        controller._autoAllocateChunkSize = chunkSize;
+      }
+    } else {
+      controller._strategySizeAlgorithm = extractSizeAlgorithm(strategy);
+      controller._strategyHWM = extractHighWaterMark(strategy, 1);
+    }
+
     assertOptionalFn(src, 'start');
     assertOptionalFn(src, 'pull');
     assertOptionalFn(src, 'cancel');
@@ -508,7 +955,7 @@ export class ReadableStream {
       }
       if (options.mode !== undefined) {
         if (options.mode === 'byob') {
-          throw makeCodedTypeError('ERR_INVALID_ARG_VALUE', 'BYOB reader is not supported for default ReadableStream');
+          return new ReadableStreamBYOBReader(this);
         }
         throw makeCodedTypeError('ERR_INVALID_ARG_VALUE', `Invalid reader mode: ${String(options.mode)}`);
       }
@@ -686,8 +1133,8 @@ export class ReadableStream {
       const reason = signal.reason !== undefined ? signal.reason : new Error('Aborted');
       shutdownWithAction(
         async () => {
-          if (!preventAbort) await writer.abort(reason).catch(() => {});
-          if (!preventCancel) await reader.cancel(reason).catch(() => {});
+          if (!preventAbort) await writer.abort(reason).catch(() => { });
+          if (!preventCancel) await reader.cancel(reason).catch(() => { });
         },
         reason,
         true
@@ -739,8 +1186,8 @@ export class ReadableStream {
 
   _abortPipe(destination, reason, preventAbort, preventCancel) {
     return Promise.all([
-      preventAbort ? Promise.resolve() : destination.abort(reason).catch(() => {}),
-      preventCancel ? Promise.resolve() : this.cancel(reason).catch(() => {}),
+      preventAbort ? Promise.resolve() : destination.abort(reason).catch(() => { }),
+      preventCancel ? Promise.resolve() : this.cancel(reason).catch(() => { }),
     ]).then(() => {
       throw reason;
     });
@@ -757,7 +1204,7 @@ export class ReadableStream {
     if (!transform || !transform.writable || !transform.readable) {
       throw makeCodedTypeError('ERR_INVALID_ARG_TYPE', 'pipeThrough requires a { writable, readable } pair');
     }
-    this.pipeTo(transform.writable, options).catch(() => {});
+    this.pipeTo(transform.writable, options).catch(() => { });
     return transform.readable;
   }
 
@@ -813,7 +1260,7 @@ export class ReadableStream {
   }
 
   _hasWaitingReadRequest() {
-    return Boolean(this._reader && this._reader._readRequests.length > 0);
+    return Boolean(this._reader && this._reader._readRequests && this._reader._readRequests.length > 0);
   }
 
   _addReadRequest(req) {
@@ -832,9 +1279,17 @@ export class ReadableStream {
     this._state = 'closed';
     const reader = this._reader;
     if (!reader) return;
-    const reqs = reader._readRequests.splice(0);
-    for (const req of reqs) {
-      req.closeSteps();
+    if (reader._readRequests) {
+      const reqs = reader._readRequests.splice(0);
+      for (const req of reqs) {
+        req.closeSteps();
+      }
+    }
+    if (reader._readIntoRequests) {
+      const reqs = reader._readIntoRequests.splice(0);
+      for (const req of reqs) {
+        req.resolve({ value: cloneViewWithLength(req.view, 0), done: true });
+      }
     }
     reader._closedDeferred.resolve(undefined);
   }
@@ -845,9 +1300,17 @@ export class ReadableStream {
     this._storedError = e;
     const reader = this._reader;
     if (!reader) return;
-    const reqs = reader._readRequests.splice(0);
-    for (const req of reqs) {
-      req.errorSteps(e);
+    if (reader._readRequests) {
+      const reqs = reader._readRequests.splice(0);
+      for (const req of reqs) {
+        req.errorSteps(e);
+      }
+    }
+    if (reader._readIntoRequests) {
+      const reqs = reader._readIntoRequests.splice(0);
+      for (const req of reqs) {
+        req.reject(e);
+      }
     }
     reader._closedDeferred.reject(e);
   }
