@@ -95,6 +95,12 @@ function assertDictionaryArg(val, name) {
   }
 }
 
+function assertOptionalFn(obj, key) {
+  if (obj[key] !== undefined && typeof obj[key] !== 'function') {
+    throw makeCodedTypeError('ERR_INVALID_ARG_TYPE', `The "${key}" property must be a function`);
+  }
+}
+
 export function isReadableStreamLike(value) {
   return Boolean(
     value &&
@@ -147,9 +153,10 @@ Object.defineProperty(ByteLengthQueuingStrategy.prototype, Symbol.toStringTag, {
 
 export class ReadableStreamDefaultController {
   /** @param {ReadableStream<any>} stream */
-  constructor(stream, token) {
+  constructor(...args) {
+    const [stream, token] = args;
     if (token !== kInternal) {
-      throw new TypeError('Illegal constructor');
+      throw makeCodedTypeError('ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
     }
     this._stream = stream;
     this._queue = [];
@@ -459,6 +466,9 @@ export class ReadableStream {
     controller._strategyHWM = extractHighWaterMark(strategy, 1);
 
     const src = underlyingSource || {};
+    assertOptionalFn(src, 'start');
+    assertOptionalFn(src, 'pull');
+    assertOptionalFn(src, 'cancel');
     if (typeof src.pull === 'function') {
       controller._pullAlgorithm = (ctrl) => src.pull(ctrl);
     }
@@ -489,8 +499,19 @@ export class ReadableStream {
   }
 
   /** @returns {ReadableStreamDefaultReader<R>} */
-  getReader() {
+  getReader(options = undefined) {
     assertReceiver(this, ReadableStream);
+    if (options !== undefined) {
+      if (options === null || typeof options !== 'object') {
+        throw makeCodedTypeError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be an object');
+      }
+      if (options.mode !== undefined) {
+        if (options.mode === 'byob') {
+          throw makeCodedTypeError('ERR_INVALID_ARG_VALUE', 'BYOB reader is not supported for default ReadableStream');
+        }
+        throw makeCodedTypeError('ERR_INVALID_ARG_VALUE', `Invalid reader mode: ${String(options.mode)}`);
+      }
+    }
     return new ReadableStreamDefaultReader(this);
   }
 
@@ -854,11 +875,13 @@ Object.defineProperty(ReadableStream.prototype, Symbol.toStringTag, {
 
 export class WritableStreamDefaultController {
   /** @param {WritableStream<any>} stream */
-  constructor(stream, token) {
+  constructor(...args) {
+    const [stream, token] = args;
     if (token !== kInternal) {
-      throw new TypeError('Illegal constructor');
+      throw makeCodedTypeError('ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
     }
     this._stream = stream;
+    this._abortController = typeof AbortController === 'function' ? new AbortController() : undefined;
     this._queue = [];
     this._queueTotalSize = 0;
     this._started = false;
@@ -870,6 +893,12 @@ export class WritableStreamDefaultController {
     this._inFlightWriteRequest = undefined;
     this._inFlightCloseRequest = undefined;
     this._closeRequest = undefined;
+  }
+
+  /** @returns {any} */
+  get signal() {
+    assertReceiver(this, WritableStreamDefaultController);
+    return this._abortController ? this._abortController.signal : undefined;
   }
 
   /** @param {any} [e] */
@@ -1128,6 +1157,10 @@ export class WritableStream {
     controller._strategyHWM = extractHighWaterMark(strategy, 1);
 
     const sink = underlyingSink || {};
+    assertOptionalFn(sink, 'start');
+    assertOptionalFn(sink, 'write');
+    assertOptionalFn(sink, 'close');
+    assertOptionalFn(sink, 'abort');
     if (typeof sink.write === 'function') {
       controller._writeAlgorithm = (chunk, ctrl) => sink.write(chunk, ctrl);
     }
@@ -1141,18 +1174,17 @@ export class WritableStream {
     this._updateBackpressure();
 
     if (typeof sink.start === 'function') {
-      Promise.resolve()
-        .then(() => sink.start(controller))
-        .then(
-          () => {
-            controller._started = true;
-            controller._advanceQueueIfNeeded();
-          },
-          (err) => {
-            controller._started = true;
-            this._dealWithRejection(err);
-          }
-        );
+      const startResult = sink.start(controller);
+      Promise.resolve(startResult).then(
+        () => {
+          controller._started = true;
+          controller._advanceQueueIfNeeded();
+        },
+        (err) => {
+          controller._started = true;
+          this._dealWithRejection(err);
+        }
+      );
     } else {
       controller._started = true;
       queueMicrotask(() => controller._advanceQueueIfNeeded());
@@ -1305,9 +1337,10 @@ Object.defineProperty(WritableStream.prototype, Symbol.toStringTag, {
 
 export class TransformStreamDefaultController {
   /** @param {TransformStream<any, any>} stream */
-  constructor(stream, token) {
+  constructor(...args) {
+    const [stream, token] = args;
     if (token !== kInternal) {
-      throw new TypeError('Illegal constructor');
+      throw makeCodedTypeError('ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
     }
     this._stream = stream;
   }
@@ -1337,7 +1370,9 @@ export class TransformStreamDefaultController {
 
   terminate() {
     assertReceiver(this, TransformStreamDefaultController);
-    this._stream._readable._controller.close();
+    if (this._stream._readable._state === 'readable') {
+      this._stream._readable._controller.close();
+    }
     this._stream._writable._controller.error(new TypeError('TransformStream terminated'));
   }
 }
@@ -1360,6 +1395,15 @@ export class TransformStream {
     assertDictionaryArg(writableStrategy, 'writableStrategy');
     assertDictionaryArg(readableStrategy, 'readableStrategy');
     const t = transformer || {};
+    if (t.readableType !== undefined) {
+      throw new RangeError('Invalid readableType');
+    }
+    if (t.writableType !== undefined) {
+      throw new RangeError('Invalid writableType');
+    }
+    assertOptionalFn(t, 'start');
+    assertOptionalFn(t, 'transform');
+    assertOptionalFn(t, 'flush');
     const controller = new TransformStreamDefaultController(this, kInternal);
     this._controller = controller;
 
