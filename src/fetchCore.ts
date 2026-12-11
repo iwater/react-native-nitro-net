@@ -168,11 +168,32 @@ function normalizeHeaderValue(value: unknown): string {
   return str.replace(/^[ \t]+|[ \t]+$/g, '');
 }
 
+function createTaggedIterator<T>(items: T[], tag: string): IterableIterator<T> {
+  let idx = 0;
+  const iter: any = {
+    next(): IteratorResult<T> {
+      if (idx < items.length) {
+        return { value: items[idx++], done: false };
+      }
+      return { value: undefined, done: true };
+    },
+    [Symbol.iterator]() {
+      return this;
+    },
+  };
+  Object.defineProperty(iter, Symbol.toStringTag, {
+    value: tag,
+    configurable: true,
+  });
+  return iter;
+}
+
 export class FetchHeaders {
   private headers: Map<string, string>;
   private _setCookies: string[];
 
-  constructor(init?: NitroHeadersInit | any) {
+  constructor(...args: [NitroHeadersInit | any]) {
+    const init = args[0];
     this.headers = new Map();
     this._setCookies = [];
     if (init === undefined || init === null) return;
@@ -229,6 +250,8 @@ export class FetchHeaders {
   }
 
   get(name: string): string | null {
+    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (arguments.length < 1) throw new TypeError('Headers.get: 1 argument required, but 0 found.');
     const key = validateHeaderName(name);
     if (key === 'set-cookie') {
       return this._setCookies.length > 0 ? this._setCookies.join(', ') : null;
@@ -238,6 +261,8 @@ export class FetchHeaders {
   }
 
   set(name: string, value: string): void {
+    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (arguments.length < 2) throw new TypeError(`Headers.set: 2 arguments required, but ${arguments.length} found.`);
     const key = validateHeaderName(name);
     const val = normalizeHeaderValue(value);
     if (key === 'set-cookie') {
@@ -248,6 +273,8 @@ export class FetchHeaders {
   }
 
   append(name: string, value: string): void {
+    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (arguments.length < 2) throw new TypeError(`Headers.append: 2 arguments required, but ${arguments.length} found.`);
     const key = validateHeaderName(name);
     const val = normalizeHeaderValue(value);
     if (key === 'set-cookie') {
@@ -259,6 +286,8 @@ export class FetchHeaders {
   }
 
   delete(name: string): void {
+    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (arguments.length < 1) throw new TypeError('Headers.delete: 1 argument required, but 0 found.');
     const key = validateHeaderName(name);
     if (key === 'set-cookie') {
       this._setCookies = [];
@@ -268,6 +297,8 @@ export class FetchHeaders {
   }
 
   has(name: string): boolean {
+    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (arguments.length < 1) throw new TypeError('Headers.has: 1 argument required, but 0 found.');
     const key = validateHeaderName(name);
     if (key === 'set-cookie') {
       return this._setCookies.length > 0;
@@ -276,6 +307,7 @@ export class FetchHeaders {
   }
 
   getSetCookie(): string[] {
+    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
     return this._setCookies.slice();
   }
 
@@ -288,25 +320,23 @@ export class FetchHeaders {
     return pairs;
   }
 
-  *entries(): IterableIterator<[string, string]> {
-    for (const pair of this._sortedPairs()) {
-      yield pair;
-    }
+  entries(): IterableIterator<[string, string]> {
+    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    return createTaggedIterator(this._sortedPairs(), 'Headers Iterator');
   }
 
-  *keys(): IterableIterator<string> {
-    for (const [k] of this._sortedPairs()) {
-      yield k;
-    }
+  keys(): IterableIterator<string> {
+    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    return createTaggedIterator(this._sortedPairs().map(([k]) => k), 'Headers Iterator');
   }
 
-  *values(): IterableIterator<string> {
-    for (const [, v] of this._sortedPairs()) {
-      yield v;
-    }
+  values(): IterableIterator<string> {
+    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    return createTaggedIterator(this._sortedPairs().map(([, v]) => v), 'Headers Iterator');
   }
 
   toJSON(): Record<string, string> {
+    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
     const out: Record<string, string> = Object.fromEntries(this.headers.entries());
     if (this._setCookies.length > 0) {
       out['set-cookie'] = this._setCookies.join(', ');
@@ -315,19 +345,19 @@ export class FetchHeaders {
   }
 
   forEach(callback: (value: string, name: string, headers: FetchHeaders) => void, thisArg?: any): void {
+    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (typeof callback !== 'function') throw new TypeError('Headers.forEach: callback must be a function');
     for (const [k, v] of this._sortedPairs()) {
       callback.call(thisArg, v, k, this);
     }
-  }
-
-  [Symbol.iterator](): IterableIterator<[string, string]> {
-    return this.entries();
   }
 
   get [Symbol.toStringTag](): string {
     return 'Headers';
   }
 }
+Object.defineProperty(FetchHeaders, 'name', { value: 'Headers', configurable: true });
+(FetchHeaders.prototype as any)[Symbol.iterator] = FetchHeaders.prototype.entries;
 
 function headersToObject(h: any): Record<string, string> {
   const out: Record<string, string> = {};
@@ -704,14 +734,8 @@ export class FetchResponse {
     return this._body.bodyUsed;
   }
 
-  constructor(
-    statusOrBody?: number | any,
-    bodyOrInit?: any,
-    headers?: Record<string, string | string[]> | FetchHeaders,
-    url?: string,
-    redirectUrls: string[] = [],
-    statusText?: string
-  ) {
+  constructor(...args: any[]) {
+    const [statusOrBody, bodyOrInit, headers, url, redirectUrls = [], statusText] = args;
     if (typeof statusOrBody !== 'number') {
       // ---- B. WHATWG 形态 (body?, init?) ----
       const init: any = bodyOrInit || {};
@@ -771,7 +795,8 @@ export class FetchResponse {
     );
   }
 
-  static json(data: any, init?: { status?: number; statusText?: string; headers?: any }): FetchResponse {
+  static json(data: any, ...rest: [{ status?: number; statusText?: string; headers?: any }?]): FetchResponse {
+    const init = rest[0];
     const serialized = JSON.stringify(data);
     if (serialized === undefined) {
       throw new TypeError('Response.json: data is not JSON serializable');
@@ -791,10 +816,13 @@ export class FetchResponse {
   }
 
   static redirect(url: string | URL, status = 302): FetchResponse {
+    if (arguments.length < 1) {
+      throw new TypeError('Response.redirect: 1 argument required, but 0 found.');
+    }
+    const location = new URL(String(url)).toString();
     if (!REDIRECT_STATUSES.has(status)) {
       throw new RangeError(`Invalid redirect status: ${status}`);
     }
-    const location = String(url);
     return new FetchResponse(null, {
       status,
       headers: { location },
@@ -842,6 +870,7 @@ export class FetchResponse {
     return 'Response';
   }
 }
+Object.defineProperty(FetchResponse, 'name', { value: 'Response', configurable: true });
 
 type PreparedBody =
   | { kind: 'none' }
@@ -1098,10 +1127,14 @@ function pipeStreamToRequest(
 export function createFetch(deps: CreateFetchDeps) {
   const { http, https } = deps;
 
-  const fetchImpl = (
+  function fetch(
     input: FetchInput,
-    init?: NitroRequestInit
-  ): Promise<FetchResponse> => {
+    ...rest: [NitroRequestInit?]
+  ): Promise<FetchResponse> {
+    if (arguments.length < 1) {
+      return Promise.reject(new TypeError("Failed to execute 'fetch': 1 argument required, but only 0 present."));
+    }
+    const init = rest[0];
     const base =
       input !== null && typeof input === 'object' && typeof (input as any).url === 'string'
         ? (input as any)
@@ -1324,7 +1357,7 @@ export function createFetch(deps: CreateFetchDeps) {
                   if (timeoutId !== null) clearTimeout(timeoutId);
                   if (signal) signal.removeEventListener('abort', onAbort);
 
-                  fetchImpl(nextUrl, {
+                  fetch(nextUrl, {
                     ...init,
                     method: nextMethod,
                     headers: nextHeaders,
@@ -1421,7 +1454,7 @@ export function createFetch(deps: CreateFetchDeps) {
         }
       })();
     });
-  };
+  }
 
-  return fetchImpl;
+  return fetch;
 }
