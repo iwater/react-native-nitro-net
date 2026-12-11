@@ -168,6 +168,12 @@ function normalizeHeaderValue(value: unknown): string {
   return str.replace(/^[ \t]+|[ \t]+$/g, '');
 }
 
+function createIllegalInvocationError(): TypeError & { code: string } {
+  const err = new TypeError('Illegal invocation') as TypeError & { code: string };
+  err.code = 'ERR_INVALID_THIS';
+  return err;
+}
+
 function createTaggedIterator<T>(items: T[], tag: string): IterableIterator<T> {
   let idx = 0;
   const iter: any = {
@@ -250,7 +256,7 @@ export class FetchHeaders {
   }
 
   get(name: string): string | null {
-    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     if (arguments.length < 1) throw new TypeError('Headers.get: 1 argument required, but 0 found.');
     const key = validateHeaderName(name);
     if (key === 'set-cookie') {
@@ -261,7 +267,7 @@ export class FetchHeaders {
   }
 
   set(name: string, value: string): void {
-    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     if (arguments.length < 2) throw new TypeError(`Headers.set: 2 arguments required, but ${arguments.length} found.`);
     const key = validateHeaderName(name);
     const val = normalizeHeaderValue(value);
@@ -273,7 +279,7 @@ export class FetchHeaders {
   }
 
   append(name: string, value: string): void {
-    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     if (arguments.length < 2) throw new TypeError(`Headers.append: 2 arguments required, but ${arguments.length} found.`);
     const key = validateHeaderName(name);
     const val = normalizeHeaderValue(value);
@@ -286,7 +292,7 @@ export class FetchHeaders {
   }
 
   delete(name: string): void {
-    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     if (arguments.length < 1) throw new TypeError('Headers.delete: 1 argument required, but 0 found.');
     const key = validateHeaderName(name);
     if (key === 'set-cookie') {
@@ -297,7 +303,7 @@ export class FetchHeaders {
   }
 
   has(name: string): boolean {
-    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     if (arguments.length < 1) throw new TypeError('Headers.has: 1 argument required, but 0 found.');
     const key = validateHeaderName(name);
     if (key === 'set-cookie') {
@@ -307,7 +313,7 @@ export class FetchHeaders {
   }
 
   getSetCookie(): string[] {
-    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     return this._setCookies.slice();
   }
 
@@ -321,22 +327,22 @@ export class FetchHeaders {
   }
 
   entries(): IterableIterator<[string, string]> {
-    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     return createTaggedIterator(this._sortedPairs(), 'Headers Iterator');
   }
 
   keys(): IterableIterator<string> {
-    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     return createTaggedIterator(this._sortedPairs().map(([k]) => k), 'Headers Iterator');
   }
 
   values(): IterableIterator<string> {
-    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     return createTaggedIterator(this._sortedPairs().map(([, v]) => v), 'Headers Iterator');
   }
 
   toJSON(): Record<string, string> {
-    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     const out: Record<string, string> = Object.fromEntries(this.headers.entries());
     if (this._setCookies.length > 0) {
       out['set-cookie'] = this._setCookies.join(', ');
@@ -345,7 +351,7 @@ export class FetchHeaders {
   }
 
   forEach(callback: (value: string, name: string, headers: FetchHeaders) => void, thisArg?: any): void {
-    if (!(this instanceof FetchHeaders)) throw new TypeError('Illegal invocation');
+    if (!(this instanceof FetchHeaders)) throw createIllegalInvocationError();
     if (typeof callback !== 'function') throw new TypeError('Headers.forEach: callback must be a function');
     for (const [k, v] of this._sortedPairs()) {
       callback.call(thisArg, v, k, this);
