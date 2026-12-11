@@ -97,7 +97,7 @@ function assertDictionaryArg(val, name) {
 
 function assertOptionalFn(obj, key) {
   if (obj[key] !== undefined && typeof obj[key] !== 'function') {
-    throw makeCodedTypeError('ERR_INVALID_ARG_TYPE', `The "${key}" property must be a function`);
+    throw new TypeError(`The "${key}" property must be a function`);
   }
 }
 
@@ -1470,5 +1470,230 @@ export class TransformStream {
 }
 Object.defineProperty(TransformStream.prototype, Symbol.toStringTag, {
   value: 'TransformStream',
+  configurable: true,
+});
+
+// ---------------------------------------------------------------------------
+// TextEncoderStream / TextDecoderStream
+// ---------------------------------------------------------------------------
+
+export class TextEncoderStream {
+  constructor() {
+    const encoder = new TextEncoder();
+    const ts = new TransformStream({
+      transform(chunk, controller) {
+        const str = chunk === undefined ? '' : String(chunk);
+        if (str.length > 0) {
+          controller.enqueue(encoder.encode(str));
+        }
+      },
+    });
+    this._ts = ts;
+  }
+
+  get encoding() {
+    assertReceiver(this, TextEncoderStream);
+    return 'utf-8';
+  }
+
+  /** @returns {ReadableStream<Uint8Array>} */
+  get readable() {
+    assertReceiver(this, TextEncoderStream);
+    return this._ts.readable;
+  }
+
+  /** @returns {WritableStream<string>} */
+  get writable() {
+    assertReceiver(this, TextEncoderStream);
+    return this._ts.writable;
+  }
+}
+Object.defineProperty(TextEncoderStream.prototype, Symbol.toStringTag, {
+  value: 'TextEncoderStream',
+  configurable: true,
+});
+
+export class TextDecoderStream {
+  constructor(label = 'utf-8', options = {}) {
+    if (arguments.length > 1 && options !== undefined && (options === null || typeof options !== 'object')) {
+      throw new TypeError('The "options" argument must be an object');
+    }
+    const decoder = new TextDecoder(label, options);
+    this._decoder = decoder;
+    this._ts = new TransformStream({
+      transform(chunk, controller) {
+        const out = decoder.decode(chunk, { stream: true });
+        if (out.length > 0) controller.enqueue(out);
+      },
+      flush(controller) {
+        const out = decoder.decode();
+        if (out.length > 0) controller.enqueue(out);
+      },
+    });
+  }
+
+  get encoding() {
+    assertReceiver(this, TextDecoderStream);
+    return this._decoder.encoding;
+  }
+
+  get fatal() {
+    assertReceiver(this, TextDecoderStream);
+    return this._decoder.fatal;
+  }
+
+  get ignoreBOM() {
+    assertReceiver(this, TextDecoderStream);
+    return this._decoder.ignoreBOM;
+  }
+
+  /** @returns {ReadableStream<string>} */
+  get readable() {
+    assertReceiver(this, TextDecoderStream);
+    return this._ts.readable;
+  }
+
+  /** @returns {WritableStream<any>} */
+  get writable() {
+    assertReceiver(this, TextDecoderStream);
+    return this._ts.writable;
+  }
+}
+Object.defineProperty(TextDecoderStream.prototype, Symbol.toStringTag, {
+  value: 'TextDecoderStream',
+  configurable: true,
+});
+
+// ---------------------------------------------------------------------------
+// CompressionStream / DecompressionStream
+// ---------------------------------------------------------------------------
+
+function createZlibTransform(ctorName, format, isCompress, argc) {
+  if (argc < 1) {
+    throw makeCodedTypeError('ERR_MISSING_ARGS', `Failed to construct '${ctorName}': 1 argument required, but only 0 present.`);
+  }
+  const fmt = String(format);
+  if (fmt !== 'gzip' && fmt !== 'deflate' && fmt !== 'deflate-raw') {
+    throw makeCodedTypeError(
+      'ERR_INVALID_ARG_VALUE',
+      `Failed to construct '${ctorName}': 1st argument value '${fmt}' is not a valid compression format`
+    );
+  }
+
+  let zStream = null;
+  const getZlibStream = () => {
+    if (zStream) return zStream;
+    const zlib = /** @type {any} */ (globalThis).__nitroZlib;
+    if (!zlib) {
+      throw makeCodedTypeError('ERR_ZLIB_PROVIDER_MISSING', `${ctorName} requires zlib provider`);
+    }
+    if (isCompress) {
+      zStream = fmt === 'gzip' ? zlib.createGzip() : fmt === 'deflate' ? zlib.createDeflate() : zlib.createDeflateRaw();
+    } else {
+      zStream = fmt === 'gzip' ? zlib.createGunzip() : fmt === 'deflate' ? zlib.createInflate() : zlib.createInflateRaw();
+    }
+    return zStream;
+  };
+
+  return new TransformStream({
+    transform(chunk, controller) {
+      return new Promise((resolve, reject) => {
+        try {
+          const zs = getZlibStream();
+          const onData = (out) => controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
+          const onErr = (err) => {
+            cleanup();
+            reject(err);
+          };
+          const cleanup = () => {
+            zs.off('data', onData);
+            zs.off('error', onErr);
+          };
+          zs.on('data', onData);
+          zs.on('error', onErr);
+          const buf = chunk instanceof Uint8Array
+            ? chunk
+            : ArrayBuffer.isView(chunk)
+              ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+              : chunk instanceof ArrayBuffer
+                ? new Uint8Array(chunk)
+                : new TextEncoder().encode(String(chunk));
+          zs.write(buf, () => {
+            cleanup();
+            resolve(undefined);
+          });
+        } catch (err) {
+          reject(err);
+        }
+      });
+    },
+    flush(controller) {
+      if (!zStream) return;
+      return new Promise((resolve, reject) => {
+        const zs = zStream;
+        const onData = (out) => controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
+        const onErr = (err) => {
+          cleanup();
+          reject(err);
+        };
+        const onEnd = () => {
+          cleanup();
+          resolve(undefined);
+        };
+        const cleanup = () => {
+          zs.off('data', onData);
+          zs.off('error', onErr);
+          zs.off('end', onEnd);
+        };
+        zs.on('data', onData);
+        zs.on('error', onErr);
+        zs.on('end', onEnd);
+        zs.end();
+      });
+    },
+  });
+}
+
+export class CompressionStream {
+  constructor(format) {
+    this._ts = createZlibTransform('CompressionStream', format, true, arguments.length);
+  }
+
+  /** @returns {ReadableStream<Uint8Array>} */
+  get readable() {
+    assertReceiver(this, CompressionStream);
+    return this._ts.readable;
+  }
+
+  /** @returns {WritableStream<any>} */
+  get writable() {
+    assertReceiver(this, CompressionStream);
+    return this._ts.writable;
+  }
+}
+Object.defineProperty(CompressionStream.prototype, Symbol.toStringTag, {
+  value: 'CompressionStream',
+  configurable: true,
+});
+
+export class DecompressionStream {
+  constructor(format) {
+    this._ts = createZlibTransform('DecompressionStream', format, false, arguments.length);
+  }
+
+  /** @returns {ReadableStream<Uint8Array>} */
+  get readable() {
+    assertReceiver(this, DecompressionStream);
+    return this._ts.readable;
+  }
+
+  /** @returns {WritableStream<any>} */
+  get writable() {
+    assertReceiver(this, DecompressionStream);
+    return this._ts.writable;
+  }
+}
+Object.defineProperty(DecompressionStream.prototype, Symbol.toStringTag, {
+  value: 'DecompressionStream',
   configurable: true,
 });

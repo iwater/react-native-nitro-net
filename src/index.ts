@@ -29,6 +29,10 @@ import {
     WritableStreamDefaultWriter,
     TransformStream,
     TransformStreamDefaultController,
+    TextEncoderStream,
+    TextDecoderStream,
+    CompressionStream,
+    DecompressionStream,
     ByteLengthQueuingStrategy,
     CountQueuingStrategy,
 } from './webStreams.js'
@@ -73,6 +77,10 @@ export {
     WritableStreamDefaultWriter,
     TransformStream,
     TransformStreamDefaultController,
+    TextEncoderStream,
+    TextDecoderStream,
+    CompressionStream,
+    DecompressionStream,
     ByteLengthQueuingStrategy,
     CountQueuingStrategy,
     setZlibProvider,
@@ -122,6 +130,10 @@ type NitroNet = typeof net & {
     WritableStreamDefaultWriter: typeof WritableStreamDefaultWriter;
     TransformStream: typeof TransformStream;
     TransformStreamDefaultController: typeof TransformStreamDefaultController;
+    TextEncoderStream: typeof TextEncoderStream;
+    TextDecoderStream: typeof TextDecoderStream;
+    CompressionStream: typeof CompressionStream;
+    DecompressionStream: typeof DecompressionStream;
     ByteLengthQueuingStrategy: typeof ByteLengthQueuingStrategy;
     CountQueuingStrategy: typeof CountQueuingStrategy;
     configure: typeof configure;
@@ -160,6 +172,10 @@ const nitroNet: NitroNet = {
     WritableStreamDefaultWriter,
     TransformStream,
     TransformStreamDefaultController,
+    TextEncoderStream,
+    TextDecoderStream,
+    CompressionStream,
+    DecompressionStream,
     ByteLengthQueuingStrategy,
     CountQueuingStrategy,
     configure,
