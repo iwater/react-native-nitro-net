@@ -95,9 +95,10 @@ function assertDictionaryArg(val, name) {
   }
 }
 
-function assertOptionalFn(obj, key) {
+function assertOptionalFn(obj, key, code) {
   if (obj[key] !== undefined && typeof obj[key] !== 'function') {
-    throw new TypeError(`The "${key}" property must be a function`);
+    const msg = `The "${key}" property must be a function`;
+    throw code ? makeCodedTypeError(code, msg) : new TypeError(msg);
   }
 }
 
@@ -1158,9 +1159,9 @@ export class WritableStream {
 
     const sink = underlyingSink || {};
     assertOptionalFn(sink, 'start');
-    assertOptionalFn(sink, 'write');
-    assertOptionalFn(sink, 'close');
-    assertOptionalFn(sink, 'abort');
+    assertOptionalFn(sink, 'write', 'ERR_INVALID_ARG_TYPE');
+    assertOptionalFn(sink, 'close', 'ERR_INVALID_ARG_TYPE');
+    assertOptionalFn(sink, 'abort', 'ERR_INVALID_ARG_TYPE');
     if (typeof sink.write === 'function') {
       controller._writeAlgorithm = (chunk, ctrl) => sink.write(chunk, ctrl);
     }
@@ -1568,15 +1569,12 @@ Object.defineProperty(TextDecoderStream.prototype, Symbol.toStringTag, {
 // CompressionStream / DecompressionStream
 // ---------------------------------------------------------------------------
 
-function createZlibTransform(ctorName, format, isCompress, argc) {
-  if (argc < 1) {
-    throw makeCodedTypeError('ERR_MISSING_ARGS', `Failed to construct '${ctorName}': 1 argument required, but only 0 present.`);
-  }
+function createZlibTransform(ctorName, format, isCompress) {
   const fmt = String(format);
   if (fmt !== 'gzip' && fmt !== 'deflate' && fmt !== 'deflate-raw') {
     throw makeCodedTypeError(
       'ERR_INVALID_ARG_VALUE',
-      `Failed to construct '${ctorName}': 1st argument value '${fmt}' is not a valid compression format`
+      `Failed to construct '${ctorName}': 1st argument value '${fmt}' is not a valid enum value of type CompressionFormat.`
     );
   }
 
@@ -1656,7 +1654,7 @@ function createZlibTransform(ctorName, format, isCompress, argc) {
 
 export class CompressionStream {
   constructor(format) {
-    this._ts = createZlibTransform('CompressionStream', format, true, arguments.length);
+    this._ts = createZlibTransform('CompressionStream', format, true);
   }
 
   /** @returns {ReadableStream<Uint8Array>} */
@@ -1678,7 +1676,7 @@ Object.defineProperty(CompressionStream.prototype, Symbol.toStringTag, {
 
 export class DecompressionStream {
   constructor(format) {
-    this._ts = createZlibTransform('DecompressionStream', format, false, arguments.length);
+    this._ts = createZlibTransform('DecompressionStream', format, false);
   }
 
   /** @returns {ReadableStream<Uint8Array>} */
