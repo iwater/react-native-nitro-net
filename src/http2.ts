@@ -1540,11 +1540,34 @@ export class Http2ServerResponse extends Writable {
     public readonly socket: any
 
     private readonly _headers: Record<string, any> = {}
+    private readonly _trailers: Record<string, any> = {}
 
     constructor(stream: ServerHttp2Stream) {
         super()
         this.stream = stream
         this.socket = (stream as any).session?.socket
+    }
+
+    get finished(): boolean {
+        return this.writableFinished
+    }
+
+    appendHeader(name: string, value: any): this {
+        if (typeof name !== 'string') {
+            throw typeErrorWithCode(
+                `The "name" argument must be of type string. Received ${formatReceived(name)}`,
+                'ERR_INVALID_ARG_TYPE'
+            )
+        }
+        this._assertHeadersNotSent()
+        const key = name.toLowerCase()
+        const prev = this._headers[key]
+        if (prev === undefined) {
+            this._headers[key] = value
+        } else {
+            this._headers[key] = Array.isArray(prev) ? [...prev, value] : [prev, value]
+        }
+        return this
     }
 
     setHeader(name: string, value: any): void {
@@ -1582,6 +1605,65 @@ export class Http2ServerResponse extends Writable {
         return Object.assign(Object.create(null), this._headers)
     }
 
+    getHeaderNames(): string[] {
+        return Object.keys(this._headers)
+    }
+
+    flushHeaders(): void {
+        this._ensureHeaders()
+    }
+
+    setTimeout(msecs: number, callback?: () => void): this {
+        if (typeof msecs !== 'number') {
+            throw typeErrorWithCode(
+                `The "msecs" argument must be of type number. Received ${formatReceived(msecs)}`,
+                'ERR_INVALID_ARG_TYPE'
+            )
+        }
+        this.stream.setTimeout(msecs, callback)
+        return this
+    }
+
+    setTrailer(name: string, value: any): this {
+        if (typeof name !== 'string') {
+            throw typeErrorWithCode(
+                `The "name" argument must be of type string. Received ${formatReceived(name)}`,
+                'ERR_INVALID_ARG_TYPE'
+            )
+        }
+        this._trailers[name.toLowerCase()] = value
+        return this
+    }
+
+    writeContinue(): void {
+        ;(this.stream as any).additionalHeaders({ ':status': 100 })
+    }
+
+    writeEarlyHints(hints: Record<string, any>): void {
+        ;(this.stream as any).additionalHeaders({ ':status': 103, ...hints })
+    }
+
+    createPushResponse(headers: any, callback: (err: Error | null, res?: Http2ServerResponse) => void): void {
+        if (typeof callback !== 'function') {
+            throw typeErrorWithCode(
+                `The "callback" argument must be of type function. Received ${formatReceived(callback)}`,
+                'ERR_INVALID_ARG_TYPE'
+            )
+        }
+        ;(this.stream as any).pushStream(headers, (err: Error | null, pushStream?: ServerHttp2Stream) => {
+            if (err || !pushStream) {
+                callback(err || new Error('Push stream failed'))
+                return
+            }
+            callback(null, new Http2ServerResponse(pushStream))
+        })
+    }
+
+    override pipe<T extends NodeJS.WritableStream>(dest: T): T {
+        void (dest as any).on
+        return super.pipe(dest as any) as T
+    }
+
     removeHeader(name: string): void {
         if (typeof name !== 'string') {
             throw typeErrorWithCode(
@@ -1616,6 +1698,11 @@ export class Http2ServerResponse extends Writable {
 
     _final(callback: (error?: Error | null) => void): void {
         this._ensureHeaders()
+        if (Object.keys(this._trailers).length > 0) {
+            this.stream.once('wantTrailers', () => {
+                this.stream.sendTrailers(this._trailers)
+            })
+        }
         this.stream.end(callback)
     }
 

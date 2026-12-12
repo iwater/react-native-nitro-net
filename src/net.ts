@@ -290,6 +290,8 @@ export interface SocketAddressOptions {
     flowlabel?: number;
 }
 
+const socketAddressInstances = new WeakSet<object>();
+
 export class SocketAddress {
     readonly address: string;
     readonly family: 'ipv4' | 'ipv6';
@@ -337,10 +339,16 @@ export class SocketAddress {
         this.family = optFamily ?? (ipVer === 6 ? 'ipv6' : 'ipv4');
         this.port = port;
         this.flowlabel = this.family === 'ipv4' ? 0 : flowlabel;
+        socketAddressInstances.add(this);
     }
 
     static isSocketAddress(value: unknown): value is SocketAddress {
-        return value instanceof SocketAddress;
+        return value !== null && typeof value === 'object' && socketAddressInstances.has(value);
+    }
+
+    [Symbol.for('nodejs.util.inspect.custom')](depth: number, options: any): any {
+        if (options.depth === null ? false : depth < 0) return this;
+        return `SocketAddress { address: '${this.address}', port: ${this.port}, family: '${this.family}', flowlabel: ${this.flowlabel} }`;
     }
 
     toJSON(): { address: string | null; family: string | null; flowlabel: number | null; port: number | null } {
@@ -442,6 +450,12 @@ export class BlockList {
                 return `Subnet: ${fam} ${r.data.net}/${r.data.prefix}`;
             }
         });
+    }
+
+    [Symbol.for('nodejs.util.inspect.custom')](depth: number, options: any): any {
+        if (options.depth === null ? false : depth < 0) return this;
+        const rules = this.rules.map(r => `'${r}'`).join(', ');
+        return `BlockList { rules: [ ${rules} ] }`;
     }
 
     addAddress(address: string, family?: 'ipv4' | 'ipv6'): void {
@@ -568,7 +582,7 @@ export interface SocketOptions extends DuplexOptions {
     remoteFamily?: string;
 }
 
-export class Socket extends Duplex {
+export class SocketImpl extends Duplex {
     protected _driver: NetSocketDriver | undefined;
     public connecting: boolean = false; // Changed from private _connecting
     protected _connected: boolean = false;
@@ -1158,6 +1172,10 @@ export class Socket extends Duplex {
     }
 
     destroySoon(): void {
+        if (!this._connected && !this.connecting) {
+            this.destroy();
+            return;
+        }
         if (this.writable) {
             this.end();
         } else {
@@ -1364,7 +1382,7 @@ export class Socket extends Duplex {
 // Server
 // -----------------------------------------------------------------------------
 
-export class Server extends EventEmitter {
+export class ServerImpl extends EventEmitter {
     private _driver: NetServerDriver;
     /** Node handle-ref 语义：listening 的 server 顶住事件循环。RN 上全部 no-op。 */
     private _loopRef = new LoopRef('net.Server');
@@ -1917,6 +1935,24 @@ export function networkInterfaces(): Record<string, NetworkInterfaceInfo[]> {
         return {};
     }
 }
+
+Object.defineProperty(SocketImpl, 'name', { value: 'Socket' });
+export type Socket = SocketImpl;
+export const Socket: typeof SocketImpl = new Proxy(SocketImpl, {
+    apply(target, _thisArg, args) {
+        return new (target as any)(...args);
+    },
+});
+Socket.prototype.constructor = Socket;
+
+Object.defineProperty(ServerImpl, 'name', { value: 'Server' });
+export type Server = ServerImpl;
+export const Server: typeof ServerImpl = new Proxy(ServerImpl, {
+    apply(target, _thisArg, args) {
+        return new (target as any)(...args);
+    },
+});
+Server.prototype.constructor = Server;
 
 export {
     isIP,

@@ -43,6 +43,10 @@ export class Server extends tls.Server {
         if (typeof options === 'function') {
             requestListener = options;
             options = {};
+        } else if (options !== undefined && (typeof options !== 'object' || options === null)) {
+            const err = new TypeError(`The "options" argument must be of type object. Received type ${typeof options} (${String(options)})`) as TypeError & { code: string };
+            err.code = 'ERR_INVALID_ARG_TYPE';
+            throw err;
         }
         // #84：node 的 https.Server 默认提供 `ALPNProtocols = ['http/1.1']`，且**只有在**调用方
         // 两者都没给时才生效（源码顺序是 `{ noDelay: true, ALPNProtocols, ...opts }` ⇒ opts
@@ -73,6 +77,10 @@ export class Server extends tls.Server {
         this.timeout = ms;
         super.setTimeout(ms as any, callback);
         return this;
+    }
+
+    public closeAllConnections(): void {
+        (http.Server.prototype as any).closeAllConnections.call(this);
     }
 
     public closeIdleConnections(): void {

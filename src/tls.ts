@@ -139,7 +139,7 @@ export const rootCertificates: string[] = [];
 export const DEFAULT_ECDH_CURVE = 'auto'; // Managed by rustls
 export const SLAB_BUFFER_SIZE = 10 * 1024 * 1024; // 10MB default
 
-export class SecureContext {
+export class SecureContextImpl {
     private _id: number;
 
     constructor(options?: SecureContextOptions) {
@@ -619,6 +619,7 @@ export class TLSSocket extends Socket {
     }
 
     getPeerCertificate(detailed?: boolean): PeerCertificate | {} {
+        if (this.destroyed) return {};
         const driver = this._tls
         const json = driver ? driver.getPeerCertificateJSON() : this._tlsSnapshot?.peerCertJSON
         if (json) {
@@ -730,6 +731,10 @@ export class TLSSocket extends Socket {
     }
 
     renegotiate(options: any, callback: (err: Error | null) => void): boolean {
+        if (options === null || typeof options !== 'object') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "options" argument must be of type object. Received ${options === undefined ? 'undefined' : describeReceivedValue(options)}`);
+        }
         if (callback) {
             setTimeout(() => {
                 const err = new Error('Renegotiation is not supported by rustls');
@@ -767,6 +772,10 @@ export class TLSSocket extends Socket {
      * @throws Error if export fails (e.g., TLS not connected).
      */
     exportKeyingMaterial(length: number, label: string, context?: Buffer): Buffer {
+        if (typeof label !== 'string') {
+            throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                `The "label" argument must be of type string. Received ${label === undefined ? 'undefined' : describeReceivedValue(label)}`);
+        }
         const driver = (this as any)._driver as NetSocketDriver
         if (driver) {
             const ctx = context ? new Uint8Array(context).buffer as ArrayBuffer : undefined
@@ -1208,7 +1217,7 @@ export function connect(...args: any[]): TLSSocket {
     return socket
 }
 
-export class Server extends NetServer {
+export class ServerImpl extends NetServer {
     private _secureContextId: number = 0;
     /**
      * node 的公开字段（实测 `https.createServer({}).ALPNProtocols` = `<Buffer 08 'http/1.1'>`，
@@ -1301,6 +1310,14 @@ export class Server extends NetServer {
             normalizePem(context.cert, 'cert'),
             normalizePem(context.key, 'key')
         );
+    }
+
+    setOptions(options: any): void {
+        void options.requestCert;
+        (this as any)._options = { ...(this as any)._options, ...options };
+        if (options.cert || options.key || options.pfx || options.ca) {
+            this.setSecureContext((this as any)._options as any);
+        }
     }
 
     setSecureContext(options: { key: PemInput, cert: PemInput, ca?: PemInput | PemInput[] }): void {
@@ -1551,6 +1568,24 @@ export function convertTLSV1CertToPEM(cert: string | Buffer): string {
 // node 的这些内建有 ESM default（= 模块对象）；got@16 按 `import https from 'node:https'` 取。
 // 全部写成 **getter**：本文件与 tls/http 之间有循环依赖，对象字面量的简写属性会在
 // 求值时触碰尚未初始化的绑定（某些宿主报成 `Agent is not initialized`，实测）。
+Object.defineProperty(SecureContextImpl, 'name', { value: 'SecureContext' });
+export type SecureContext = SecureContextImpl;
+export const SecureContext: typeof SecureContextImpl = new Proxy(SecureContextImpl, {
+    apply(target, _thisArg, args) {
+        return new (target as any)(...args);
+    },
+});
+SecureContext.prototype.constructor = SecureContext;
+
+Object.defineProperty(ServerImpl, 'name', { value: 'Server' });
+export type Server = ServerImpl;
+export const Server: typeof ServerImpl = new Proxy(ServerImpl, {
+    apply(target, _thisArg, args) {
+        return new (target as any)(...args);
+    },
+});
+Server.prototype.constructor = Server;
+
 export default {
     get normalizeProtocolVersion() { return normalizeProtocolVersion },
     get DEFAULT_MIN_VERSION() { return DEFAULT_MIN_VERSION },

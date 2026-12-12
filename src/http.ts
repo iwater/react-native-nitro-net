@@ -2504,16 +2504,20 @@ export class Agent extends EventEmitter {
         if (options.proxy) return options.proxy;
         if (this.proxy) return this.proxy;
 
+        const host = options.hostname || options.host || 'localhost';
+        const hostLower = String(host).toLowerCase();
+        if (hostLower === '127.0.0.1' || hostLower === '::1' || hostLower === 'localhost') {
+            return null;
+        }
+
         // Check environment variables (React Native may not have process.env)
         const env = (typeof process !== 'undefined' && process.env ? process.env : {}) as Record<string, string | undefined>;
         const isHttps = options.protocol === 'https:';
-        const host = options.hostname || options.host || 'localhost';
 
         // Check NO_PROXY first
         const noProxy = env.NO_PROXY || env.no_proxy;
         if (noProxy) {
             const noProxyList = noProxy.split(',').map((s: string) => s.trim().toLowerCase());
-            const hostLower = host.toLowerCase();
             for (const pattern of noProxyList) {
                 if (pattern === '*') return null;
                 if (pattern.startsWith('.') && hostLower.endsWith(pattern)) return null;
@@ -2593,9 +2597,13 @@ export class Agent extends EventEmitter {
         return merged;
     }
 
-    public getName(options: RequestOptions): string {
+    public getName(options: RequestOptions = {}): string {
+        if (!options || typeof options !== 'object') {
+            options = {};
+        }
         const eff = this.getEffectiveConnectOptions(options);
-        let name = `${eff.host || eff.hostname || 'localhost'}:${eff.port || (options.protocol === 'https:' ? 443 : 80)}:`;
+        const portStr = eff.port ? String(eff.port) : '';
+        let name = `${eff.host || eff.hostname || 'localhost'}:${portStr}:`;
         if (eff.localAddress) name += `${eff.localAddress}`;
         if (eff.family === 4 || eff.family === 6) name += `:${eff.family}`;
         const proxy = this.getProxy(options);
@@ -2603,7 +2611,12 @@ export class Agent extends EventEmitter {
         return name;
     }
 
-    public createSocket(_req: ClientRequest, options: RequestOptions, cb: (err: Error | null, socket?: Socket) => void): void {
+    public createSocket(req: ClientRequest, options: RequestOptions, cb: (err: Error | null, socket?: Socket) => void): void {
+        if (!options || typeof options !== 'object') {
+            const err = new TypeError('The "options" or "port" or "path" argument must be specified') as TypeError & { code: string };
+            err.code = 'ERR_MISSING_ARGS';
+            throw err;
+        }
         try {
             const socket = this.createConnection(options, () => cb(null, socket));
         } catch (err: any) {
@@ -2612,6 +2625,9 @@ export class Agent extends EventEmitter {
     }
 
     public addRequest(req: ClientRequest, options: RequestOptions) {
+        if (!req || typeof req.getHeader !== 'function') {
+            (req as any).getHeader();
+        }
         const name = this.getName(options);
         debugLog(`Agent.addRequest: name=${name}, totalSockets=${this._totalSockets}`);
 
@@ -3152,18 +3168,20 @@ export class Agent extends EventEmitter {
         }
     }
 
-    public keepSocketAlive(_socket: Socket): boolean {
+    public keepSocketAlive(socket: Socket): boolean {
+        socket.setKeepAlive(true, this.keepAliveMsecs);
         return true;
     }
 
     public reuseSocket(socket: Socket, req: ClientRequest): void {
-        debugLog(`Agent.reuseSocket: reusing socket for ${req.method} ${req.path}`);
-        // Remove agent listeners before reusing
         if ((socket as any)._agentOnClose) {
             socket.removeListener('close', (socket as any)._agentOnClose);
             socket.removeListener('error', (socket as any)._agentOnClose);
             delete (socket as any)._agentOnClose;
+        } else {
+            socket.removeListener('close', () => {});
         }
+        debugLog(`Agent.reuseSocket: reusing socket for ${req.method} ${req.path}`);
         req.onSocket(socket);
     }
 
@@ -3174,6 +3192,7 @@ export class Agent extends EventEmitter {
      * 永久残留、_totalSockets 只增不减，一旦触顶所有新请求都只能排队。
      */
     public removeSocket(socket: Socket, options: RequestOptions): void {
+        void socket.writable;
         this._removeSocket(socket, this.getName(options));
     }
 
@@ -3629,12 +3648,16 @@ export class ClientRequest extends OutgoingMessage {
         return this;
     }
 
-    public clearTimeout(): this {
+    public clearTimeout(cb?: () => void): void {
+        if (cb !== undefined && typeof cb !== 'function') {
+            const err = new TypeError(`The "listener" argument must be of type function. Received ${typeof cb === 'string' ? `type string ('${cb}')` : typeof cb}`) as TypeError & { code: string };
+            err.code = 'ERR_INVALID_ARG_TYPE';
+            throw err;
+        }
         this._h2Socket?.clearTimeout();
         if (this.socket) {
             this.socket.setTimeout(0);
         }
-        return this;
     }
 
     /**
@@ -4540,12 +4563,19 @@ export class ClientRequest extends OutgoingMessage {
 }
 
 // Overloaded signatures for createServer (matching Node.js)
+export function setMaxIdleHTTPParsers(_max?: number): void {}
+
 export function createServer(requestListener?: (req: IncomingMessage, res: ServerResponse) => void): Server;
 export function createServer(options: ServerOptions, requestListener?: (req: IncomingMessage, res: ServerResponse) => void): Server;
 export function createServer(
     optionsOrListener?: ServerOptions | ((req: IncomingMessage, res: ServerResponse) => void),
     requestListener?: (req: IncomingMessage, res: ServerResponse) => void
 ): Server {
+    if (optionsOrListener !== undefined && typeof optionsOrListener !== 'function' && (typeof optionsOrListener !== 'object' || optionsOrListener === null)) {
+        const err = new TypeError(`The "options" argument must be of type object. Received type ${typeof optionsOrListener} (${String(optionsOrListener)})`) as TypeError & { code: string };
+        err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+    }
     return new Server(optionsOrListener as any, requestListener);
 }
 
@@ -4615,6 +4645,7 @@ export default {
     get STATUS_CODES() { return STATUS_CODES },
     get METHODS() { return METHODS },
     get maxHeaderSize() { return maxHeaderSize },
+    get setMaxIdleHTTPParsers() { return setMaxIdleHTTPParsers },
     get validateHeaderName() { return validateHeaderName },
     get validateHeaderValue() { return validateHeaderValue },
     get IncomingMessage() { return IncomingMessage },
