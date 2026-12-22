@@ -48,8 +48,8 @@
 ---
 
 ### ❌ 不支持 (WontFix)
-*   **getFinished/getPeerFinished**: Rustls 不支持
+*   **getFinished/getPeerFinished**: Rustls 不支持，调用会显式抛出 `Error`
 
 ---
 
-*最后更新: 2025-12-29*
+*最后更新: 2026-12-22*
