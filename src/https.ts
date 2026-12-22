@@ -36,6 +36,7 @@ export class Server extends tls.Server {
     private _idleConnections = new Set<any>();
     public maxHeaderSize: number = 16384;
     public headersTimeout: number = 60000;
+    protected _explicitHeadersTimeout: boolean = false;
     public requestTimeout: number = 300000;
     public keepAliveTimeout: number = 5000;
     public keepAliveTimeoutBuffer: number = 1000;
@@ -61,7 +62,10 @@ export class Server extends tls.Server {
         super(options);
 
         if (opts.maxHeaderSize !== undefined) this.maxHeaderSize = opts.maxHeaderSize;
-        if (opts.headersTimeout !== undefined) this.headersTimeout = opts.headersTimeout;
+        if (opts.headersTimeout !== undefined) {
+            this.headersTimeout = opts.headersTimeout;
+            this._explicitHeadersTimeout = true;
+        }
         if (opts.requestTimeout !== undefined) this.requestTimeout = opts.requestTimeout;
         if (opts.keepAliveTimeout !== undefined) this.keepAliveTimeout = opts.keepAliveTimeout;
         if (opts.keepAliveTimeoutBuffer !== undefined) this.keepAliveTimeoutBuffer = opts.keepAliveTimeoutBuffer;

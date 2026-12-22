@@ -2049,6 +2049,7 @@ export class Server extends NetServer {
     protected _idleConnections = new Set<Socket>();
     public maxHeaderSize: number = 16384;
     public headersTimeout: number = 60000;
+    protected _explicitHeadersTimeout: boolean = false;
     public requestTimeout: number = 300000;
     public keepAliveTimeout: number = 5000;
     public keepAliveTimeoutBuffer: number = 1000;
@@ -2072,7 +2073,10 @@ export class Server extends NetServer {
         } else if (options) {
             if (options.keepAliveTimeout !== undefined) this.keepAliveTimeout = options.keepAliveTimeout;
             if (options.keepAliveTimeoutBuffer !== undefined) this.keepAliveTimeoutBuffer = options.keepAliveTimeoutBuffer;
-            if (options.headersTimeout !== undefined) this.headersTimeout = options.headersTimeout;
+            if (options.headersTimeout !== undefined) {
+                this.headersTimeout = options.headersTimeout;
+                this._explicitHeadersTimeout = true;
+            }
             if (options.requestTimeout !== undefined) this.requestTimeout = options.requestTimeout;
             if (options.maxHeaderSize !== undefined) this.maxHeaderSize = options.maxHeaderSize;
             if (options.maxRequestsPerSocket !== undefined) this.maxRequestsPerSocket = options.maxRequestsPerSocket;
@@ -2147,12 +2151,14 @@ export class Server extends NetServer {
             clearRequestTimer();
         };
 
-        /** 等请求头；超时返回 408 并断开（对齐 Node）。 */
+        /** 等请求头；超时返回 408 并断开（对齐 Node：仅未显式指定 headersTimeout 时取 min(headersTimeout, requestTimeout)）。 */
         const armHeadersTimer = () => {
             clearTimers();
             const effectiveHeadersTimeout =
                 this.headersTimeout > 0
-                    ? (this.requestTimeout > 0 ? Math.min(this.headersTimeout, this.requestTimeout) : this.headersTimeout)
+                    ? (!this._explicitHeadersTimeout && this.requestTimeout > 0
+                        ? Math.min(this.headersTimeout, this.requestTimeout)
+                        : this.headersTimeout)
                     : 0;
             if (effectiveHeadersTimeout > 0) {
                 headersTimer = setTimeout(() => {
