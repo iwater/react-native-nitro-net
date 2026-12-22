@@ -950,10 +950,10 @@ export class SocketImpl extends Duplex {
         }
 
         debugLog(`Socket.connect: target=${host}:${port}, autoSelectFamily=${this._autoSelectFamily}`);
-        return this._connect(port, host, connectionListener, options.signal);
+        return this._connect(port, host, connectionListener, options.signal, options);
     }
 
-    private _connect(port: number, host: string, listener?: () => void, signal?: AbortSignal): this {
+    private _connect(port: number, host: string, listener?: () => void, signal?: AbortSignal, options?: any): this {
         this.remotePort = port; // Store intended remote port
         if (this.connecting || this._connected) return this;
         if (!this._driver) {
@@ -980,11 +980,79 @@ export class SocketImpl extends Duplex {
         }
 
         // Nitro 驱动只收**数字**端口，且归一必须排在 handle-ref 登记**之前**：端口非法就同步
-        // 抛出，不能留下顶着 loop 的 ref。字符串端口（`url.parse()` / `new URL()` 交出来的
-        // 就是字符串，node-fetch / follow-redirects 全走这条路）原先会一路走到内核边界，在
-        // 计时器回调里抛 `NetSocketDriver.connect(...): Value is a string, expected a number`
-        // —— 报完还挂住进程（M3-T0 矩阵 F2 的真实阻塞点）。判据与共用实现见 socketPort.ts。
+        // 抛出，不能留下顶着 loop 的 ref。
         const portNumber = normalizeSocketPort(port);
+
+        const blockList = options?.blockList;
+        const checkBlocked = (addr: string, familyHint?: number): boolean => {
+            if (!blockList || typeof blockList.check !== 'function') return false;
+            const ipVer = familyHint === 6 || (familyHint !== 4 && isIPv6(addr)) ? 'ipv6' : 'ipv4';
+            if (isIP(addr) === 0) return false;
+            if (blockList.check(addr, ipVer)) {
+                const err = errWithCode(Error, 'ERR_ACCESS_DENIED', `Address ${addr} is blocked by blockList`);
+                nextTick(() => {
+                    this.connecting = false;
+                    this.emit('error', err);
+                });
+                return true;
+            }
+            return false;
+        };
+
+        const customLookup = options?.lookup;
+        if (typeof customLookup === 'function') {
+            this._loopRef.acquire();
+            let called = false;
+            const done = (err: any, addressOrList: any, familyArg?: number) => {
+                if (called) return;
+                called = true;
+                if (this.destroyed) {
+                    this._loopRef.release();
+                    return;
+                }
+                if (err) {
+                    this.connecting = false;
+                    this._loopRef.release();
+                    nextTick(() => {
+                        this.emit('lookup', err, undefined, undefined, host);
+                        this.emit('error', err);
+                    });
+                    return;
+                }
+                const first = Array.isArray(addressOrList) ? addressOrList[0] : addressOrList;
+                const resolvedAddr = first && typeof first === 'object' ? first.address : first;
+                const resolvedFamily = first && typeof first === 'object' ? first.family : familyArg;
+                if (typeof resolvedAddr !== 'string' || resolvedAddr.length === 0) {
+                    const bad = errWithCode(Error, 'ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${resolvedAddr}`);
+                    this.connecting = false;
+                    this._loopRef.release();
+                    nextTick(() => this.emit('error', bad));
+                    return;
+                }
+                this.emit('lookup', null, resolvedAddr, resolvedFamily, host);
+                if (checkBlocked(resolvedAddr, resolvedFamily)) {
+                    this._loopRef.release();
+                    return;
+                }
+                debugLog(`Socket._connect (lookup): Calling driver.connect(${resolvedAddr}, ${portNumber})`);
+                this._driver?.connect(resolvedAddr, portNumber);
+            };
+            try {
+                const lookupOpts: Record<string, any> = {
+                    hints: options?.hints ?? 1024,
+                    all: true,
+                };
+                if (options?.family !== undefined) lookupOpts.family = options.family;
+                customLookup(host, lookupOpts, done);
+            } catch (error) {
+                done(error, null);
+            }
+            return this;
+        }
+
+        if (checkBlocked(host, options?.family)) {
+            return this;
+        }
 
         // 过完全部早退守卫之后才登记 handle-ref：没真的发起连接就不该顶住 loop。
         // 释放出口是 _destroy（'close' 的唯一出口）与 resetAndDestroy。
@@ -1425,6 +1493,14 @@ export class ServerImpl extends EventEmitter {
      * 否则重听会被"已在 listening"的闸门误拒。
      */
     private _closeRequested: boolean = false;
+    private _pendingClose: boolean = false;
+
+    private _maybeEmitClose(): void {
+        if (this._pendingClose && !this._sawListening && this._sockets.size === 0) {
+            this._pendingClose = false;
+            this.emit('close');
+        }
+    }
 
     /**
      * 设置入站连接的超时（Node 的 `net.Server.setTimeout` 语义）。
@@ -1485,6 +1561,7 @@ export class ServerImpl extends EventEmitter {
             if (!this._sockets.has(socket)) return;
             this._connections--;
             this._sockets.delete(socket);
+            this._maybeEmitClose();
         });
     }
 
@@ -1499,6 +1576,7 @@ export class ServerImpl extends EventEmitter {
         if (!this._sockets.has(socket)) return;
         this._connections--;
         this._sockets.delete(socket);
+        this._maybeEmitClose();
     }
 
     constructor(options?: any, connectionListener?: (socket: Socket) => void) {
@@ -1619,7 +1697,13 @@ export class ServerImpl extends EventEmitter {
                     this._closeRequested = false;
                     this._listenPath = undefined;
                     this._loopRef.release();
-                    this.emit('close');
+                    if (this._sockets.size === 0) {
+                        this._pendingClose = false;
+                        this.emit('close');
+                    } else {
+                        // 对齐 Node v22：等待所有已建立连接关闭后再发 'close' / 触发 close(cb)
+                        this._pendingClose = true;
+                    }
                     break;
             }
         };
@@ -1761,6 +1845,7 @@ export class ServerImpl extends EventEmitter {
         this._loopRef.acquire();
         // #81：node 在 fd / pipe / 端口（无 host）三种形态里**同步**建好 `_handle`，
         // 带 host 时它先 `dns.lookup` ⇒ 同一 tick 的第二次 listen **不抛**（实测）。
+        this._pendingClose = false;
         this._listenHandlePending = handle !== undefined || !!_path || _host === undefined;
         try {
             if (handle && typeof handle.fd === 'number') {
@@ -1783,21 +1868,9 @@ export class ServerImpl extends EventEmitter {
     }
 
     /**
-     * 停止接受新连接（**对齐 Node**）。
-     *
-     * ⚠️ 与旧实现的差异：旧实现会 `for (const s of this._sockets) s.destroy()` ——
-     * 把所有已建立的连接一起销毁。那与 Node 的 `server.close()` 语义不同，并且会
-     * 制造「在途 native write 被销毁」的场景：`Socket._destroy` 会给它的回调一个
-     * `Error('Socket destroyed')`，在 RN 上表现为**未捕获错误 / 红屏**
-     * （实测来源：示例 App 在响应回调里 `close()`）。
-     * Node 下那段代码永远走不到那条路径（`close()` 不碰已建立的连接），
-     * 所以这里对齐 Node：**只停止接受新连接，已建立的连接自然结束**。
+     * 停止接受新连接，并在所有已建立连接结束后触发 `'close'` / `callback`（对齐 Node v22）。
      *
      * 想立刻掐断所有连接用 [`closeAllConnections()`]（对齐 Node 18.2+）。
-     *
-     * 已知偏差（保留，未对齐）：Node 的 `close(cb)` 会等**所有连接结束**才回调；
-     * 这里 `'close'` 仍随监听器关闭而发射（回调不等连接）。要等连接结束，
-     * 自己监听各连接的 `'close'`，或先 `closeAllConnections()`。
      */
     close(callback?: (err?: Error) => void): this {
         const wasListening = this.listening;
@@ -1821,11 +1894,13 @@ export class ServerImpl extends EventEmitter {
      * 但要知道它会打断在途的写（调用方可能因此收到 `Socket destroyed`）。
      */
     closeAllConnections(): void {
-        for (const socket of this._sockets) {
-            socket.destroy();
-        }
+        const sockets = Array.from(this._sockets);
         this._sockets.clear();
         this._connections = 0;
+        for (const socket of sockets) {
+            socket.destroy();
+        }
+        this._maybeEmitClose();
     }
 
     address(): { port: number; family: string; address: string } | string | null {
