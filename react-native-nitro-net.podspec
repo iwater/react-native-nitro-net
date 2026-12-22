@@ -26,6 +26,13 @@ Pod::Spec.new do |s|
   
   # Add vendored xcframework (Rust binary)
   s.vendored_frameworks = "ios/Frameworks/RustCNet.xcframework"
+
+  s.prepare_command = <<-CMD
+    # Remove macOS AppleDouble (._*) resource fork files that break codesign if extracted from a tarball.
+    if [ -d "ios/Frameworks/RustCNet.xcframework" ]; then
+      find "ios/Frameworks/RustCNet.xcframework" -name "._*" -delete
+    fi
+  CMD
   
   s.pod_target_xcconfig = {
     "HEADER_SEARCH_PATHS" => [
