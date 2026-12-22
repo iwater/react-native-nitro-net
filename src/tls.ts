@@ -652,7 +652,7 @@ export class TLSSocket extends Socket {
             const error: any = new Error(
                 'TLS session bytes are only available on impersonated (btls) connections: ' +
                 'rustls exposes no public session serializer (Tls13ClientSessionValue). ' +
-                'The default rustls backend uses an internal in-memory session cache only.'
+                'The default rustls backend does not resume sessions today.'
             )
             error.code = 'ERR_NOT_SUPPORTED'
             throw error
@@ -678,7 +678,7 @@ export class TLSSocket extends Socket {
             const error: any = new Error(
                 'TLS session bytes can only be injected into impersonated (btls) connections: ' +
                 'rustls exposes no public session deserializer, so node\'s SSL_SESSION DER cannot ' +
-                'be consumed. The default rustls backend uses an internal in-memory session cache only.'
+                'be consumed. The default rustls backend does not resume sessions today.'
             )
             error.code = 'ERR_NOT_SUPPORTED'
             throw error

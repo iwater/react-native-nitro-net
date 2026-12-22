@@ -2147,14 +2147,26 @@ export class Server extends NetServer {
             clearRequestTimer();
         };
 
-        /** 等请求头；超时即断开（半开的连接不能一直占着）。 */
+        /** 等请求头；超时返回 408 并断开（对齐 Node）。 */
         const armHeadersTimer = () => {
             clearTimers();
-            if (this.headersTimeout > 0) {
+            const effectiveHeadersTimeout =
+                this.headersTimeout > 0
+                    ? (this.requestTimeout > 0 ? Math.min(this.headersTimeout, this.requestTimeout) : this.headersTimeout)
+                    : 0;
+            if (effectiveHeadersTimeout > 0) {
                 headersTimer = setTimeout(() => {
-                    debugLog(`Server: headersTimeout (${this.headersTimeout}ms) reached, destroying connection`);
-                    socket.destroy();
-                }, this.headersTimeout);
+                    debugLog(`Server: headersTimeout (${effectiveHeadersTimeout}ms) reached, closing connection`);
+                    if (socket.destroyed) return;
+                    if (socket.writable && (!res || !res.headersSent)) {
+                        socket.write(
+                            'HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+                            () => socket.destroy()
+                        );
+                    } else {
+                        socket.destroy();
+                    }
+                }, effectiveHeadersTimeout);
             }
         };
 
@@ -2313,6 +2325,11 @@ export class Server extends NetServer {
             const _bodyToPush = req && !_upgradeHeadDropped && bodyBuf && bodyBuf.length > 0
                 ? bodyBuf : null;
             const _isComplete = !!(req && parsed.complete);
+            if (_isComplete) {
+                // Node 定义的 requestTimeout 是“接收完整请求”的超时，收到完整请求后应清除，
+                // 避免慢响应被误杀。
+                clearRequestTimer();
+            }
             const _trailers = parsed.trailers;
             const _rawTrailers = parsed.raw_trailers;
             const _reqRef = req;
@@ -2439,6 +2456,7 @@ export class Server extends NetServer {
      * 重写会遮蔽基类同名成员，`instanceof` 变真而行为还是旧的那份转发（假象）。
      */
     close(callback?: (err?: Error) => void): this {
+        this.closeIdleConnections();
         super.close(callback);
         return this;
     }

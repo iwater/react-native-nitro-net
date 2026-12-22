@@ -33,11 +33,14 @@ function formatReceived(value: unknown): string {
 
 export class Server extends tls.Server {
     private _httpConnections = new Set<any>();
+    private _idleConnections = new Set<any>();
     public maxHeaderSize: number = 16384;
     public headersTimeout: number = 60000;
+    public requestTimeout: number = 300000;
     public keepAliveTimeout: number = 5000;
+    public keepAliveTimeoutBuffer: number = 1000;
+    public maxRequestsPerSocket: number = 0;
     public timeout: number | undefined = 0;
-    // 同 http.Server：requestTimeout / maxRequestsPerSocket 这两个从未生效的字段已删除（Task 26）
 
     constructor(options?: any, requestListener?: (req: http.IncomingMessage, res: http.ServerResponse) => void) {
         if (typeof options === 'function') {
@@ -56,6 +59,13 @@ export class Server extends tls.Server {
         const callerChose = !!(opts.ALPNProtocols || opts.ALPNCallback);
         options = { ALPNProtocols: callerChose ? undefined : ['http/1.1'], ...opts };
         super(options);
+
+        if (opts.maxHeaderSize !== undefined) this.maxHeaderSize = opts.maxHeaderSize;
+        if (opts.headersTimeout !== undefined) this.headersTimeout = opts.headersTimeout;
+        if (opts.requestTimeout !== undefined) this.requestTimeout = opts.requestTimeout;
+        if (opts.keepAliveTimeout !== undefined) this.keepAliveTimeout = opts.keepAliveTimeout;
+        if (opts.keepAliveTimeoutBuffer !== undefined) this.keepAliveTimeoutBuffer = opts.keepAliveTimeoutBuffer;
+        if (opts.maxRequestsPerSocket !== undefined) this.maxRequestsPerSocket = opts.maxRequestsPerSocket;
 
         if (requestListener) {
             this.on('request', requestListener);
@@ -76,6 +86,12 @@ export class Server extends tls.Server {
         // 保留这个显式覆盖（而不是直接删掉）是为了让 tsc 校验基类方法确实存在。
         this.timeout = ms;
         super.setTimeout(ms as any, callback);
+        return this;
+    }
+
+    public close(callback?: (err?: Error) => void): this {
+        this.closeIdleConnections();
+        super.close(callback);
         return this;
     }
 
