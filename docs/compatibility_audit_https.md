@@ -47,8 +47,10 @@ The `https` module now provides full API compatibility. It correctly extends `tl
 | `server.listen([port])` | ✅ Supported | Inherited from `tls.Server`. |
 | `server.setTimeout()` | ✅ Supported | Delegates to the underlying `net.Server`. |
 | `server.headersTimeout` | ✅ Supported | Default: 60000ms. |
-| `server.requestTimeout` | ❌ Not Implemented | Removed; not currently enforced. |
+| `server.requestTimeout` | ✅ Supported | Default: 300000ms (0 disables). |
 | `server.keepAliveTimeout` | ✅ Supported | Default: 5000ms. |
+| `server.keepAliveTimeoutBuffer` | ✅ Supported | Default: 1000ms. |
+| `server.maxRequestsPerSocket` | ✅ Supported | Default: 0 (unlimited). |
 | `server[Symbol.asyncDispose]` | ✅ Supported | Clean resource teardown. |
 | `options.SNICallback` | ⚠️ Warning | Warning emitted; use `addContext()` for SNI. |
 | `event: 'request'` | ✅ Supported | Standard HTTP request processing. |

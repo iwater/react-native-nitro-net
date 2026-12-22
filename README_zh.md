@@ -121,7 +121,7 @@ server.listen(443);
 ```
 
 *   **高级特性**: 支持 Wireshark 的 `keylog` 事件重发、会话恢复（`setSession` / `getSession`，仅在启用 Chrome 指纹伪装的 BoringSSL 连接下可用；默认 Rustls 路径会抛出 `ERR_NOT_SUPPORTED`）、Unix 路径支持以及 `asyncDispose`。
-*   **性能调优**: 可配置 `headersTimeout` 和 `keepAliveTimeout`（`requestTimeout` / `maxRequestsPerSocket` 当前未实现）。
+*   **性能调优**: 可配置 `headersTimeout`、`keepAliveTimeout`、`keepAliveTimeoutBuffer`、`requestTimeout` 和 `maxRequestsPerSocket`。
 *   **资源管理**: 引入 LoopRef 机制保持事件循环活跃，平滑释放 native socket 和 Unix domain socket 资源。
 
 ### HTTP / HTTPS 请求

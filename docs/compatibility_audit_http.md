@@ -60,9 +60,10 @@ The module provides full feature parity, including `Agent` connection pooling, d
 | `server.setTimeout()` | ✅ Supported | Delegates to underlying `net.Server`. |
 | `server.maxHeaderSize` | ✅ Supported | Default: 16KB. |
 | `server.headersTimeout` | ✅ Supported | Default: 60s. |
-| `server.requestTimeout` | ❌ Not Implemented | Removed; not currently enforced. |
+| `server.requestTimeout` | ✅ Supported | Default: 300s (0 disables). |
 | `server.keepAliveTimeout` | ✅ Supported | Default: 5s. |
-| `server.maxRequestsPerSocket` | ❌ Not Implemented | Removed; not currently enforced. |
+| `server.keepAliveTimeoutBuffer` | ✅ Supported | Default: 1s. |
+| `server.maxRequestsPerSocket` | ✅ Supported | Default: 0 (unlimited). |
 | `server.listening` | ✅ Supported | |
 | `server.maxConnections` | ✅ Supported | Manually managed. |
 | `event: 'request'` | ✅ Supported | |

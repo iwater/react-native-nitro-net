@@ -126,7 +126,7 @@ server.listen(443);
 ```
 
 *   **Advanced Features**: Supports Wireshark `keylog` event re-emission, session ticket resumption (`setSession` / `getSession` on impersonated BoringSSL connections only; the default Rustls path throws `ERR_NOT_SUPPORTED`), Unix path targets, and `asyncDispose`.
-*   **Performance Tuning**: Configurable `headersTimeout` and `keepAliveTimeout` (`requestTimeout` / `maxRequestsPerSocket` are not currently implemented).
+*   **Performance Tuning**: Configurable `headersTimeout`, `keepAliveTimeout`, `keepAliveTimeoutBuffer`, `requestTimeout`, and `maxRequestsPerSocket`.
 *   **Resource Management**: Integrates LoopRef to keep the runtime loop alive, releasing native sockets and Unix socket files cleanly.
 
 ### HTTP / HTTPS Requests
