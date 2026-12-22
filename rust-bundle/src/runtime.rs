@@ -89,24 +89,26 @@ lazy_static! {
     ///
     /// `#75` 需要它：`rustls::RootCertStore` 里的锚点只有 subject/SPKI
     /// （`pki_types::TrustAnchor` 没有整证书字段），补不出 node 那条「根」。
-    /// 系统根库给的是完整证书 ⇒ 用它；编译进来的 `webpki_roots` 给不出，
-    /// 所以那条来源上 #75 会安静回落到对端链（见 verified_chain.rs 头注释）。
+    /// 使用 `webpki-root-certs`（含完整 DER）叠加系统根库，保证默认信任库
+    /// 下的验证链都能补齐根证书。
     pub static ref DEFAULT_ROOT_CERTS: Arc<Vec<rustls::pki_types::CertificateDer<'static>>> = {
         let mut out: Vec<rustls::pki_types::CertificateDer<'static>> = Vec::new();
+        for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+            out.push(cert.clone().into_owned());
+        }
         for cert in rustls_native_certs::load_native_certs().certs {
             out.push(cert);
         }
         Arc::new(out)
     };
 
-    /// 默认客户端 RootCertStore（webpki 根 + 系统证书），进程内只加载一次
+    /// 默认客户端 RootCertStore（webpki 完整 DER 根 + 系统证书），进程内只加载一次
     ///
     /// `rustls_native_certs::load_native_certs()` 在 macOS/iOS 上会查 Keychain、阻塞
     /// worker 数十毫秒；原先每条"无 secure-context"的 TLS 连接都要做一次，还要重建
     /// 整个 store（R-H9）。缓存之后每次连接只是 `Arc::clone`（O(1)）。
     pub static ref DEFAULT_ROOT_STORE: Arc<rustls::RootCertStore> = {
         let mut store = rustls::RootCertStore::empty();
-        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for cert in DEFAULT_ROOT_CERTS.iter() {
             let _ = store.add(cert.clone());
         }

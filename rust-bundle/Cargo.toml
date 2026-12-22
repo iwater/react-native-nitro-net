@@ -17,7 +17,6 @@ impersonate = [
     "dep:btls",
     "dep:tokio-btls",
     "dep:brotli-decompressor",
-    "dep:webpki-root-certs",
     "dep:http2",
 ]
 
@@ -41,7 +40,7 @@ rustls-pemfile = "2.1"
 btls = { package = "phantom-btls", version = "0.5.6-phantom.17", optional = true }
 tokio-btls = { package = "phantom-tokio-btls", version = "0.5.6-phantom.17", optional = true }
 brotli-decompressor = { version = "4", optional = true }
-webpki-root-certs = { version = "1.0", optional = true }
+webpki-root-certs = "1.0"
 base64 = "0.22"
 http2 = { version = "=0.5.20", features = ["unstable"], optional = true }
 webpki-roots = "0.26"
