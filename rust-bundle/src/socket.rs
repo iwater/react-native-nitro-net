@@ -449,22 +449,49 @@ pub fn format_node_error(syscall: &str, target: &str, e: &std::io::Error) -> Str
 
 /// Handles a standard TCP socket connection with DNS resolution and multiple address retry
 pub async fn handle_socket_connection(id: u32, host: String, port: u16) {
-    debug!("Connecting to {}:{}", host, port);
+    handle_socket_connection_with_options(id, host, port, None, None, None).await;
+}
 
-    // 用 **元组** (host, port) 而不是拼好的 "host:port" 字符串。
-    //
-    // 原计划（Task 31 Step 3 ①）要求 IPv6 字面量加方括号（`[::1]:443`），理由是
-    // `::1:443` 会被当成一个单独的 IPv6 地址。实测**不成立**：`ToSocketAddrs for str`
-    // 先试 `SocketAddr::from_str`（失败），再按最后一个 ':' 拆成 (host, port)，
-    // 22 组（::1 / :: / fe80::1 / 2001:db8::1 / ::ffff:1.2.3.4 / 1:: …）× 2 端口
-    // 全部解析正确。而且**加括号反而会坏**：带 zone id 的 `::1%lo0` 加括号后
-    // lookup_host 直接报 "nodename nor servname provided"（不加括号与元组形式都正常）。
-    // 所以正确做法是干脆不拼字符串——元组形式对 v4 / v6 / 主机名 / zone id 全等价
-    // 且无歧义（server.rs 的监听地址解析本来就是这么写的）。
-    // 回归锁定见 tests/ipv6_addr_tests.rs。
+pub async fn handle_socket_connection_with_options(
+    id: u32,
+    host: String,
+    port: u16,
+    local_addr: Option<String>,
+    local_port: Option<u16>,
+    family: Option<u8>,
+) {
+    debug!(
+        "Connecting to {}:{} (local={:?}:{:?}, family={:?})",
+        host, port, local_addr, local_port, family
+    );
+
+    let parsed_local_ip: Option<std::net::IpAddr> = match local_addr.as_deref() {
+        Some(raw) if !raw.is_empty() => {
+            let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+            match trimmed.parse::<std::net::IpAddr>() {
+                Ok(ip) => Some(ip),
+                Err(e) => {
+                    emit_event(
+                        id,
+                        NET_EVENT_ERROR,
+                        format!("Invalid localAddress '{}': {}", raw, e).as_bytes(),
+                    );
+                    return;
+                }
+            }
+        }
+        _ => None,
+    };
+
     match tokio::net::lookup_host((host.as_str(), port)).await {
         Ok(addrs) => {
-            let addrs: Vec<_> = addrs.collect();
+            let addrs: Vec<_> = addrs
+                .filter(|addr| match family {
+                    Some(4) => addr.is_ipv4(),
+                    Some(6) => addr.is_ipv6(),
+                    _ => true,
+                })
+                .collect();
             if addrs.is_empty() {
                 emit_event(id, NET_EVENT_ERROR, "DNS resolution returned no addresses".as_bytes());
                 return;
@@ -473,15 +500,43 @@ pub async fn handle_socket_connection(id: u32, host: String, port: u16) {
             // Emit lookup event for the first address
             let first_addr = &addrs[0];
             let ip = first_addr.ip().to_string();
-            let family = if first_addr.is_ipv6() { 6 } else { 4 };
-            let lookup_data = format!("{},{},{}", ip, family, host);
+            let resolved_family = if first_addr.is_ipv6() { 6 } else { 4 };
+            let lookup_data = format!("{},{},{}", ip, resolved_family, host);
             emit_event(id, NET_EVENT_LOOKUP, lookup_data.as_bytes());
 
             // Try all addresses until one succeeds
             let mut last_error: Option<(std::net::SocketAddr, std::io::Error)> = None;
             for addr in addrs {
                 debug!("Trying to connect to {}", addr);
-                match TcpStream::connect(addr).await {
+                let result = if parsed_local_ip.is_some() || local_port.is_some() {
+                    let socket = if addr.is_ipv6() {
+                        tokio::net::TcpSocket::new_v6()
+                    } else {
+                        tokio::net::TcpSocket::new_v4()
+                    };
+                    match socket {
+                        Ok(sock) => {
+                            let bind_ip = parsed_local_ip.unwrap_or_else(|| {
+                                if addr.is_ipv6() {
+                                    std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                                } else {
+                                    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                                }
+                            });
+                            let bind_addr =
+                                std::net::SocketAddr::new(bind_ip, local_port.unwrap_or(0));
+                            if let Err(e) = sock.bind(bind_addr) {
+                                Err(e)
+                            } else {
+                                sock.connect(addr).await
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    TcpStream::connect(addr).await
+                };
+                match result {
                     Ok(stream) => {
                         debug!("Connected to {}", addr);
                         // Initialize tasks and context BEFORE emitting NET_EVENT_CONNECT

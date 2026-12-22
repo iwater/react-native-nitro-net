@@ -104,6 +104,16 @@ void net_connect(uint32_t id, const char *host, int port);
 
 /// # Safety
 ///
+/// `host` 须为有效的 NUL 结尾字符串；`local_addr` 可为 null 或有效的 NUL 结尾字符串。
+void net_connect_with_options(uint32_t id,
+                              const char *host,
+                              int port,
+                              const char *local_addr,
+                              int local_port,
+                              int family);
+
+/// # Safety
+///
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），
 /// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 void net_connect_tls(uint32_t id,
@@ -370,9 +380,10 @@ void net_socket_enable_keylog(uint32_t id);
 
 /// # Safety
 ///
-/// 指针参数须指向有效内存（字符串以 NUL 结尾），
-/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
-uintptr_t net_server_get_ticket_keys(uint32_t _sc_id, uint8_t *_buf, uintptr_t _len);
+/// 指针参数须指向至少 `len` 字节的可写内存（或为 null 以查询所需长度）。
+uintptr_t net_server_get_ticket_keys(uint32_t sc_id,
+                                     uint8_t *buf,
+                                     uintptr_t len);
 
 /// # Safety
 ///
@@ -601,6 +612,8 @@ int net_http_parser_feed(uint32_t id,
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），
 /// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 uintptr_t net_http_parser_get_body(uint32_t id, uint8_t *buf, uintptr_t len);
+
+void net_http_parser_set_max_header_size(uint32_t id, uintptr_t max_header_size);
 
 void net_http_parser_destroy(uint32_t id);
 

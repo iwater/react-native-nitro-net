@@ -1026,6 +1026,25 @@ export class SocketImpl extends Duplex {
             return false;
         };
 
+        const callDriverConnect = (targetHost: string) => {
+            const hasConnectOpts =
+                options?.localAddress !== undefined ||
+                options?.localPort !== undefined ||
+                options?.family === 4 ||
+                options?.family === 6;
+            if (hasConnectOpts && typeof (this._driver as any)?.connectWithOptions === 'function') {
+                (this._driver as any).connectWithOptions(
+                    targetHost,
+                    portNumber,
+                    options?.localAddress,
+                    options?.localPort,
+                    options?.family
+                );
+            } else {
+                this._driver?.connect(targetHost, portNumber);
+            }
+        };
+
         const customLookup = options?.lookup;
         if (typeof customLookup === 'function') {
             this._loopRef.acquire();
@@ -1062,7 +1081,7 @@ export class SocketImpl extends Duplex {
                     return;
                 }
                 debugLog(`Socket._connect (lookup): Calling driver.connect(${resolvedAddr}, ${portNumber})`);
-                this._driver?.connect(resolvedAddr, portNumber);
+                callDriverConnect(resolvedAddr);
             };
             try {
                 const lookupOpts: Record<string, any> = {
@@ -1085,7 +1104,7 @@ export class SocketImpl extends Duplex {
         // 释放出口是 _destroy（'close' 的唯一出口）与 resetAndDestroy。
         this._loopRef.acquire();
         debugLog(`Socket._connect: Calling driver.connect(${host}, ${portNumber})`);
-        this._driver?.connect(host, portNumber);
+        callDriverConnect(host);
         return this;
     }
 

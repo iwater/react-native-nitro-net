@@ -238,6 +238,7 @@ pub struct HttpParser {
     is_chunked: bool,
     expected_body_len: Option<usize>,
     body_received: usize,
+    max_header_size: usize,
 }
 
 impl HttpParser {
@@ -249,7 +250,12 @@ impl HttpParser {
             is_chunked: false,
             expected_body_len: None,
             body_received: 0,
+            max_header_size: MAX_HEADER_SIZE,
         }
+    }
+
+    pub fn set_max_header_size(&mut self, max_header_size: usize) {
+        self.max_header_size = max_header_size;
     }
 
     /// 当前缓冲里**属于 head 的字节数**：找到 `\r\n\r\n` 就截止到它（含），
@@ -298,14 +304,14 @@ impl HttpParser {
         // body 阶段不设限：body 会被逐 chunk drain，chunked 路径由 Task 1 的校验保护。
         if !self.headers_parsed {
             let head_len = self.head_len();
-            if head_len > MAX_HEADER_SIZE {
+            if self.max_header_size > 0 && head_len > self.max_header_size {
                 // 错误码对齐 node 的 http_parser（`HPE_HEADER_OVERFLOW`）：上层据此回
                 // **431** 而不是 400。message 用 node 的**原文**（不带字节数 —— node 也不带），
                 // 具体字节数只进日志：`err.message` 是要与 node 逐字比对的判据。
                 log::debug!(
                     "HttpParser: head section is {} bytes, exceeds {}",
                     head_len,
-                    MAX_HEADER_SIZE
+                    self.max_header_size
                 );
                 return Err(
                     "HPE_HEADER_OVERFLOW: Parse Error: Header overflow".to_string()

@@ -65,6 +65,17 @@ public:
     net_connect(_id, host.c_str(), static_cast<int>(port));
   }
 
+  void connectWithOptions(const std::string &host, double port,
+                          const std::optional<std::string> &localAddress,
+                          std::optional<double> localPort,
+                          std::optional<double> family) override {
+    const char *la = localAddress.has_value() ? localAddress->c_str() : nullptr;
+    int lp = localPort.has_value() ? static_cast<int>(localPort.value()) : 0;
+    int fam = family.has_value() ? static_cast<int>(family.value()) : 0;
+    net_connect_with_options(_id, host.c_str(), static_cast<int>(port), la, lp,
+                             fam);
+  }
+
   void connectTLS(const std::string &host, double port,
                   const std::optional<std::string> &serverName,
                   std::optional<bool> rejectUnauthorized) override {

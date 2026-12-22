@@ -82,6 +82,12 @@ public:
     }
   }
 
+  void setMaxHeaderSize(double maxHeaderSize) override {
+    if (maxHeaderSize >= 0) {
+      net_http_parser_set_max_header_size(_id, static_cast<size_t>(maxHeaderSize));
+    }
+  }
+
 private:
   uint32_t _id;
 };

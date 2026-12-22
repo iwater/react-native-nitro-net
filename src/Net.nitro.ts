@@ -28,6 +28,7 @@ export enum NetSocketEvent {
 export interface NetSocketDriver extends HybridObject<{ ios: 'swift', android: 'kotlin' }> {
     readonly id: number
     connect(host: string, port: number): void
+    connectWithOptions(host: string, port: number, localAddress?: string, localPort?: number, family?: number): void
     connectTLS(host: string, port: number, serverName?: string, rejectUnauthorized?: boolean): void
     connectTLSWithContext(host: string, port: number, serverName?: string, rejectUnauthorized?: boolean, secureContextId?: number): void
     connectTLSWithProxy(
@@ -284,6 +285,10 @@ export interface HttpParser extends HybridObject<{ ios: 'swift', android: 'kotli
      * @returns HttpParsedMessage containing the JSON metadata and optional binary body
      */
     feed(data: ArrayBuffer): HttpParsedMessage
+    /**
+     * Set maximum header section size in bytes (0 disables the limit).
+     */
+    setMaxHeaderSize(maxHeaderSize: number): void
 }
 
 /**

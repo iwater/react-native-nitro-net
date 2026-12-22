@@ -226,6 +226,56 @@ pub unsafe extern "C" fn net_connect(id: u32, host: *const c_char, port: c_int) 
 
 /// # Safety
 ///
+/// `host` 须为有效的 NUL 结尾字符串；`local_addr` 可为 null 或有效的 NUL 结尾字符串。
+#[no_mangle]
+pub unsafe extern "C" fn net_connect_with_options(
+    id: u32,
+    host: *const c_char,
+    port: c_int,
+    local_addr: *const c_char,
+    local_port: c_int,
+    family: c_int,
+) {
+    if host.is_null() { return; }
+    let host_str = unsafe { CStr::from_ptr(host).to_string_lossy().into_owned() };
+
+    if !(0..=65535).contains(&port) {
+        emit_event(id, NET_EVENT_ERROR, format!("Invalid port: {}", port).as_bytes());
+        return;
+    }
+
+    let local_addr_opt = if local_addr.is_null() {
+        None
+    } else {
+        let s = unsafe { CStr::from_ptr(local_addr).to_string_lossy().into_owned() };
+        if s.is_empty() { None } else { Some(s) }
+    };
+    let local_port_opt = if (1..=65535).contains(&local_port) {
+        Some(local_port as u16)
+    } else {
+        None
+    };
+    let family_opt = match family {
+        4 => Some(4u8),
+        6 => Some(6u8),
+        _ => None,
+    };
+
+    get_runtime().spawn(async move {
+        crate::socket::handle_socket_connection_with_options(
+            id,
+            host_str,
+            port as u16,
+            local_addr_opt,
+            local_port_opt,
+            family_opt,
+        )
+        .await;
+    });
+}
+
+/// # Safety
+///
 /// 指针参数须指向有效内存（字符串以 NUL 结尾），
 /// 且在本函数返回前不被释放或改写 —— 违反即 UB。
 #[no_mangle]
@@ -3010,6 +3060,13 @@ pub unsafe extern "C" fn net_http_parser_get_body(id: u32, buf: *mut u8, len: us
         }
     }
     0
+}
+
+#[no_mangle]
+pub extern "C" fn net_http_parser_set_max_header_size(id: u32, max_header_size: usize) {
+    if let Some(parser) = HTTP_PARSER_MAP.get(&id) {
+        parser.lock().unwrap().parser.set_max_header_size(max_header_size);
+    }
 }
 
 #[no_mangle]

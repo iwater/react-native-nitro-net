@@ -2106,6 +2106,9 @@ export class Server extends NetServer {
         let req: IncomingMessage | null = null;
         let res: ServerResponse | null = null;
         const parser = Driver.createHttpParser(0); // 0 = Request mode
+        if (typeof (parser as any).setMaxHeaderSize === 'function') {
+            (parser as any).setMaxHeaderSize(this.maxHeaderSize);
+        }
         // @ts-ignore
         let bodyBytesRead = 0;
         // @ts-ignore
