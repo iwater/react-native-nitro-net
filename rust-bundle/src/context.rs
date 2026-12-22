@@ -209,15 +209,15 @@ impl SecureContext {
             return None;
         };
 
-        // Ticket keys support
+        let mut config = config;
+        // Ticket keys support (rustls 0.23 `ProducesTickets` backed by ring AES-256-GCM)
         let ticket_keys_guard = self.ticket_keys.lock().unwrap();
         if let Some(keys) = &*ticket_keys_guard {
-            if keys.len() >= 32 {
-                 // TODO: implement ticket key management for rustls 0.23
+            if let Some(ticketer) = StaticTicketKeys::from_bytes(keys) {
+                config.ticketer = Arc::new(ticketer);
             }
         }
 
-        let mut config = config;
         config.session_storage = crate::runtime::SERVER_SESSION_STORE.clone();
         // #84：node 的 https server 默认对 h1 客户端回答 `http/1.1`，`tls.Server` 按
         // `ALPNProtocols` 回选（**服务端偏好序**）；没有交集时握手失败（alert 120）。
@@ -340,10 +340,133 @@ pub fn parse_alpn_wire(bytes: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
+/// Static TLS session ticket key implementation for rustls 0.23 using ring AES-256-GCM.
+///
+/// Wire format: `[key_name: 16][nonce: 12][ciphertext + 16-byte GCM tag]`.
+struct StaticTicketKeys {
+    key_name: [u8; 16],
+    key: ring::aead::LessSafeKey,
+    rng: ring::rand::SystemRandom,
+}
+
+impl std::fmt::Debug for StaticTicketKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticTicketKeys")
+            .field("key_name", &hex::encode(self.key_name))
+            .finish()
+    }
+}
+
+impl StaticTicketKeys {
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 32 {
+            return None;
+        }
+        let mut key_name = [0u8; 16];
+        key_name.copy_from_slice(&bytes[0..16]);
+        let key_bytes: [u8; 32] = if bytes.len() >= 48 {
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&bytes[16..48]);
+            k
+        } else {
+            let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+            let mut k = [0u8; 32];
+            k.copy_from_slice(digest.as_ref());
+            k
+        };
+        let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key_bytes).ok()?;
+        Some(Self {
+            key_name,
+            key: ring::aead::LessSafeKey::new(unbound),
+            rng: ring::rand::SystemRandom::new(),
+        })
+    }
+}
+
+impl rustls::server::ProducesTickets for StaticTicketKeys {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    fn lifetime(&self) -> u32 {
+        300
+    }
+
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        use ring::rand::SecureRandom;
+        let mut nonce_bytes = [0u8; 12];
+        self.rng.fill(&mut nonce_bytes).ok()?;
+        let nonce = ring::aead::Nonce::assume_unique_for_key(nonce_bytes);
+        let mut in_out = plain.to_vec();
+        self.key
+            .seal_in_place_append_tag(nonce, ring::aead::Aad::from(&self.key_name), &mut in_out)
+            .ok()?;
+        let mut out = Vec::with_capacity(16 + 12 + in_out.len());
+        out.extend_from_slice(&self.key_name);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&in_out);
+        Some(out)
+    }
+
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+        if cipher.len() < 16 + 12 + 16 {
+            return None;
+        }
+        // Check key name without early return timing leak on content
+        let mut diff = 0u8;
+        for i in 0..16 {
+            diff |= cipher[i] ^ self.key_name[i];
+        }
+        if diff != 0 {
+            return None;
+        }
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes.copy_from_slice(&cipher[16..28]);
+        let nonce = ring::aead::Nonce::assume_unique_for_key(nonce_bytes);
+        let mut in_out = cipher[28..].to_vec();
+        let plain = self
+            .key
+            .open_in_place(nonce, ring::aead::Aad::from(&self.key_name), &mut in_out)
+            .ok()?;
+        Some(plain.to_vec())
+    }
+}
+
 // clippy::new_without_default：有 `pub fn new()` 就该有 `Default`，
 // 否则 `Default::default()` 拿不到这个类型。直接委托给 `new()`，两边不会漂移。
 impl Default for SecureContext {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod ticket_key_tests {
+    use super::StaticTicketKeys;
+    use rustls::server::ProducesTickets;
+
+    #[test]
+    fn ticket_keys_round_trip_and_reject_tampering() {
+        let key_a = [0x11u8; 48];
+        let key_b = [0x22u8; 48];
+        let a = StaticTicketKeys::from_bytes(&key_a).expect("valid 48-byte key");
+        let b = StaticTicketKeys::from_bytes(&key_b).expect("valid 48-byte key");
+        assert!(StaticTicketKeys::from_bytes(&[0u8; 16]).is_none());
+
+        let plain = b"session-ticket-payload";
+        let ct = a.encrypt(plain).expect("encrypt should succeed");
+        assert_eq!(a.decrypt(&ct).as_deref(), Some(plain.as_slice()));
+        assert!(b.decrypt(&ct).is_none());
+
+        let mut tampered = ct.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(a.decrypt(&tampered).is_none());
+        assert!(a.decrypt(&[0u8; 10]).is_none());
+
+        // 32-byte key path also works via SHA-256 derivation
+        let short = StaticTicketKeys::from_bytes(&[0x33u8; 32]).expect("valid 32-byte key");
+        let ct2 = short.encrypt(plain).expect("encrypt should succeed");
+        assert_eq!(short.decrypt(&ct2).as_deref(), Some(plain.as_slice()));
     }
 }
