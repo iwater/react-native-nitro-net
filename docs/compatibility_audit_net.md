@@ -24,8 +24,8 @@ Core functionality for TCP/IPC Clients and Servers is fully implemented. The mod
 | `net.isIP()` | ✅ Supported | Returns 4, 6, or 0. |
 | `net.isIPv4()` | ✅ Supported | Returns boolean. |
 | `net.isIPv6()` | ✅ Supported | Returns boolean. |
-| `net.getDefaultAutoSelectFamily()` | ✅ Supported | Returns default `autoSelectFamily` behavior. |
-| `net.setDefaultAutoSelectFamily()` | ✅ Supported | Sets default `autoSelectFamily` behavior. |
+| `net.getDefaultAutoSelectFamily()` | ⚠️ Partial | API surface only; no Happy Eyeballs dual-stack racing. |
+| `net.setDefaultAutoSelectFamily()` | ⚠️ Partial | API surface only; no Happy Eyeballs dual-stack racing. |
 | `net.getDefaultAutoSelectFamilyAttemptTimeout()` | ⚠️ Partial | API surface only; stores timeout value without Happy Eyeballs racing. |
 | `net.setDefaultAutoSelectFamilyAttemptTimeout()` | ⚠️ Partial | API surface only; stores timeout value without Happy Eyeballs racing. |
 
@@ -70,7 +70,7 @@ Core functionality for TCP/IPC Clients and Servers is fully implemented. The mod
 | `event: 'ready'` | ✅ Supported | |
 | `event: 'timeout'` | ✅ Supported | |
 | `event: 'connectionAttempt*'` | ✅ Supported | Nitro Extension: `connectionAttempt`, `connectionAttemptFailed`, `connectionAttemptTimeout`. |
-| `socket.connect(options)` | ✅ Supported | Supports `port`/`host`, `path` (IPC), `signal`. `autoSelectFamily` supported. |
+| `socket.connect(options)` | ✅ Supported | Supports `port`/`host`, `path` (IPC), `signal`, `lookup`, `blockList` (IP literals / custom `lookup` only). `autoSelectFamily` surface/events only (no Happy Eyeballs dual-stack racing). |
 | `socket.address()` | ✅ Supported | |
 | `socket.destroy()` | ✅ Supported | |
 | `socket.end()` | ✅ Supported | |
@@ -99,11 +99,11 @@ Core functionality for TCP/IPC Clients and Servers is fully implemented. The mod
 | `socket.pending` | ✅ Supported | |
 | `socket.timeout` | ✅ Supported | Correctly tracks and returns timeout in ms. |
 | `socket.bufferSize` | ✅ Supported | Mocked as 0 (Node.js behavior). |
-| `socket.autoSelectFamily...` | ✅ Supported | `autoSelectFamilyAttemptedAddresses` implemented. |
+| `socket.autoSelectFamily...` | ⚠️ Partial | `autoSelectFamilyAttemptedAddresses` field/events only; no Happy Eyeballs racing. |
 
 ## 5. Recent Improvements
 - **Modern Utilities**: Implemented `BlockList.rules`, `toJSON`/`fromJSON`, `SocketAddress.parse()`, `SocketAddress.isSocketAddress()`, and `SocketAddress.toJSON()`.
-- **Auto-Select Family**: Added `getDefaultAutoSelectFamilyAttemptTimeout()` / `setDefaultAutoSelectFamilyAttemptTimeout()` and aligned `autoSelectFamily` behavior.
+- **Auto-Select Family**: Added `getDefaultAutoSelectFamilyAttemptTimeout()` / `setDefaultAutoSelectFamilyAttemptTimeout()` API surface (no Happy Eyeballs racing yet).
 - **Lifecycle**: Added `server.closeAllConnections()`, `server.setTimeout()`, and `socket.destroySoon()`.
 - **IPC Support**: Unix Domain Sockets enabled for both Client and Server.
 - **Port Reuse**: `reusePort` option implemented in `server.listen()`.

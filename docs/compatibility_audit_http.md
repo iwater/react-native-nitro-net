@@ -58,7 +58,7 @@ The module provides full feature parity, including `Agent` connection pooling, d
 | `server.closeIdleConnections()` | ✅ Supported | Destroys tracked idle keep-alive connections. |
 | `server.address()` | ✅ Supported | |
 | `server.setTimeout()` | ✅ Supported | Delegates to underlying `net.Server`. |
-| `server.maxHeaderSize` | ✅ Supported | Default: 16KB. |
+| `server.maxHeaderSize` | ⚠️ Partial | Default: 16KB; native parser enforces a fixed 16KB limit (custom values are stored only). |
 | `server.headersTimeout` | ✅ Supported | Default: 60s. |
 | `server.requestTimeout` | ✅ Supported | Default: 300s (0 disables); cleared once the full request is received. |
 | `server.keepAliveTimeout` | ✅ Supported | Default: 5s. |

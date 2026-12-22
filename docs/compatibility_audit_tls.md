@@ -2,7 +2,7 @@
 
 This document compares the current `react-native-nitro-net` implementation against the official Node.js `tls` documentation.
 
-**Overall Status**: ✅ **Phase 14 Complete (100% Core API Surface)**
+**Overall Status**: ⚠️ **Phase 14 Complete (High Core API Coverage; Backend Limitations Apply)**
 Client-side TLS connection, Server-side TLS, advanced inspection metadata, and Unix Domain Sockets TLS are implemented and verified. Includes verification control, certificate parsing, SNI, OCSP, `setTicketKeys()`, and support for encrypted PEM keys/PFX. (Note: default rustls session resumption is currently inactive due to per-connection verifier `Arc` identity; `setSession()`/`getSession()` bytes are only supported on impersonated BoringSSL connections.) Keylogging 已 verified（H1/H2 两条路径与 `tls.connect`/`https.request` 两个入口都实测有行；两处曾静默断链，见下表）。
 
 ## 1. Classes
