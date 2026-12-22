@@ -595,6 +595,7 @@ export class SocketImpl extends Duplex {
         buffer: Uint8Array | (() => Uint8Array);
         callback: (nread: number, buf: Uint8Array) => boolean;
     };
+    private _onreadRemainder: Buffer | null = null;
     public connecting: boolean = false; // Changed from private _connecting
     protected _connected: boolean = false;
     protected _hadError: boolean = false; // Added
@@ -684,6 +685,12 @@ export class SocketImpl extends Duplex {
         // `readable`/`writable`/`autoDestroy` 是 Duplex 构造函数**运行期**认的开关：
         // readable-stream 的类型里声明了前两个，`@types/node` 的 `DuplexOptions` 三个都没声明，
         // 所以这里整体断言（原先是逐行 `@ts-ignore`），传值不变。
+        if (options?.onread !== undefined) {
+            if (typeof options.onread !== 'object' || options.onread === null || typeof options.onread.callback !== 'function') {
+                throw errWithCode(TypeError, 'ERR_INVALID_ARG_TYPE',
+                    'The "options.onread.callback" property must be of type function.');
+            }
+        }
         super({
             allowHalfOpen: options?.allowHalfOpen ?? false,
             readable: options?.readable ?? true,
@@ -778,22 +785,12 @@ export class SocketImpl extends Duplex {
                     if (data && data.byteLength > 0) {
                         const buffer = Buffer.from(data);
                         this.bytesRead += buffer.length;
-                        if (this._onread && typeof this._onread.callback === 'function') {
-                            let offset = 0;
-                            while (offset < buffer.length) {
-                                const target = typeof this._onread.buffer === 'function'
-                                    ? this._onread.buffer()
-                                    : this._onread.buffer;
-                                const copyLen = Math.min(target.byteLength, buffer.length - offset);
-                                if (copyLen <= 0) break;
-                                target.set(buffer.subarray(offset, offset + copyLen), 0);
-                                offset += copyLen;
-                                const keepReading = this._onread.callback(copyLen, target);
-                                if (keepReading === false) {
-                                    this.pause();
-                                    break;
-                                }
-                            }
+                        if (this._onread) {
+                            const pending = this._onreadRemainder
+                                ? Buffer.concat([this._onreadRemainder, buffer])
+                                : buffer;
+                            this._onreadRemainder = null;
+                            this._deliverOnread(pending);
                             break;
                         }
                         this.push(buffer);
@@ -1417,11 +1414,45 @@ export class SocketImpl extends Duplex {
     /**
      * Resume reading after a call to pause().
      */
+    private _deliverOnread(buffer: Buffer): boolean {
+        if (!this._onread) return true;
+        let offset = 0;
+        while (offset < buffer.length) {
+            const target = typeof this._onread.buffer === 'function'
+                ? this._onread.buffer()
+                : this._onread.buffer;
+            const copyLen = Math.min(target.byteLength, buffer.length - offset);
+            if (copyLen <= 0) {
+                this._onreadRemainder = buffer.subarray(offset);
+                this.pause();
+                return false;
+            }
+            target.set(buffer.subarray(offset, offset + copyLen), 0);
+            offset += copyLen;
+            const keepReading = this._onread.callback(copyLen, target);
+            if (keepReading === false) {
+                if (offset < buffer.length) {
+                    this._onreadRemainder = buffer.subarray(offset);
+                }
+                this.pause();
+                return false;
+            }
+        }
+        return true;
+    }
+
     resume(): this {
         const driver = this._driver as any;
         const id = driver?.id;
         debugLog(`Socket.resume() called, id: ${id === undefined ? 'none' : id}, destroyed: ${this.destroyed}`);
         super.resume();
+        if (this._onread && this._onreadRemainder) {
+            const pending = this._onreadRemainder;
+            this._onreadRemainder = null;
+            if (!this._deliverOnread(pending)) {
+                return this;
+            }
+        }
         if (driver) {
             debugLog(`Socket.resume() calling driver.resume(), id: ${id}`);
             driver.resume();
