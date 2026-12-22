@@ -26,6 +26,10 @@ The module provides full feature parity, including `Agent` connection pooling, d
 | `http.globalAgent` | ✅ Supported | Global default agent. |
 | `http.METHODS` | ✅ Supported | List of supported HTTP methods. |
 | `http.STATUS_CODES` | ✅ Supported | Map of status codes to standard messages. |
+| `http.maxHeaderSize` | ✅ Supported | Maximum header size in bytes (16KB default). |
+| `http.validateHeaderName(name)` | ✅ Supported | Validates an HTTP header name. |
+| `http.validateHeaderValue(name, value)` | ✅ Supported | Validates an HTTP header value. |
+| `http.setMaxIdleHTTPParsers(max)` | ✅ Supported | Compatibility no-op stub. |
 
 ## 3. `http.Agent` API
 
@@ -50,13 +54,15 @@ The module provides full feature parity, including `Agent` connection pooling, d
 | :--- | :--- | :--- |
 | `server.listen()` | ✅ Supported | |
 | `server.close()` | ✅ Supported | |
+| `server.closeAllConnections()` | ✅ Supported | Immediately destroys all active connections. |
+| `server.closeIdleConnections()` | ✅ Supported | Destroys tracked idle keep-alive connections. |
 | `server.address()` | ✅ Supported | |
 | `server.setTimeout()` | ✅ Supported | Delegates to underlying `net.Server`. |
 | `server.maxHeaderSize` | ✅ Supported | Default: 16KB. |
 | `server.headersTimeout` | ✅ Supported | Default: 60s. |
-| `server.requestTimeout` | ✅ Supported | Default: 300s. |
+| `server.requestTimeout` | ❌ Not Implemented | Removed; not currently enforced. |
 | `server.keepAliveTimeout` | ✅ Supported | Default: 5s. |
-| `server.maxRequestsPerSocket` | ✅ Supported | |
+| `server.maxRequestsPerSocket` | ❌ Not Implemented | Removed; not currently enforced. |
 | `server.listening` | ✅ Supported | |
 | `server.maxConnections` | ✅ Supported | Manually managed. |
 | `event: 'request'` | ✅ Supported | |
@@ -74,6 +80,8 @@ The module provides full feature parity, including `Agent` connection pooling, d
 | `request.write()` | ✅ Supported | Supports streaming and auto/manual chunked encoding. |
 | `request.end()` | ✅ Supported | Resolved race conditions before connection establishment. |
 | `request.setTimeout()` | ✅ Supported | |
+| `request.clearTimeout()` | ✅ Supported | Clears a previously set request timeout. |
+| `request.protocol` | ✅ Supported | Request protocol (`http:` or `https:`). |
 | `request.destroy()` | ✅ Supported | |
 | `request.abort()` | ✅ Supported | |
 | `request.flushHeaders()` | ✅ Supported | |
@@ -120,3 +128,4 @@ Extends `stream.Readable`.
 - **Protocol Features**: Full support for **Trailers**, **101 Upgrade**, and **1xx Information** responses.
 - **Connection Pooling**: Fixed race conditions in `Agent` socket reuse.
 - **HTTP Tunneling**: Added support for `CONNECT` method and event in `http.Server`.
+- **Lifecycle & Validation**: Added `server.closeIdleConnections()`, `request.clearTimeout()`, `request.protocol`, header validation helpers, and `http.maxHeaderSize` / `http.setMaxIdleHTTPParsers` exports.

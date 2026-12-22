@@ -125,8 +125,8 @@ const server = tls.createServer({
 server.listen(443);
 ```
 
-*   **Advanced Features**: Supports Wireshark `keylog` event re-emission, session ticket resumption (`setSession`), Unix path targets, and `asyncDispose`.
-*   **Performance Tuning**: Configurable `headersTimeout`, `keepAliveTimeout`, and `requestTimeout`.
+*   **Advanced Features**: Supports Wireshark `keylog` event re-emission, session ticket resumption (`setSession` / `getSession` on impersonated BoringSSL connections only; the default Rustls path throws `ERR_NOT_SUPPORTED`), Unix path targets, and `asyncDispose`.
+*   **Performance Tuning**: Configurable `headersTimeout` and `keepAliveTimeout` (`requestTimeout` / `maxRequestsPerSocket` are not currently implemented).
 *   **Resource Management**: Integrates LoopRef to keep the runtime loop alive, releasing native sockets and Unix socket files cleanly.
 
 ### HTTP / HTTPS Requests
@@ -192,7 +192,7 @@ const server = http2.createServer((stream, headers) => {
 server.listen(8443);
 ```
 
-Exports Node.js `http2`'s 11 standard entries: `connect`, `createServer`, `createSecureServer`, `getDefaultSettings`, `getPackedSettings`, `getUnpackedSettings`, `Http2ServerRequest`, `Http2ServerResponse`, `constants`, `sensitiveHeaders`, and `performServerHandshake`.
+Exports Node.js `http2`'s 11 standard entries: `connect`, `createServer`, `createSecureServer`, `getDefaultSettings`, `getPackedSettings`, `getUnpackedSettings`, `Http2ServerRequest`, `Http2ServerResponse`, `constants`, `sensitiveHeaders`, and `performServerHandshake`. Note that `performServerHandshake` is currently an unsupported compatibility stub that throws `ERR_NOT_SUPPORTED`.
 
 ### Chrome Fingerprint Impersonation (Opt-in)
 
@@ -305,8 +305,8 @@ Environment variables `HTTPS_PROXY` / `HTTP_PROXY` and `NO_PROXY` are also honor
 > If you need to immediately and forcefully terminate all established connections (the earlier pre-v0.6.2 behavior), call **`server.closeAllConnections()`** (matching Node 18.2+).
 
 > [!NOTE]
-> **`TLSSocket.getSession()`**:
-> The default Rustls backend does not serialize client session tickets (`getSession()` throws `ERR_NOT_SUPPORTED`). This method returns a valid session Buffer only on impersonated (BoringSSL / btls) connections. Use `setSession(session)` to provide a ticket prior to connection.
+> **`TLSSocket.getSession()` / `setSession()`**:
+> The default Rustls backend does not serialize or consume client session tickets (`getSession()` and `setSession()` throw `ERR_NOT_SUPPORTED`). Both methods are supported only on impersonated (BoringSSL / btls) connections. Use `setSession(session)` to provide a ticket prior to connection on those connections.
 
 > [!NOTE]
 > **Stream Family Contract**:
@@ -341,7 +341,7 @@ Environment variables `HTTPS_PROXY` / `HTTP_PROXY` and `NO_PROXY` are also honor
 | `getCipher()` | Returns current cipher information. |
 | `getPeerCertificate()`| Returns detailed JSON of the peer certificate. |
 | `getSession()` | Returns the session ticket Buffer (BoringSSL / Chrome impersonation only). |
-| `setSession(buffer)` | Supplies a session ticket to resume prior to handshake. |
+| `setSession(buffer)` | Supplies a session ticket to resume prior to handshake (BoringSSL / Chrome impersonation only). |
 | `encrypted` | Always `true`. |
 
 **Events**: `secureConnect`, `session`, `keylog`, `OCSPResponse`.
@@ -362,7 +362,7 @@ Environment variables `HTTPS_PROXY` / `HTTP_PROXY` and `NO_PROXY` are also honor
 ### `tls.Server`
 *Extends `net.Server`*
 
-Supported methods: `listen`, `close`, `closeAllConnections`, `addContext`, `setTicketKeys`, `getTicketKeys`.
+Supported methods: `listen`, `close`, `closeAllConnections`, `addContext`, `setOptions`, `setSecureContext`, `setTicketKeys`, `getTicketKeys`.
 Supported options: `ALPNProtocols` (negotiate ALPN), `requestCert` / `rejectUnauthorized` / `ca` (mTLS client verification), `cert` / `key` / `pfx`.
 **Events**: `secureConnection`, `keylog`, `newSession`.
 
@@ -379,6 +379,7 @@ Supported options: `ALPNProtocols` (negotiate ALPN), `requestCert` / `rejectUnau
 | `Http2ServerRequest` / `Http2ServerResponse` | Class | Node.js-compatible HTTP/2 server request and response classes. |
 | `constants` | Object | HTTP/2 frame, error code, and flag constants. |
 | `sensitiveHeaders` | Symbol | Symbol used to mark sensitive headers. |
+| `performServerHandshake(...)` | Function | Compatibility stub; currently throws `ERR_NOT_SUPPORTED`. |
 
 ### Global APIs
 
@@ -389,10 +390,16 @@ Supported options: `ALPNProtocols` (negotiate ALPN), `requestCert` / `rejectUnau
 | `isIP(string)` | Returns `0`, `4`, or `6`. |
 | `isHttp2Available()` | Reports whether the native build supports the HTTP/2 engine. |
 | `isImpersonationAvailable()` | Reports whether the native build supports Chrome impersonation. |
+| `configure(options)` | Configure opt-in Chrome impersonation (`impersonate`, `profile`, `match`, `exclude`, `headerPolicy`, `overrideHeaders`). |
+| `defineProfile(json)` / `listProfiles()` | Register a custom impersonation profile / list available profile IDs. |
+| `Http2Session` / `Http2SessionError` | Native HTTP/2 session wrapper and its error class (exported from the package root). |
 | `networkInterfaces()` | Returns local network interfaces object (similar to Node's `os.networkInterfaces()`). |
-| `FetchHeaders` / `FetchResponse` | Exported classes for standard Web Fetch headers and response (with `ReadableStream` `body`). |
-| `ReadableStream` / `WritableStream` / `TransformStream` | Built-in zero-dependency WHATWG Web Streams and queuing strategies (`ByteLengthQueuingStrategy`, `CountQueuingStrategy`). |
-| `setZlibProvider(provider)` | Injects an external decompression provider (e.g., `react-native-nitro-zlib`). |
+| `FetchHeaders` / `FetchRequest` / `FetchResponse` / `FetchFormData` / `FetchBlob` / `FetchFile` | Exported Web Fetch classes (also aliased as `Headers`, `Request`, `Response`, `FormData`, `Blob`, `File`). |
+| `ReadableStream` / `WritableStream` / `TransformStream` | Built-in zero-dependency WHATWG Web Streams, including controllers/readers/writers (`ReadableStreamDefaultController`, `ReadableStreamDefaultReader`, `ReadableByteStreamController`, `ReadableStreamBYOBReader`, `ReadableStreamBYOBRequest`, `WritableStreamDefaultController`, `WritableStreamDefaultWriter`, `TransformStreamDefaultController`). |
+| `TextEncoderStream` / `TextDecoderStream` / `CompressionStream` / `DecompressionStream` | Built-in WHATWG transform streams. |
+| `ByteLengthQueuingStrategy` / `CountQueuingStrategy` | Built-in Web Streams queuing strategies. |
+| `setZlibProvider(provider)` / `getZlibProvider()` | Inject / read the external decompression provider (e.g., `react-native-nitro-zlib`). |
+| `setUriFileResolver(resolver)` / `getUriFileResolver()` | Register / read the resolver for React Native `{ uri, name, type }` file descriptors in `FormData`. |
 
 ## Debugging
 

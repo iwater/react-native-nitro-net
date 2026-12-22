@@ -42,9 +42,12 @@ The `https` module now provides full API compatibility. It correctly extends `tl
 | `new https.Server(options, [listener])` | ✅ Supported | |
 | `server.addContext(hostname, context)` | ✅ Supported | Proxied to `tls.Server` for SNI. |
 | `server.close()` | ✅ Supported | Inherited from `tls.Server`. |
+| `server.closeAllConnections()` | ✅ Supported | Immediately destroys all active connections. |
+| `server.closeIdleConnections()` | ✅ Supported | Destroys tracked idle keep-alive connections. |
 | `server.listen([port])` | ✅ Supported | Inherited from `tls.Server`. |
+| `server.setTimeout()` | ✅ Supported | Delegates to the underlying `net.Server`. |
 | `server.headersTimeout` | ✅ Supported | Default: 60000ms. |
-| `server.requestTimeout` | ✅ Supported | Default: 300000ms. |
+| `server.requestTimeout` | ❌ Not Implemented | Removed; not currently enforced. |
 | `server.keepAliveTimeout` | ✅ Supported | Default: 5000ms. |
 | `server[Symbol.asyncDispose]` | ✅ Supported | Clean resource teardown. |
 | `options.SNICallback` | ⚠️ Warning | Warning emitted; use `addContext()` for SNI. |
@@ -59,4 +62,5 @@ The `https` module now provides full API compatibility. It correctly extends `tl
 - **Inheritance Fix**: `https.Server` now correctly extends `tls.Server`.
 - **Automatic Verification**: Hostname matching is now part of the `connect` lifecycle.
 - **Improved Defaults**: `globalAgent` now aligns with Node.js production defaults.
-- **Enhanced Sockets**: `exportKeyingMaterial()` on the rustls path (not yet on impersonated); `enableTrace()` 显式抛 `ERR_NOT_SUPPORTED`（BoringSSL 无 `SSL_trace`）。
+- **Lifecycle**: Added `server.setTimeout()`, `server.closeAllConnections()`, and `server.closeIdleConnections()`.
+- **Enhanced Sockets**: `exportKeyingMaterial()` is supported on both the rustls and impersonated (btls) paths; `enableTrace()` 显式抛 `ERR_NOT_SUPPORTED`（BoringSSL 无 `SSL_trace`）。

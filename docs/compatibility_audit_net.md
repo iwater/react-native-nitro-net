@@ -10,7 +10,7 @@ Core functionality for TCP/IPC Clients and Servers is fully implemented. The mod
 | Class | Status | Notes |
 | :--- | :--- | :--- |
 | `net.BlockList` | ✅ Supported | Full support for `addAddress`, `addRange`, `addSubnet`, `check`, `rules`, `isBlockList()`, `fromJSON()`, and `toJSON()`. |
-| `net.SocketAddress` | ✅ Supported | Full support for `address`, `family`, `port`, `flowlabel`, and `SocketAddress.parse()`. |
+| `net.SocketAddress` | ✅ Supported | Full support for `address`, `family`, `port`, `flowlabel`, `SocketAddress.parse()`, `isSocketAddress()`, and `toJSON()`. |
 | `net.Server` | ✅ Supported | Fully implemented core features. |
 | `net.Socket` | ✅ Supported | Fully implemented core streams/events and options. |
 
@@ -26,6 +26,8 @@ Core functionality for TCP/IPC Clients and Servers is fully implemented. The mod
 | `net.isIPv6()` | ✅ Supported | Returns boolean. |
 | `net.getDefaultAutoSelectFamily()` | ✅ Supported | Returns default `autoSelectFamily` behavior. |
 | `net.setDefaultAutoSelectFamily()` | ✅ Supported | Sets default `autoSelectFamily` behavior. |
+| `net.getDefaultAutoSelectFamilyAttemptTimeout()` | ✅ Supported | Returns default `autoSelectFamily` attempt timeout. |
+| `net.setDefaultAutoSelectFamilyAttemptTimeout()` | ✅ Supported | Sets default `autoSelectFamily` attempt timeout. |
 
 ## 3. `net.Server` API
 
@@ -39,6 +41,8 @@ Core functionality for TCP/IPC Clients and Servers is fully implemented. The mod
 | `event: 'drop'` | ✅ Supported | Emitted when connection rejected due to `maxConnections`. |
 | `server.address()` | ✅ Supported | Returns actual local address info from native driver. |
 | `server.close()` | ✅ Supported | |
+| `server.closeAllConnections()` | ℹ️ Extension | Package extension (not part of Node.js v22 `net.Server`); immediately destroys all active connections. |
+| `server.setTimeout()` | ℹ️ Extension | Package extension (not part of Node.js v22 `net.Server`); sets the idle timeout for incoming connections. |
 | `server[Symbol.asyncDispose]` | ✅ Supported | Polyfilled to close server. |
 | `server.getConnections()` | ✅ Supported | |
 | `server.listen(port)` | ✅ Supported | |
@@ -79,7 +83,8 @@ Core functionality for TCP/IPC Clients and Servers is fully implemented. The mod
 | `socket.setNoDelay()` | ✅ Supported | |
 | `socket.setTimeout()` | ✅ Supported | |
 | `socket.write()` | ✅ Supported | |
-| `socket.resetAndDestroy()` | ✅ Supported | Nitro Extension. |
+| `socket.destroySoon()` | ✅ Supported | Ends the socket gracefully, then destroys it. |
+| `socket.resetAndDestroy()` | ✅ Supported | Standard Node.js API; resets the TCP connection and destroys the socket. |
 | `socket.bytesRead` | ✅ Supported | |
 | `socket.bytesWritten` | ✅ Supported | |
 | `socket.connecting` | ✅ Supported | |
@@ -97,7 +102,9 @@ Core functionality for TCP/IPC Clients and Servers is fully implemented. The mod
 | `socket.autoSelectFamily...` | ✅ Supported | `autoSelectFamilyAttemptedAddresses` implemented. |
 
 ## 5. Recent Improvements
-- **Modern Utilities**: Implemented `BlockList.rules`, `toJSON`/`fromJSON`, and `SocketAddress.parse()`.
+- **Modern Utilities**: Implemented `BlockList.rules`, `toJSON`/`fromJSON`, `SocketAddress.parse()`, `SocketAddress.isSocketAddress()`, and `SocketAddress.toJSON()`.
+- **Auto-Select Family**: Added `getDefaultAutoSelectFamilyAttemptTimeout()` / `setDefaultAutoSelectFamilyAttemptTimeout()` and aligned `autoSelectFamily` behavior.
+- **Lifecycle**: Added `server.closeAllConnections()`, `server.setTimeout()`, and `socket.destroySoon()`.
 - **IPC Support**: Unix Domain Sockets enabled for both Client and Server.
 - **Port Reuse**: `reusePort` option implemented in `server.listen()`.
 - **Flow Control**: Full `pause`/`resume`/`drain` support for backpressure.

@@ -120,8 +120,8 @@ const server = tls.createServer({
 server.listen(443);
 ```
 
-*   **高级特性**: 支持 Wireshark 的 `keylog` 事件重发、会话恢复 (`setSession`)、Unix 路径支持以及 `asyncDispose`。
-*   **性能调优**: 可配置 `headersTimeout`, `keepAliveTimeout`, 和 `requestTimeout`。
+*   **高级特性**: 支持 Wireshark 的 `keylog` 事件重发、会话恢复（`setSession` / `getSession`，仅在启用 Chrome 指纹伪装的 BoringSSL 连接下可用；默认 Rustls 路径会抛出 `ERR_NOT_SUPPORTED`）、Unix 路径支持以及 `asyncDispose`。
+*   **性能调优**: 可配置 `headersTimeout` 和 `keepAliveTimeout`（`requestTimeout` / `maxRequestsPerSocket` 当前未实现）。
 *   **资源管理**: 引入 LoopRef 机制保持事件循环活跃，平滑释放 native socket 和 Unix domain socket 资源。
 
 ### HTTP / HTTPS 请求
@@ -187,7 +187,7 @@ const server = http2.createServer((stream, headers) => {
 server.listen(8443);
 ```
 
-支持 Node.js `http2` 模块的 11 项标准导出：`connect`, `createServer`, `createSecureServer`, `getDefaultSettings`, `getPackedSettings`, `getUnpackedSettings`, `Http2ServerRequest`, `Http2ServerResponse`, `constants`, `sensitiveHeaders`, `performServerHandshake`。
+支持 Node.js `http2` 模块的 11 项标准导出：`connect`, `createServer`, `createSecureServer`, `getDefaultSettings`, `getPackedSettings`, `getUnpackedSettings`, `Http2ServerRequest`, `Http2ServerResponse`, `constants`, `sensitiveHeaders`, `performServerHandshake`。注意：`performServerHandshake` 目前是兼容占位实现，调用会抛出 `ERR_NOT_SUPPORTED`。
 
 ### Chrome 指纹伪装（可选）
 
@@ -300,8 +300,8 @@ const tlsProxy = new https.Agent({
 > 如果你需要立即强制销毁所有已建立连接（即早期的旧行为），请显式调用新增的 **`server.closeAllConnections()`**（对齐 Node 18.2+）。
 
 > [!NOTE]
-> **`TLSSocket.getSession()` 说明**:
-> 默认的 Rustls 后端不提供客户端 session ticket 导出（调用将抛出 `ERR_NOT_SUPPORTED`）。该方法仅在启用 Chrome 指纹伪装（BoringSSL / btls）连接下返回有效 session Buffer。可使用 `setSession(session)` 传入预存会话。
+> **`TLSSocket.getSession()` / `setSession()` 说明**:
+> 默认的 Rustls 后端不提供客户端 session ticket 导出，也不支持消费 session ticket（调用 `getSession()` 或 `setSession()` 都会抛出 `ERR_NOT_SUPPORTED`）。这两个方法仅在启用 Chrome 指纹伪装（BoringSSL / btls）的连接下可用；在这些连接上可通过 `setSession(session)` 在建连前传入预存会话。
 
 > [!NOTE]
 > **流依赖一致性**:
@@ -336,7 +336,7 @@ const tlsProxy = new https.Agent({
 | `getCipher()` | 返回当前加密算法信息。 |
 | `getPeerCertificate()`| 返回对等端证书的详细 JSON 格式。 |
 | `getSession()` | 返回 Session ticket（仅限 BoringSSL / Chrome 伪装连接）。 |
-| `setSession(buffer)` | 传入要在建连握手时复用的 Session ticket。 |
+| `setSession(buffer)` | 传入要在建连握手时复用的 Session ticket（仅限 BoringSSL / Chrome 伪装连接）。 |
 | `encrypted` | 始终为 `true`。 |
 
 **事件**: `secureConnect`, `session`, `keylog`, `OCSPResponse`。
@@ -357,7 +357,7 @@ const tlsProxy = new https.Agent({
 ### `tls.Server`
 *继承自 `net.Server`*
 
-支持方法: `listen`, `close`, `closeAllConnections`, `addContext`, `setTicketKeys`, `getTicketKeys`。
+支持方法: `listen`, `close`, `closeAllConnections`, `addContext`, `setOptions`, `setSecureContext`, `setTicketKeys`, `getTicketKeys`。
 支持选项: `ALPNProtocols`（协商应用层协议）、`requestCert` / `rejectUnauthorized` / `ca`（客户端证书 mTLS 验证）、`cert` / `key` / `pfx`。
 **事件**: `secureConnection`, `keylog`, `newSession`。
 
@@ -374,6 +374,7 @@ const tlsProxy = new https.Agent({
 | `Http2ServerRequest` / `Http2ServerResponse` | 类 | 兼容 Node.js 的 HTTP/2 服务端请求与响应类。 |
 | `constants` | 对象 | HTTP/2 帧类型、错误码与标志常量表。 |
 | `sensitiveHeaders` | Symbol | 标记敏感头字段的 Symbol。 |
+| `performServerHandshake(...)` | 函数 | 兼容占位实现；当前会抛出 `ERR_NOT_SUPPORTED`。 |
 
 ### 全局 API
 
@@ -384,10 +385,16 @@ const tlsProxy = new https.Agent({
 | `isIP(string)` | 返回 `0`, `4`, 或 `6`。 |
 | `isHttp2Available()` | 返回当前原生二进制是否支持 HTTP/2 引擎。 |
 | `isImpersonationAvailable()` | 返回当前原生二进制是否支持 Chrome 指纹伪装。 |
+| `configure(options)` | 配置可选的 Chrome 指纹伪装（`impersonate`, `profile`, `match`, `exclude`, `headerPolicy`, `overrideHeaders`）。 |
+| `defineProfile(json)` / `listProfiles()` | 注册自定义指纹 profile / 列出可用 profile ID。 |
+| `Http2Session` / `Http2SessionError` | 原生 HTTP/2 会话封装及其错误类（从包入口导出）。 |
 | `networkInterfaces()` | 返回本地网络接口对象 (类似于 Node 的 `os.networkInterfaces()`)。 |
-| `FetchHeaders` / `FetchResponse` | 导出的标准 Web Fetch 请求头与响应构造类型（支持 `ReadableStream` `body`）。 |
-| `ReadableStream` / `WritableStream` / `TransformStream` | 内置零依赖 WHATWG Web Streams 及队列策略（`ByteLengthQueuingStrategy`、`CountQueuingStrategy`）。 |
-| `setZlibProvider(provider)` | 注入外部解压模块（如 `react-native-nitro-zlib`）。 |
+| `FetchHeaders` / `FetchRequest` / `FetchResponse` / `FetchFormData` / `FetchBlob` / `FetchFile` | 导出的 Web Fetch 类（同时以 `Headers`, `Request`, `Response`, `FormData`, `Blob`, `File` 别名导出）。 |
+| `ReadableStream` / `WritableStream` / `TransformStream` | 内置零依赖 WHATWG Web Streams，包含控制器/读写器（`ReadableStreamDefaultController`, `ReadableStreamDefaultReader`, `ReadableByteStreamController`, `ReadableStreamBYOBReader`, `ReadableStreamBYOBRequest`, `WritableStreamDefaultController`, `WritableStreamDefaultWriter`, `TransformStreamDefaultController`）。 |
+| `TextEncoderStream` / `TextDecoderStream` / `CompressionStream` / `DecompressionStream` | 内置 WHATWG 转换流。 |
+| `ByteLengthQueuingStrategy` / `CountQueuingStrategy` | 内置 Web Streams 队列策略。 |
+| `setZlibProvider(provider)` / `getZlibProvider()` | 注入 / 读取外部解压模块（如 `react-native-nitro-zlib`）。 |
+| `setUriFileResolver(resolver)` / `getUriFileResolver()` | 注册 / 读取 `FormData` 中 React Native `{ uri, name, type }` 文件描述符的解析器。 |
 
 ## 调试
 
