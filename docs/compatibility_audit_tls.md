@@ -3,7 +3,7 @@
 This document compares the current `react-native-nitro-net` implementation against the official Node.js `tls` documentation.
 
 **Overall Status**: ✅ **Phase 14 Complete (100% Core API Surface)**
-Client-side TLS connection, Server-side TLS, advanced inspection metadata, and Unix Domain Sockets TLS are fully implemented and verified. Includes verification control, certificate parsing, session resumption, SNI, OCSP, ticket keys, and support for encrypted PEM keys/PFX. Keylogging 已 verified（H1/H2 两条路径与 `tls.connect`/`https.request` 两个入口都实测有行；两处曾静默断链，见下表）。
+Client-side TLS connection, Server-side TLS, advanced inspection metadata, and Unix Domain Sockets TLS are implemented and verified. Includes verification control, certificate parsing, SNI, OCSP, `setTicketKeys()`, and support for encrypted PEM keys/PFX. (Note: default rustls session resumption is currently inactive due to per-connection verifier `Arc` identity; `setSession()`/`getSession()` bytes are only supported on impersonated BoringSSL connections.) Keylogging 已 verified（H1/H2 两条路径与 `tls.connect`/`https.request` 两个入口都实测有行；两处曾静默断链，见下表）。
 
 ## 1. Classes
 
@@ -69,9 +69,9 @@ Client-side TLS connection, Server-side TLS, advanced inspection metadata, and U
 | `socket.enableTrace()` | ⚠️ Intentional deviation | 显式抛 `ERR_NOT_SUPPORTED`（2026-10-23）：node 打的是 OpenSSL `SSL_trace()`，格式未文档化；BoringSSL 只有 message callback，无法给出与 node 一致的输出。绝不静默 no-op。 |
 | `socket.getCipher()` | ✅ Supported | Returns node's `{ name, standardName, version }`；TLS1.2 的 OpenSSL 名由 IANA 名映射。 |
 | `socket.getEphemeralKeyInfo()` | ✅ Supported | node 形状 `{type:'ECDH', name, size}`（如 X25519/253）；服务端返回 `null`（node 同形）。 |
-| `socket.getFinished()` | ✅ Supported | Throws Error (explicitly unsupported by `rustls`). |
-| `socket.getPeerCertificate([detailed])` | ✅ Supported | 结构化 JSON 可用；`detailed` 链在 impersonated 路径是**已验证链**（信任库补根，与 node 同形）；默认 rustls 路径自 #75 起同样补根（DN 挑候选 + `verify_server_cert_signed_by_trust_anchor` 证明，实测 example.com 三级链与 node 逐级一致）。边界见 `node_compatibility_deviations.md` §5.1：锚点必须有证书本体（系统根库 / `ca` PEM；编译进来的 webpki-roots 只有 subject/SPKI ⇒ 回落对端链），且校验没过时不补（与 node 同形）。恢复握手上两侧都**没有链**：node 实测 `getPeerCertificate(true)` 返回空对象（`keys=0`），rustls 恢复路径不下发 Certificate 因而也不会补根（#76 定量，见 §5）。 |
-| `socket.getPeerFinished()` | ✅ Supported | Throws Error (explicitly unsupported by `rustls`). |
+| `socket.getFinished()` | ⚠️ Partial | Explicitly unsupported by `rustls`; throws an `Error`. |
+| `socket.getPeerCertificate([detailed])` | ✅ Supported | 结构化 JSON 可用；`detailed` 链在 impersonated 路径是**已验证链**（信任库补根，与 node 同形）；默认 rustls 路径自 #75 起同样补根（DN 挑候选 + `verify_server_cert_signed_by_trust_anchor` 证明）。`webpki-root-certs` 已默认编译进 `DEFAULT_ROOT_CERTS`，因此默认信任库也能补齐完整 DER 根证书。恢复握手上两侧都**没有链**：node 实测 `getPeerCertificate(true)` 返回空对象（`keys=0`），rustls 恢复路径不下发 Certificate 因而也不会补根（#76 定量，见 §5）。 |
+| `socket.getPeerFinished()` | ⚠️ Partial | Explicitly unsupported by `rustls`; throws an `Error`. |
 | `socket.getProtocol()` | ✅ Supported | Returns negotiated version (e.g., "TLSv1.3"). 2026-10-23 起本包输出与 node 逐字相同（原先原生给 `TLSv1_3`，现已归一化；矩阵 `https-getprotocol` 格钉住）。 |
 | `socket.getSession()` | ⚠️ Partial | impersonated 连接返回握手后的 session DER（Buffer）；默认 rustls 路径显式抛 `ERR_NOT_SUPPORTED` —— rustls 有公开的 resumption 状态，但**不是** node 的 session DER（冒充它只会造出一个只有本包能吃的私有格式，见 §1.30）。⚠️ 2026-10-24 更正：这条路径**也没有**"内部复用"—— 实测第二次连接的 ClientHello 里连 `pre_shared_key` 都没有（#78，证据见 `node_compatibility_deviations.md` §5.2）。 |
 | `socket.setSession(session)` | ⚠️ Partial | impersonated：握手前注入真实 DER（非法内容在建连阶段报错）；默认 rustls 路径显式抛 `ERR_NOT_SUPPORTED`。`tls.connect({ session })` 同路径 ⇒ 异步 `error`，不建立连接。 |
@@ -89,15 +89,16 @@ Client-side TLS connection, Server-side TLS, advanced inspection metadata, and U
 | `server.address()` | ✅ Supported | Inherited from `net.Server`. |
 | `server.close([callback])` | ✅ Supported | Inherited from `net.Server`. |
 | `server.getConnections(callback)` | ✅ Supported | Inherited from `net.Server`. |
-| `server.getTicketKeys()` | ✅ Supported | Returns current ticket encryption keys. |
+| `server.getTicketKeys()` | ⚠️ Partial | Native `net_server_get_ticket_keys()` is currently a stub returning `0`; returns 48 zero bytes if `setTicketKeys()` has not been called. |
 | `server.listen()` | ✅ Supported | Inherited from `net.Server`. |
+| `server.setOptions(options)` | ✅ Supported | Updates server options and refreshes the secure context when certificate material changes. |
 | `server.setSecureContext(options)` | ✅ Supported | Alias for updating the server's primary context. |
 | `server.setTicketKeys(keys)` | ✅ Supported | Updates ticket encryption keys. |
 | `event: 'secureConnection'` | ✅ Supported | Emitted after TLS handshake completes. |
 | `event: 'newSession'` | ✅ Supported | Emitted when a new TLS session is created. |
 
 ## 5. Recent Improvements
-- **Keying Material**: rustls 路径可用；impersonated（btls）路径仍返回 -1（M3-T3 待接线）。
+- **Keying Material**: rustls 与 impersonated（btls）路径均可用；btls 已用 rustls 服务端对照（两端字节一致）。
 - **Diagnostics**: `socket.enableTrace()` 显式抛 `ERR_NOT_SUPPORTED`（BoringSSL 无 `SSL_trace`，有意偏差）。
 - **IPC Support**: Unix Domain Sockets TLS now uses fixed paths for Apple compatibility.
 - **Robustness**: Enhanced PFX/PEM passphrase handling and validation.

@@ -26,8 +26,8 @@ Core functionality for TCP/IPC Clients and Servers is fully implemented. The mod
 | `net.isIPv6()` | ✅ Supported | Returns boolean. |
 | `net.getDefaultAutoSelectFamily()` | ✅ Supported | Returns default `autoSelectFamily` behavior. |
 | `net.setDefaultAutoSelectFamily()` | ✅ Supported | Sets default `autoSelectFamily` behavior. |
-| `net.getDefaultAutoSelectFamilyAttemptTimeout()` | ✅ Supported | Returns default `autoSelectFamily` attempt timeout. |
-| `net.setDefaultAutoSelectFamilyAttemptTimeout()` | ✅ Supported | Sets default `autoSelectFamily` attempt timeout. |
+| `net.getDefaultAutoSelectFamilyAttemptTimeout()` | ⚠️ Partial | API surface only; stores timeout value without Happy Eyeballs racing. |
+| `net.setDefaultAutoSelectFamilyAttemptTimeout()` | ⚠️ Partial | API surface only; stores timeout value without Happy Eyeballs racing. |
 
 ## 3. `net.Server` API
 

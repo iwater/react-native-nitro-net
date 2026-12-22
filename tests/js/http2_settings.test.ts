@@ -14,7 +14,7 @@ import {
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
 
 test('默认 SETTINGS 与 node 逐项一致，且每次返回新对象', () => {
-  const expected = {
+  const expected = Object.assign(Object.create(null), {
     headerTableSize: 4096,
     enablePush: true,
     initialWindowSize: 65535,
@@ -23,7 +23,7 @@ test('默认 SETTINGS 与 node 逐项一致，且每次返回新对象', () => {
     maxHeaderSize: 65535,
     maxHeaderListSize: 65535,
     enableConnectProtocol: false,
-  };
+  });
   assert.deepEqual(defaultSettings(), expected);
   assert.notEqual(defaultSettings(), defaultSettings());
 });
