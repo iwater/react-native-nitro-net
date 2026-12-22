@@ -89,7 +89,7 @@ Client-side TLS connection, Server-side TLS, advanced inspection metadata, and U
 | `server.address()` | ✅ Supported | Inherited from `net.Server`. |
 | `server.close([callback])` | ✅ Supported | Inherited from `net.Server`. |
 | `server.getConnections(callback)` | ✅ Supported | Inherited from `net.Server`. |
-| `server.getTicketKeys()` | ✅ Supported | Returns configured ticket keys, or lazily generates and returns 48 random bytes if unset. |
+| `server.getTicketKeys()` | ⚠️ Partial | Returns configured ticket keys or lazily generates 48 random bytes (and invalidates cached `ServerConfig`); uses rustls `16B name + 32B AES-256-GCM` layout (not OpenSSL's `16B name + 16B HMAC + 16B AES`, so keys are interoperable within this package only). |
 | `server.listen()` | ✅ Supported | Inherited from `net.Server`. |
 | `server.setOptions(options)` | ✅ Supported | Updates server options and refreshes the secure context when certificate material changes. |
 | `server.setSecureContext(options)` | ✅ Supported | Alias for updating the server's primary context. |
