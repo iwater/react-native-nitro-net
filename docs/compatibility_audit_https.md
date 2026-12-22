@@ -48,10 +48,11 @@ The `https` module now provides full API compatibility. It correctly extends `tl
 | `server.setTimeout()` | ✅ Supported | Delegates to the underlying `net.Server`. |
 | `server.maxHeaderSize` | ⚠️ Partial | Default: 16KB; native parser enforces a fixed 16KB limit (custom values are stored only). |
 | `server.headersTimeout` | ✅ Supported | Default: 60000ms. |
-| `server.requestTimeout` | ✅ Supported | Default: 300000ms (0 disables); cleared once the full request is received. |
+| `server.maxHeadersCount` | ✅ Supported | Default: 2000 (0 disables truncation). |
+| `server.requestTimeout` | ✅ Supported | Default: 300000ms (0 disables); starts on request data and clears once the full request is received. |
 | `server.keepAliveTimeout` | ✅ Supported | Default: 5000ms. |
 | `server.keepAliveTimeoutBuffer` | ✅ Supported | Default: 1000ms. |
-| `server.maxRequestsPerSocket` | ⚠️ Partial | Default: 0 (unlimited); closes connection after limit with `Connection: close` (no `503` / `'dropRequest'`). |
+| `server.maxRequestsPerSocket` | ✅ Supported | Default: 0 (unlimited); closes on limit with `Connection: close`, emits `'dropRequest'` and responds `503` for subsequent requests. |
 | `server[Symbol.asyncDispose]` | ✅ Supported | Clean resource teardown. |
 | `options.SNICallback` | ⚠️ Warning | Warning emitted; use `addContext()` for SNI. |
 | `event: 'request'` | ✅ Supported | Standard HTTP request processing. |

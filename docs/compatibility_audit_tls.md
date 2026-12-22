@@ -89,7 +89,7 @@ Client-side TLS connection, Server-side TLS, advanced inspection metadata, and U
 | `server.address()` | ✅ Supported | Inherited from `net.Server`. |
 | `server.close([callback])` | ✅ Supported | Inherited from `net.Server`. |
 | `server.getConnections(callback)` | ✅ Supported | Inherited from `net.Server`. |
-| `server.getTicketKeys()` | ⚠️ Partial | Native `net_server_get_ticket_keys()` is currently a stub returning `0`; returns 48 zero bytes if `setTicketKeys()` has not been called. |
+| `server.getTicketKeys()` | ✅ Supported | Returns configured ticket keys, or lazily generates and returns 48 random bytes if unset. |
 | `server.listen()` | ✅ Supported | Inherited from `net.Server`. |
 | `server.setOptions(options)` | ✅ Supported | Updates server options and refreshes the secure context when certificate material changes. |
 | `server.setSecureContext(options)` | ✅ Supported | Alias for updating the server's primary context. |
