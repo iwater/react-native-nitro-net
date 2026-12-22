@@ -106,10 +106,12 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
     echo "📱 Building iOS libraries ($VARIANT)..."
     # BoringSSL/ring 的目标文件要求较新的 iOS 部署目标；默认 13.0，
     # 与 Framework 的 MinimumOSVersion 保持一致（否则会缺 ___chkstk_darwin）。
-    export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-13.0}"
+    export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.1}"
+    export CMAKE_TOOLCHAIN_FILE_aarch64_apple_ios_macabi="$SCRIPT_DIR/.cargo/toolchain-arm64-macabi.cmake"
+    export CMAKE_TOOLCHAIN_FILE_x86_64_apple_ios_macabi="$SCRIPT_DIR/.cargo/toolchain-x86_64-macabi.cmake"
     mkdir -p target/xcframework
 
-    IOS_TARGETS=("x86_64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-ios")
+    IOS_TARGETS=("x86_64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-ios" "x86_64-apple-ios-macabi" "aarch64-apple-ios-macabi")
 
     for target in "${IOS_TARGETS[@]}"; do
         echo "  Building for $target..."
@@ -129,23 +131,45 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
     cp target/aarch64-apple-ios/release/librust_c_net.dylib \
        target/universal/ios-device/librust_c_net.dylib
 
+    echo "  Creating Mac Catalyst dynamic library..."
+    mkdir -p target/universal/ios-macabi
+    xcrun lipo -create \
+        target/x86_64-apple-ios-macabi/release/librust_c_net.dylib \
+        target/aarch64-apple-ios-macabi/release/librust_c_net.dylib \
+        -output target/universal/ios-macabi/librust_c_net.dylib
+
     echo "  Setting install names..."
     install_name_tool -id @rpath/RustCNet.framework/RustCNet \
         target/universal/ios-sim/librust_c_net.dylib
     install_name_tool -id @rpath/RustCNet.framework/RustCNet \
         target/universal/ios-device/librust_c_net.dylib
+    install_name_tool -id @rpath/RustCNet.framework/Versions/A/RustCNet \
+        target/universal/ios-macabi/librust_c_net.dylib
 
     echo "  Creating Framework structure..."
     FRAMEWORK_SIM="target/universal/ios-sim/RustCNet.framework"
     FRAMEWORK_DEVICE="target/universal/ios-device/RustCNet.framework"
+    FRAMEWORK_MACABI="target/universal/ios-macabi/RustCNet.framework"
 
-    rm -rf "$FRAMEWORK_SIM" "$FRAMEWORK_DEVICE"
+    rm -rf "$FRAMEWORK_SIM" "$FRAMEWORK_DEVICE" "$FRAMEWORK_MACABI"
 
     mkdir -p "$FRAMEWORK_SIM/Headers"
     cp target/universal/ios-sim/librust_c_net.dylib "$FRAMEWORK_SIM/RustCNet"
 
     mkdir -p "$FRAMEWORK_DEVICE/Headers"
     cp target/universal/ios-device/librust_c_net.dylib "$FRAMEWORK_DEVICE/RustCNet"
+
+    mkdir -p "$FRAMEWORK_MACABI/Versions/A/Headers"
+    mkdir -p "$FRAMEWORK_MACABI/Versions/A/Resources"
+    cp target/universal/ios-macabi/librust_c_net.dylib "$FRAMEWORK_MACABI/Versions/A/RustCNet"
+    pushd "$FRAMEWORK_MACABI/Versions" > /dev/null
+    ln -s "A" "Current"
+    popd > /dev/null
+    pushd "$FRAMEWORK_MACABI" > /dev/null
+    ln -s "Versions/Current/Headers" "Headers"
+    ln -s "Versions/Current/Resources" "Resources"
+    ln -s "Versions/Current/RustCNet" "RustCNet"
+    popd > /dev/null
 
     cat > "$FRAMEWORK_SIM/Info.plist" << 'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -170,6 +194,7 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
 </plist>
 PLIST
     cp "$FRAMEWORK_SIM/Info.plist" "$FRAMEWORK_DEVICE/Info.plist"
+    cp "$FRAMEWORK_SIM/Info.plist" "$FRAMEWORK_MACABI/Versions/A/Resources/Info.plist"
 
     echo "  Creating XCFramework..."
     rm -rf target/xcframework/RustCNet.xcframework
@@ -177,6 +202,7 @@ PLIST
     xcodebuild -create-xcframework \
         -framework "$FRAMEWORK_SIM" \
         -framework "$FRAMEWORK_DEVICE" \
+        -framework "$FRAMEWORK_MACABI" \
         -output target/xcframework/RustCNet.xcframework
 
     echo "✅ iOS XCFramework: target/xcframework/RustCNet.xcframework"
