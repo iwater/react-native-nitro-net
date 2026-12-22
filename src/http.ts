@@ -1998,10 +1998,23 @@ export interface ServerOptions {
      */
     keepAliveTimeout?: number;
     /**
+     * 空闲 keep-alive 缓冲（毫秒，Node v22 默认 1000ms）：加到 `keepAliveTimeout` 上作为
+     * 服务端关闭空闲连接的缓冲时间，避免与客户端的空闲超时竞态。
+     */
+    keepAliveTimeoutBuffer?: number;
+    /**
      * 等待请求头的超时（毫秒）：连接建立后、以及空闲连接上来新数据后开始计时，
      * 超过这个时间还没收到完整请求头就断开。
      */
     headersTimeout?: number;
+    /**
+     * 整个请求的超时（毫秒，Node v22 默认 300000ms；0 表示不限制）。
+     */
+    requestTimeout?: number;
+    /**
+     * 单条连接允许的最大请求数（Node v22 默认 0 表示不限制）。
+     */
+    maxRequestsPerSocket?: number;
     /**
      * Max header size in bytes.
      */
@@ -2036,10 +2049,10 @@ export class Server extends NetServer {
     protected _idleConnections = new Set<Socket>();
     public maxHeaderSize: number = 16384;
     public headersTimeout: number = 60000;
+    public requestTimeout: number = 300000;
     public keepAliveTimeout: number = 5000;
-    // 注：原先这里还有 requestTimeout / maxRequestsPerSocket 两个字段（以及同名 option），
-    // 但它们从未被任何代码读过 —— 只是"看起来支持"。Task 26 删掉，避免误以为已经生效。
-    // （Node 有这两个概念；将来要实现 requestTimeout 应覆盖"从收到请求到读完 body"这段。）
+    public keepAliveTimeoutBuffer: number = 1000;
+    public maxRequestsPerSocket: number = 0;
 
     constructor(options?: ServerOptions | ((req: IncomingMessage, res: ServerResponse) => void), requestListener?: (req: IncomingMessage, res: ServerResponse) => void) {
         // net.Server 走**顶层 import**（见文件头），不再用函数内 `require('./net')`：
@@ -2058,8 +2071,11 @@ export class Server extends NetServer {
             listener = options;
         } else if (options) {
             if (options.keepAliveTimeout !== undefined) this.keepAliveTimeout = options.keepAliveTimeout;
+            if (options.keepAliveTimeoutBuffer !== undefined) this.keepAliveTimeoutBuffer = options.keepAliveTimeoutBuffer;
             if (options.headersTimeout !== undefined) this.headersTimeout = options.headersTimeout;
+            if (options.requestTimeout !== undefined) this.requestTimeout = options.requestTimeout;
             if (options.maxHeaderSize !== undefined) this.maxHeaderSize = options.maxHeaderSize;
+            if (options.maxRequestsPerSocket !== undefined) this.maxRequestsPerSocket = options.maxRequestsPerSocket;
             listener = requestListener;
         }
 
@@ -2115,13 +2131,20 @@ export class Server extends NetServer {
         //   扫描全部连接），而不是 `socket.setTimeout`。JS 定时器在这里反而更便宜
         //   （setTimeout+clearTimeout 合计 0.69 µs，无 FFI）。
         let headersTimer: any = null;
+        let requestTimer: any = null;
+        let requestsOnSocket = 0;
         let idle = true;
         // 已武装的原生不活动超时值，用于同一保持值免重复 FFI 调用。
         let keepAliveArmedMs = 0;
         let shouldArmHeaders = false;
 
+        const clearRequestTimer = () => {
+            if (requestTimer) { clearTimeout(requestTimer); requestTimer = null; }
+        };
+
         const clearTimers = () => {
             if (headersTimer) { clearTimeout(headersTimer); headersTimer = null; }
+            clearRequestTimer();
         };
 
         /** 等请求头；超时即断开（半开的连接不能一直占着）。 */
@@ -2143,9 +2166,10 @@ export class Server extends NetServer {
                 this._idleConnections.add(socket);
             }
             if (this.keepAliveTimeout > 0) {
-                if (keepAliveArmedMs !== this.keepAliveTimeout || socket.timeout !== this.keepAliveTimeout) {
-                    socket.setTimeout(this.keepAliveTimeout);
-                    keepAliveArmedMs = this.keepAliveTimeout;
+                const armedMs = this.keepAliveTimeout + (this.keepAliveTimeoutBuffer > 0 ? this.keepAliveTimeoutBuffer : 0);
+                if (keepAliveArmedMs !== armedMs || socket.timeout !== armedMs) {
+                    socket.setTimeout(armedMs);
+                    keepAliveArmedMs = armedMs;
                 }
             } else if (keepAliveArmedMs > 0) {
                 if (socket.timeout === keepAliveArmedMs) {
@@ -2222,11 +2246,35 @@ export class Server extends NetServer {
                 currentRes.req = currentReq;
                 currentRes.shouldKeepAlive = requestAllowsKeepAlive(parsed);
                 currentRes._keepAliveTimeout = this.keepAliveTimeout;
+                requestsOnSocket++;
+                if (this.maxRequestsPerSocket > 0 && requestsOnSocket >= this.maxRequestsPerSocket) {
+                    currentRes.maxRequestsOnConnectionReached = true;
+                    currentRes.shouldKeepAlive = false;
+                }
+                if (this.requestTimeout > 0) {
+                    requestTimer = setTimeout(() => {
+                        requestTimer = null;
+                        if (socket.destroyed) return;
+                        debugLog(`Server: requestTimeout (${this.requestTimeout}ms) reached, closing connection`);
+                        if (socket.writable && !currentRes.headersSent) {
+                            socket.write(
+                                'HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+                                () => socket.destroy()
+                            );
+                        } else {
+                            socket.destroy();
+                        }
+                    }, this.requestTimeout);
+                    if (typeof requestTimer?.unref === 'function') {
+                        requestTimer.unref();
+                    }
+                }
                 (socket as any)._httpMessage = currentRes;
                 res = currentRes;
 
                 // Support Keep-Alive: reset state once response is done
                 currentRes.on('finish', () => {
+                    clearRequestTimer();
                     req = null;
                     res = null;
                     if (socket.destroyed) return;
