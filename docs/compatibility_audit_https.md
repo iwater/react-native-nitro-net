@@ -46,7 +46,7 @@ The `https` module now provides full API compatibility. It correctly extends `tl
 | `server.closeIdleConnections()` | ✅ Supported | Destroys tracked idle keep-alive connections. |
 | `server.listen([port])` | ✅ Supported | Inherited from `tls.Server`. |
 | `server.setTimeout()` | ✅ Supported | Delegates to the underlying `net.Server`. |
-| `server.maxHeaderSize` | ⚠️ Partial | Default: 16KB; native parser enforces a fixed 16KB limit (custom values are stored only). |
+| `server.maxHeaderSize` | ✅ Supported | Default: 16KB; forwarded to native HTTP parser (`setMaxHeaderSize`). |
 | `server.headersTimeout` | ✅ Supported | Default: 60000ms. |
 | `server.maxHeadersCount` | ✅ Supported | Default: 2000 (0 disables truncation). |
 | `server.requestTimeout` | ✅ Supported | Default: 300000ms (0 disables); starts on request data and clears once the full request is received. |

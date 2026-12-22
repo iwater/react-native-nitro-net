@@ -70,7 +70,7 @@ Core functionality for TCP/IPC Clients and Servers is fully implemented. The mod
 | `event: 'ready'` | ✅ Supported | |
 | `event: 'timeout'` | ✅ Supported | |
 | `event: 'connectionAttempt*'` | ✅ Supported | Nitro Extension: `connectionAttempt`, `connectionAttemptFailed`, `connectionAttemptTimeout`. |
-| `socket.connect(options)` | ✅ Supported | Supports `port`/`host`, `path` (IPC), `signal`, `lookup`, `blockList` (IP literals / custom `lookup` only). `autoSelectFamily` surface/events only (no Happy Eyeballs dual-stack racing). |
+| `socket.connect(options)` | ✅ Supported | Supports `port`/`host`, `path` (IPC), `signal`, `lookup`, `blockList` (IP literals / custom `lookup` only), `localAddress`, `localPort`, `family`. `autoSelectFamily` surface/events only (no Happy Eyeballs dual-stack racing). |
 | `socket.address()` | ✅ Supported | |
 | `socket.destroy()` | ✅ Supported | |
 | `socket.end()` | ✅ Supported | |
