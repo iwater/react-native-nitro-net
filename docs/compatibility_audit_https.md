@@ -52,7 +52,7 @@ The `https` module now provides full API compatibility. It correctly extends `tl
 | `server.requestTimeout` | ✅ Supported | Default: 300000ms (0 disables); starts on request data and clears once the full request is received. |
 | `server.keepAliveTimeout` | ✅ Supported | Default: 5000ms. |
 | `server.keepAliveTimeoutBuffer` | ✅ Supported | Default: 1000ms. |
-| `server.maxRequestsPerSocket` | ✅ Supported | Default: 0 (unlimited); closes on limit with `Connection: close`, emits `'dropRequest'` and responds `503` for subsequent requests. |
+| `server.maxRequestsPerSocket` | ✅ Supported | Default: 0 (unlimited); sends `Connection: close` on limit without closing immediately, emits `'dropRequest'` and responds `503` for subsequent requests. |
 | `server[Symbol.asyncDispose]` | ✅ Supported | Clean resource teardown. |
 | `options.SNICallback` | ⚠️ Warning | Warning emitted; use `addContext()` for SNI. |
 | `event: 'request'` | ✅ Supported | Standard HTTP request processing. |

@@ -59,7 +59,7 @@ Core functionality for TCP/IPC Clients and Servers is fully implemented. The mod
 
 | Method / Property | Status | Notes |
 | :--- | :--- | :--- |
-| `new net.Socket(options)` | ✅ Supported | Supported options: `fd`, `allowHalfOpen`, `readable`, `writable`. <br/>⚠️ `signal` is handled in `connect()`. `onread` is not supported. |
+| `new net.Socket(options)` | ✅ Supported | Supported options: `fd`, `allowHalfOpen`, `readable`, `writable`, `noDelay`, `keepAlive`, `keepAliveInitialDelay`, `onread`. <br/>⚠️ `signal` is handled in `connect()`. |
 | `event: 'close'` | ✅ Supported | |
 | `event: 'connect'` | ✅ Supported | |
 | `event: 'data'` | ✅ Supported | |
