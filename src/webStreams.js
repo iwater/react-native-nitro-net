@@ -2032,6 +2032,8 @@ Object.defineProperty(TextDecoderStream.prototype, Symbol.toStringTag, {
 // CompressionStream / DecompressionStream
 // ---------------------------------------------------------------------------
 
+const kZlibProviderSymbol = Symbol.for('react-native-nitro-net.zlibProvider');
+
 function createZlibTransform(ctorName, format, isCompress) {
   const fmt = String(format);
   if (fmt !== 'gzip' && fmt !== 'deflate' && fmt !== 'deflate-raw') {
@@ -2044,7 +2046,8 @@ function createZlibTransform(ctorName, format, isCompress) {
   let zStream = null;
   const getZlibStream = () => {
     if (zStream) return zStream;
-    const zlib = /** @type {any} */ (globalThis).__nitroZlib;
+    const g = /** @type {any} */ (globalThis);
+    const zlib = g[kZlibProviderSymbol] ?? g.__nitroZlib;
     if (!zlib) {
       throw makeCodedTypeError('ERR_ZLIB_PROVIDER_MISSING', `${ctorName} requires zlib provider`);
     }

@@ -28,10 +28,17 @@ export interface ZlibProvider {
   createZstdDecompress?(): Transform;
 }
 
+const kZlibProviderSymbol = Symbol.for('react-native-nitro-net.zlibProvider');
+
 let explicitProvider: ZlibProvider | null = null;
 
 export function setZlibProvider(provider: ZlibProvider | null): void {
   explicitProvider = provider;
+  if (provider) {
+    (globalThis as any)[kZlibProviderSymbol] = provider;
+  } else {
+    delete (globalThis as any)[kZlibProviderSymbol];
+  }
 }
 
 export function getZlibProvider(): ZlibProvider | null {
@@ -74,13 +81,27 @@ function requireFn(
  * 否则我们会向服务端承诺解不了的东西（zstd 除外：有纯 JS 的 fzstd 兜底）。
  */
 export function supportedEncodings(zlib: ZlibProvider | null): string[] {
-  if (!zlib) return [];
   const out: string[] = [];
-  if (typeof zlib.gunzipSync === 'function') out.push('gzip');
-  if (typeof zlib.inflateSync === 'function') out.push('deflate');
-  if (typeof zlib.brotliDecompressSync === 'function') out.push('br');
+  if (zlib) {
+    if (typeof zlib.gunzipSync === 'function') out.push('gzip');
+    if (typeof zlib.inflateSync === 'function') out.push('deflate');
+    if (typeof zlib.brotliDecompressSync === 'function') out.push('br');
+  }
   out.push('zstd');  // fzstd fallback，不依赖 provider
   return out;
+}
+
+function requireZlibProvider(zlib: ZlibProvider | null, encoding: string): ZlibProvider {
+  if (!zlib) {
+    // 这里**不能**回退成「原样返回」：那等于把压缩字节当明文交给调用方，
+    // 表现是 body 长度对、内容是二进制垃圾，而且没有任何报错。
+    throw errWithCode(
+      'ERR_ZLIB_PROVIDER_MISSING',
+      `cannot decode Content-Encoding: ${encoding} — no zlib provider is installed. ` +
+      'Call setZlibProvider(zlib) (e.g. react-native-nitro-zlib) or set globalThis.__nitroZlib.'
+    );
+  }
+  return zlib;
 }
 
 export function decodeContentEncoding(
@@ -99,32 +120,22 @@ export function decodeContentEncoding(
   }
 
   const zlib = getZlibProvider();
-  if (!zlib) {
-    // 这里**不能**回退成「原样返回」：那等于把压缩字节当明文交给调用方，
-    // 表现是 body 长度对、内容是二进制垃圾，而且没有任何报错（M3-T0 的 axios 腿
-    // 就是这么发现所有宿主/App 都没接线）。宁可立刻炸在真正缺的东西上。
-    throw errWithCode(
-      'ERR_ZLIB_PROVIDER_MISSING',
-      `cannot decode Content-Encoding: ${encoding} — no zlib provider is installed. ` +
-      'Call setZlibProvider(zlib) (e.g. react-native-nitro-zlib) or set globalThis.__nitroZlib.'
-    );
-  }
 
   let out = data;
   for (let i = encodings.length - 1; i >= 0; i--) {
     switch (encodings[i]) {
       case 'gzip':
       case 'x-gzip':
-        out = toUint8Array(requireFn(zlib, 'gunzipSync', encoding)(out));
+        out = toUint8Array(requireFn(requireZlibProvider(zlib, encoding), 'gunzipSync', encoding)(out));
         break;
       case 'deflate':
-        out = toUint8Array(requireFn(zlib, 'inflateSync', encoding)(out));
+        out = toUint8Array(requireFn(requireZlibProvider(zlib, encoding), 'inflateSync', encoding)(out));
         break;
       case 'br':
-        out = toUint8Array(requireFn(zlib, 'brotliDecompressSync', encoding)(out));
+        out = toUint8Array(requireFn(requireZlibProvider(zlib, encoding), 'brotliDecompressSync', encoding)(out));
         break;
       case 'zstd':
-        out = zlib.zstdDecompressSync
+        out = zlib?.zstdDecompressSync
           ? toUint8Array(zlib.zstdDecompressSync(out))
           : zstdDecompress(out);
         break;
@@ -204,35 +215,38 @@ function createBufferedSyncTransform(fn: (data: Uint8Array) => Uint8Array): Tran
   });
 }
 
-function createStageTransform(item: string, fullEncoding: string, zlib: ZlibProvider): Transform {
+function createStageTransform(item: string, fullEncoding: string, zlib: ZlibProvider | null): Transform {
   switch (item) {
     case 'gzip':
     case 'x-gzip': {
-      if (typeof zlib.createGunzip === 'function') {
-        return zlib.createGunzip();
+      const provider = requireZlibProvider(zlib, fullEncoding);
+      if (typeof provider.createGunzip === 'function') {
+        return provider.createGunzip();
       }
-      const syncFn = requireFn(zlib, 'gunzipSync', fullEncoding);
+      const syncFn = requireFn(provider, 'gunzipSync', fullEncoding);
       return createBufferedSyncTransform((data) => toUint8Array(syncFn(data)));
     }
     case 'deflate': {
-      if (typeof zlib.createInflate === 'function') {
-        return zlib.createInflate();
+      const provider = requireZlibProvider(zlib, fullEncoding);
+      if (typeof provider.createInflate === 'function') {
+        return provider.createInflate();
       }
-      const syncFn = requireFn(zlib, 'inflateSync', fullEncoding);
+      const syncFn = requireFn(provider, 'inflateSync', fullEncoding);
       return createBufferedSyncTransform((data) => toUint8Array(syncFn(data)));
     }
     case 'br': {
-      if (typeof zlib.createBrotliDecompress === 'function') {
-        return zlib.createBrotliDecompress();
+      const provider = requireZlibProvider(zlib, fullEncoding);
+      if (typeof provider.createBrotliDecompress === 'function') {
+        return provider.createBrotliDecompress();
       }
-      const syncFn = requireFn(zlib, 'brotliDecompressSync', fullEncoding);
+      const syncFn = requireFn(provider, 'brotliDecompressSync', fullEncoding);
       return createBufferedSyncTransform((data) => toUint8Array(syncFn(data)));
     }
     case 'zstd': {
-      if (typeof zlib.createZstdDecompress === 'function') {
+      if (typeof zlib?.createZstdDecompress === 'function') {
         return zlib.createZstdDecompress();
       }
-      if (typeof zlib.zstdDecompressSync === 'function') {
+      if (typeof zlib?.zstdDecompressSync === 'function') {
         const syncFn = zlib.zstdDecompressSync.bind(zlib);
         return createBufferedSyncTransform((data) => toUint8Array(syncFn(data)));
       }
@@ -253,13 +267,6 @@ function buildDecoderPipeline(encoding: string): Transform[] {
     .filter((item) => Boolean(item) && item !== 'identity');
 
   const zlib = getZlibProvider();
-  if (!zlib) {
-    throw errWithCode(
-      'ERR_ZLIB_PROVIDER_MISSING',
-      `cannot decode Content-Encoding: ${encoding} — no zlib provider is installed. ` +
-        'Call setZlibProvider(zlib) (e.g. react-native-nitro-zlib) or set globalThis.__nitroZlib.'
-    );
-  }
 
   const stages: Transform[] = [];
   for (let i = encodings.length - 1; i >= 0; i--) {

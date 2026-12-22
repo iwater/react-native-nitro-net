@@ -106,7 +106,7 @@ test('provider 缺某个能力时报错指向缺失的函数，不是 not a func
 });
 
 test('accept-encoding 按 provider 能力声明（不承诺解不了的东西）', () => {
-  assert.deepEqual(supportedEncodings(null), []);
+  assert.deepEqual(supportedEncodings(null), ['zstd']);
   assert.deepEqual(
     supportedEncodings({
       gunzipSync: nodeZlib.gunzipSync,
