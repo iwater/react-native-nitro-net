@@ -1466,13 +1466,33 @@ pub extern "C" fn net_socket_enable_keylog(id: u32) {
 
 /// # Safety
 ///
-/// 指针参数须指向有效内存（字符串以 NUL 结尾），
-/// 且在本函数返回前不被释放或改写 —— 违反即 UB。
+/// 指针参数须指向至少 `len` 字节的可写内存（或为 null 以查询所需长度）。
 #[no_mangle]
-pub unsafe extern "C" fn net_server_get_ticket_keys(_sc_id: u32, _buf: *mut u8, _len: usize) -> usize {
-    // Placeholder: rustls 0.21 ticket key management is not straightforward via byte array
-    // Node.js typically returns 48 bytes (16 name, 16 hmac, 16 aes).
-    0
+pub unsafe extern "C" fn net_server_get_ticket_keys(sc_id: u32, buf: *mut u8, len: usize) -> usize {
+    let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) else {
+        return 0;
+    };
+    let mut guard = sc.ticket_keys.lock().unwrap();
+    if guard.is_none() {
+        use ring::rand::SecureRandom;
+        let rng = ring::rand::SystemRandom::new();
+        let mut generated = vec![0u8; 48];
+        if rng.fill(&mut generated).is_err() {
+            return 0;
+        }
+        *guard = Some(generated);
+    }
+    let Some(keys) = guard.as_ref() else {
+        return 0;
+    };
+    if buf.is_null() || len == 0 {
+        return keys.len();
+    }
+    let copy_len = std::cmp::min(keys.len(), len);
+    unsafe {
+        std::ptr::copy_nonoverlapping(keys.as_ptr(), buf, copy_len);
+    }
+    copy_len
 }
 
 /// # Safety
