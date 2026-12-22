@@ -68,3 +68,15 @@ test('FQDN 末尾的点在比较与错误文本里都被去掉（node 的 unfqdn
     const err = checkServerIdentity('nope.example.', cert) as any;
     assert.equal(err.host, 'nope.example');
 });
+
+test('IPv6 零压缩展开与 IPv4-mapped IPv6 折叠（对齐 Node canonicalizeIP）', () => {
+    const ipv4Cert = { subjectaltname: 'IP Address:1.2.3.4' };
+    assert.equal(checkServerIdentity('::ffff:1.2.3.4', ipv4Cert), undefined);
+    assert.equal(checkServerIdentity('[::FFFF:0102:0304]', ipv4Cert), undefined);
+    assert.notEqual(checkServerIdentity('::ffff:1.2.3.5', ipv4Cert), undefined);
+
+    const ipv6Cert = { subjectaltname: 'IP Address:2001:0db8:0000:0000:0000:0000:0000:0001' };
+    assert.equal(checkServerIdentity('2001:db8::1', ipv6Cert), undefined);
+    assert.equal(checkServerIdentity('[2001:DB8::0001]', ipv6Cert), undefined);
+    assert.notEqual(checkServerIdentity('2001:db8::2', ipv6Cert), undefined);
+});

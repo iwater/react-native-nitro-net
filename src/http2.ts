@@ -247,6 +247,20 @@ class Http2SessionSocketFacade extends EventEmitter {
         return this
     }
 
+    write(): never {
+        throw errWithCode(
+            'Raw socket writes are not supported on HTTP/2 session sockets',
+            'ERR_HTTP2_SOCKET_UNSUPPORTED'
+        )
+    }
+
+    end(): never {
+        throw errWithCode(
+            'Raw socket end is not supported on HTTP/2 session sockets',
+            'ERR_HTTP2_SOCKET_UNSUPPORTED'
+        )
+    }
+
     destroy(): this {
         this._owner.destroy()
         return this
@@ -917,6 +931,20 @@ class Http2ServerSessionSocket extends EventEmitter {
         return this._owner.isAuthorized()
     }
 
+    write(): never {
+        throw errWithCode(
+            'Raw socket writes are not supported on HTTP/2 session sockets',
+            'ERR_HTTP2_SOCKET_UNSUPPORTED'
+        )
+    }
+
+    end(): never {
+        throw errWithCode(
+            'Raw socket end is not supported on HTTP/2 session sockets',
+            'ERR_HTTP2_SOCKET_UNSUPPORTED'
+        )
+    }
+
     destroy(): this {
         this._owner.destroy()
         return this
@@ -1179,6 +1207,8 @@ class ServerHttp2Stream extends Duplex {
     }
     private _requestEnded = false
     private _abortedEmitted = false
+    private _timeoutMs = 0
+    private _timeoutTimer?: ReturnType<typeof setTimeout>
 
     constructor(session: Http2ServerSession, requestId: number, endStream: boolean) {
         super({ allowHalfOpen: true })
@@ -1201,6 +1231,7 @@ class ServerHttp2Stream extends Duplex {
      * DRAIN 事件（原生命令循环排空后发）再重试。
      */
     private _writeResponse(buffer: any, callback: (error?: Error | null) => void): void {
+        this._resetTimeout()
         // Nitro 的 ArrayBuffer 参数要的是真 ArrayBuffer；Nitro Buffer 是视图/包装对象，
         // 直接传会变成 null（实测 data=0x0 size=0）。与 Http2Session.write 同款：拷一份。
         const view = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer)
@@ -1246,6 +1277,7 @@ class ServerHttp2Stream extends Duplex {
     }
 
     _destroy(error: Error | null, callback: (error: Error | null) => void): void {
+        this._clearTimeout()
         if (!this._requestEnded && !this._abortedEmitted) {
             this._abortedEmitted = true
             this.emit('aborted')
@@ -1270,11 +1302,13 @@ class ServerHttp2Stream extends Duplex {
 
     /** @internal 请求体数据。 */
     _pushRequestData(chunk: Uint8Array): void {
+        this._resetTimeout()
         this.push(Buffer.from(chunk))
     }
 
     /** @internal 请求体结束。 */
     _endRequest(): void {
+        this._resetTimeout()
         if (this._requestEnded) return
         this._requestEnded = true
         this.push(null)
@@ -1331,8 +1365,31 @@ class ServerHttp2Stream extends Duplex {
 
     public setTimeout(msecs: number, callback?: () => void): this {
         if (callback) this.once('timeout', callback)
-        // v1：服务端流的空闲超时没有原生计时器；保留 API 形状（登记）。
+        const ms = Number(msecs)
+        this._timeoutMs = Number.isFinite(ms) && ms > 0 ? ms : 0
+        this._resetTimeout()
         return this
+    }
+
+    private _clearTimeout(): void {
+        if (this._timeoutTimer !== undefined) {
+            clearTimeout(this._timeoutTimer)
+            this._timeoutTimer = undefined
+        }
+    }
+
+    private _resetTimeout(): void {
+        this._clearTimeout()
+        if (this._timeoutMs <= 0 || this.destroyed) return
+        this._timeoutTimer = setTimeout(() => {
+            this._timeoutTimer = undefined
+            if (!this.destroyed) {
+                this.emit('timeout')
+            }
+        }, this._timeoutMs)
+        if (typeof (this._timeoutTimer as any)?.unref === 'function') {
+            (this._timeoutTimer as any).unref()
+        }
     }
 
     private _ensureResponded(): void {

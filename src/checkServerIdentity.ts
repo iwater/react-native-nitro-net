@@ -57,12 +57,82 @@ function canonicalHost(value: string): string {
 }
 
 /**
- * IP 的规范化（node 的 `canonicalizeIP` 的**常用子集**）：小写、去方括号。
- * ⚠️ 残余差异：node 还会把 IPv4-mapped IPv6（`::ffff:1.2.3.4`）折成 IPv4、
- * 以及展开零压缩形式；这两类极端写法在本实现里按字面比较。已登记在差异文档。
+ * 展开 IPv6 零压缩形式为 8 个小写 4 位十六进制组。
+ * 若输入不是合法 IPv6 字面量，返回 undefined。
+ */
+function expandIpv6(raw: string): string[] | undefined {
+    const doubleColonParts = raw.split('::')
+    if (doubleColonParts.length > 2) return undefined
+
+    const parseSide = (side: string): string[] | undefined => {
+        if (!side) return []
+        const parts = side.split(':')
+        const out: string[] = []
+        for (let i = 0; i < parts.length; i++) {
+            const part = parts[i]
+            if (part.includes('.')) {
+                // 仅允许末尾出现 IPv4 形式（如 ::ffff:1.2.3.4）
+                if (i !== parts.length - 1) return undefined
+                const octets = part.split('.')
+                if (octets.length !== 4 || !octets.every((o) => /^\d{1,3}$/.test(o) && Number(o) <= 255)) {
+                    return undefined
+                }
+                const nums = octets.map(Number)
+                out.push(((nums[0] << 8) | nums[1]).toString(16).padStart(4, '0'))
+                out.push(((nums[2] << 8) | nums[3]).toString(16).padStart(4, '0'))
+            } else {
+                if (!/^[0-9a-f]{1,4}$/.test(part)) return undefined
+                out.push(part.padStart(4, '0'))
+            }
+        }
+        return out
+    }
+
+    const left = parseSide(doubleColonParts[0])
+    if (!left) return undefined
+    if (doubleColonParts.length === 1) {
+        return left.length === 8 ? left : undefined
+    }
+    const right = parseSide(doubleColonParts[1])
+    if (!right) return undefined
+    const missing = 8 - left.length - right.length
+    if (missing < 1) return undefined
+    return [...left, ...Array<string>(missing).fill('0000'), ...right]
+}
+
+/**
+ * IP 的规范化（对齐 Node `canonicalizeIP`）：
+ *   · 去空白、去方括号、转小写；
+ *   · 展开 IPv6 零压缩形式；
+ *   · 将 IPv4-mapped IPv6（`::ffff:a.b.c.d` / `::ffff:0102:0304`）折成点分 IPv4。
  */
 function canonicalIp(value: string): string {
-    return value.trim().replace(/^\[|\]$/g, '').toLowerCase()
+    const stripped = value.trim().replace(/^\[|\]$/g, '').toLowerCase()
+    if (!stripped.includes(':')) {
+        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(stripped)) {
+            const octets = stripped.split('.').map(Number)
+            if (octets.every((n) => n >= 0 && n <= 255)) {
+                return octets.join('.')
+            }
+        }
+        return stripped
+    }
+    const groups = expandIpv6(stripped)
+    if (!groups) return stripped
+    // IPv4-mapped IPv6: 0000:0000:0000:0000:0000:ffff:xxxx:yyyy -> a.b.c.d
+    const isV4Mapped =
+        groups[0] === '0000' &&
+        groups[1] === '0000' &&
+        groups[2] === '0000' &&
+        groups[3] === '0000' &&
+        groups[4] === '0000' &&
+        groups[5] === 'ffff'
+    if (isV4Mapped) {
+        const hi = parseInt(groups[6], 16)
+        const lo = parseInt(groups[7], 16)
+        return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+    }
+    return groups.join(':')
 }
 
 export function checkServerIdentity(
