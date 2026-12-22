@@ -1522,6 +1522,7 @@ pub unsafe extern "C" fn net_server_get_ticket_keys(sc_id: u32, buf: *mut u8, le
     let Some(sc) = SECURE_CONTEXT_MAP.get(&sc_id) else {
         return 0;
     };
+    let mut generated_new = false;
     let mut guard = sc.ticket_keys.lock().unwrap();
     if guard.is_none() {
         use ring::rand::SecureRandom;
@@ -1531,18 +1532,27 @@ pub unsafe extern "C" fn net_server_get_ticket_keys(sc_id: u32, buf: *mut u8, le
             return 0;
         }
         *guard = Some(generated);
+        generated_new = true;
     }
-    let Some(keys) = guard.as_ref() else {
-        return 0;
+    let copied = {
+        let Some(keys) = guard.as_ref() else {
+            return 0;
+        };
+        if buf.is_null() || len == 0 {
+            keys.len()
+        } else {
+            let copy_len = std::cmp::min(keys.len(), len);
+            unsafe {
+                std::ptr::copy_nonoverlapping(keys.as_ptr(), buf, copy_len);
+            }
+            copy_len
+        }
     };
-    if buf.is_null() || len == 0 {
-        return keys.len();
+    drop(guard);
+    if generated_new {
+        sc.invalidate_cache();
     }
-    let copy_len = std::cmp::min(keys.len(), len);
-    unsafe {
-        std::ptr::copy_nonoverlapping(keys.as_ptr(), buf, copy_len);
-    }
-    copy_len
+    copied
 }
 
 /// # Safety
