@@ -59,7 +59,7 @@ Core functionality for TCP/IPC Clients and Servers is fully implemented. The mod
 
 | Method / Property | Status | Notes |
 | :--- | :--- | :--- |
-| `new net.Socket(options)` | ✅ Supported | Supported options: `allowHalfOpen`, `readable`, `writable`, `noDelay`, `keepAlive`, `keepAliveInitialDelay`, `onread`. <br/>❌ `fd` throws `ERR_INVALID_FD_TYPE`. ⚠️ `signal` is handled in `connect()`. |
+| `new net.Socket(options)` | ✅ Supported | Supported options: `allowHalfOpen`, `readable`, `writable`, `noDelay`, `keepAlive`, `keepAliveInitialDelay`, `onread` (streaming-side semantics are approximate: skips `push()` while retaining remainder buffering). <br/>❌ `fd` throws `ERR_INVALID_FD_TYPE`. ⚠️ `signal` is handled in `connect()`. |
 | `event: 'close'` | ✅ Supported | |
 | `event: 'connect'` | ✅ Supported | |
 | `event: 'data'` | ✅ Supported | |

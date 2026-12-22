@@ -131,3 +131,4 @@ Extends `stream.Readable`.
 - **Connection Pooling**: Fixed race conditions in `Agent` socket reuse.
 - **HTTP Tunneling**: Added support for `CONNECT` method and event in `http.Server`.
 - **Lifecycle & Validation**: Added `server.closeIdleConnections()`, `request.clearTimeout()`, `request.protocol`, header validation helpers, and `http.maxHeaderSize` / `http.setMaxIdleHTTPParsers` exports.
+- **Note on Local Binding**: `localAddress` / `localPort` / `family` are forwarded and applied on `net.Socket` and plain HTTP `http.Agent` connections; HTTPS/TLS native `connectTLS*` paths do not yet accept these options.

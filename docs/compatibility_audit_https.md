@@ -68,3 +68,4 @@ The `https` module now provides full API compatibility. It correctly extends `tl
 - **Improved Defaults**: `globalAgent` now aligns with Node.js production defaults.
 - **Lifecycle**: Added `server.setTimeout()`, `server.closeAllConnections()`, and `server.closeIdleConnections()`.
 - **Enhanced Sockets**: `exportKeyingMaterial()` is supported on both the rustls and impersonated (btls) paths; `enableTrace()` 显式抛 `ERR_NOT_SUPPORTED`（BoringSSL 无 `SSL_trace`）。
+- **Note on Local Binding**: `localAddress` / `localPort` / `family` are currently only wired for `net.Socket` / plain HTTP `http.Agent` connections; `tls.connect()` / `https.Agent` native `connectTLS*` paths do not yet bind them.
