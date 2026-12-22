@@ -579,6 +579,10 @@ export interface SocketOptions extends DuplexOptions {
     noDelay?: boolean;
     keepAlive?: boolean;
     keepAliveInitialDelay?: number;
+    onread?: {
+        buffer: Uint8Array | (() => Uint8Array);
+        callback: (nread: number, buf: Uint8Array) => boolean;
+    };
     // Extension for internal use
     socketDriver?: NetSocketDriver;
     noNativeSocket?: boolean;
@@ -587,6 +591,10 @@ export interface SocketOptions extends DuplexOptions {
 
 export class SocketImpl extends Duplex {
     protected _driver: NetSocketDriver | undefined;
+    private _onread?: {
+        buffer: Uint8Array | (() => Uint8Array);
+        callback: (nread: number, buf: Uint8Array) => boolean;
+    };
     public connecting: boolean = false; // Changed from private _connecting
     protected _connected: boolean = false;
     protected _hadError: boolean = false; // Added
@@ -682,6 +690,7 @@ export class SocketImpl extends Duplex {
             writable: options?.writable ?? true,
             autoDestroy: true
         } as DuplexOptions);
+        this._onread = options?.onread;
 
         if (options?.socketDriver) {
             // Wrapping existing socket (from Server)
@@ -769,6 +778,24 @@ export class SocketImpl extends Duplex {
                     if (data && data.byteLength > 0) {
                         const buffer = Buffer.from(data);
                         this.bytesRead += buffer.length;
+                        if (this._onread && typeof this._onread.callback === 'function') {
+                            let offset = 0;
+                            while (offset < buffer.length) {
+                                const target = typeof this._onread.buffer === 'function'
+                                    ? this._onread.buffer()
+                                    : this._onread.buffer;
+                                const copyLen = Math.min(target.byteLength, buffer.length - offset);
+                                if (copyLen <= 0) break;
+                                target.set(buffer.subarray(offset, offset + copyLen), 0);
+                                offset += copyLen;
+                                const keepReading = this._onread.callback(copyLen, target);
+                                if (keepReading === false) {
+                                    this.pause();
+                                    break;
+                                }
+                            }
+                            break;
+                        }
                         this.push(buffer);
                         if ((this as any).readableFlowing !== true && this.listenerCount('data') > 0) {
                             debugLog(`Socket onEvent(DATA) restoring flowing mode for attached 'data' listeners`);
