@@ -416,6 +416,25 @@ function distinctOf(src: Record<string, any>): Record<string, string[]> {
     return out;
 }
 
+/**
+ * 从 `[name, value, ...]` 扁平数组推导 node 的 `headersDistinct` / `trailersDistinct`，
+ * 完整保留重复头的多值数组与首次出现的键序。
+ */
+function distinctOfRaw(raw: string[]): Record<string, string[]> {
+    const out: Record<string, string[]> = {};
+    for (let i = 0; i + 1 < raw.length; i += 2) {
+        const key = String(raw[i]).toLowerCase();
+        const val = String(raw[i + 1]);
+        const bucket = out[key];
+        if (bucket) {
+            bucket.push(val);
+        } else {
+            out[key] = [val];
+        }
+    }
+    return out;
+}
+
 // ========== IncomingMessage ==========
 
 export class IncomingMessage extends Readable {
@@ -497,36 +516,23 @@ export class IncomingMessage extends Readable {
     }
 
     /**
-     * node 的 `req.headersDistinct` —— 每个头的**多值数组**形态。
-     * 实测 node：`{"x-dup":["1","2"], "host":["…"], …}`（键小写）。
-     *
-     * ⚠️ **已知限制：重复的非 `set-cookie` 头拿不到「多个值」，只拿到拼接后的一个值。**
-     * 实测同一个 `X-Dup: 1` + `X-Dup: 2` 的请求：
-     *   node  `req.headersDistinct['x-dup'] === ["1","2"]`
-     *   本包  `req.headersDistinct['x-dup'] === ["1, 2"]`
-     *
-     * 根因在**解析器边界**：Rust 的 `insert_header()`（`rust-bundle/src/http_parser.rs`）
-     * 按 RFC 7230 把同名头的值用 `", "` 拼成单个字符串之后才交给 JS —— 原始的
-     * 多值结构从没跨过边界。`set-cookie` 是唯一例外（解析器特判成数组），所以
-     * 那一类的 `headersDistinct` 是**准确**的。
-     *
-     * ⚠️ **不要用「按 `", "` 切开」来还原** —— node 自己在 `setHeaders()` 里就写了
-     * 这个理由（`We also cannot safely split by comma`）：值本身可以合法地含 `", "`。
-     * 真要做对得让 `ParsedMessage` 多带一份原始头列表（见 `rawTrailers` 的注释）。
-     *
-     * 键序也与 node 可能不同：node 从 `rawHeaders` 推，本包从 `headers` 推。
+     * node 的 `req.headersDistinct` —— 每个头的**多值数组**形态（键小写）。
+     * 优先从 `rawHeaders` 推导以保留重复非 `set-cookie` 头的多值数组与键序；
+     * 若未提供 `rawHeaders` 则回退到 `headers`。
      */
     public get headersDistinct(): Record<string, string[]> {
-        return this._headersDistinctOverride ?? distinctOf(this.headers);
+        if (this._headersDistinctOverride) return this._headersDistinctOverride;
+        return this.rawHeaders.length > 0 ? distinctOfRaw(this.rawHeaders) : distinctOf(this.headers);
     }
 
     public set headersDistinct(value: Record<string, string[]>) {
         this._headersDistinctOverride = value;
     }
 
-    /** node 的 `req.trailersDistinct`（同上，从 `trailers` 推）。 */
+    /** node 的 `req.trailersDistinct`（优先从 `rawTrailers` 推导，否则回退到 `trailers`）。 */
     public get trailersDistinct(): Record<string, string[]> {
-        return this._trailersDistinctOverride ?? distinctOf(this.trailers);
+        if (this._trailersDistinctOverride) return this._trailersDistinctOverride;
+        return this.rawTrailers.length > 0 ? distinctOfRaw(this.rawTrailers) : distinctOf(this.trailers);
     }
 
     public set trailersDistinct(value: Record<string, string[]>) {
@@ -2023,12 +2029,11 @@ export interface ServerOptions {
  * 业务代码可以直接在 **`net.Server`** 上调用它。
  * node 的 `net.Server` 没有这个方法 ⇒ 这属于「本包扩展」，与 `net` 模块那 5 个扩展
  * 同类：**可见地登记，而不是悄悄搬走**。真继承后 `http.Server` 自然继承到它。
- * ⚠️ **`closeIdleConnections` 仍然没有**：node 把它放在 `http.Server.prototype`，
- * 本包没有任何「空闲连接」的追踪 ⇒ 补一个「关掉全部」的同名方法会是**静默错行为**，
- * 按本仓口径宁缺勿假。已登记。
+ * `closeIdleConnections()` 追踪当前无在途请求的 keep-alive 连接，调用时将其销毁。
  */
 export class Server extends NetServer {
     protected _httpConnections = new Set<Socket>();
+    protected _idleConnections = new Set<Socket>();
     public maxHeaderSize: number = 16384;
     public headersTimeout: number = 60000;
     public keepAliveTimeout: number = 5000;
@@ -2134,6 +2139,9 @@ export class Server extends NetServer {
         const armKeepAliveTimer = () => {
             clearTimers();
             idle = true;
+            if (!socket.destroyed) {
+                this._idleConnections.add(socket);
+            }
             if (this.keepAliveTimeout > 0) {
                 if (keepAliveArmedMs !== this.keepAliveTimeout || socket.timeout !== this.keepAliveTimeout) {
                     socket.setTimeout(this.keepAliveTimeout);
@@ -2172,6 +2180,7 @@ export class Server extends NetServer {
             let isUpgrade = false;
             if (parsed.is_headers) {
                 shouldArmHeaders = false;
+                this._idleConnections.delete(socket);
                 clearTimers();
 
                 const httpVer = parsed.version === 1 ? '1.1' : (parsed.version === 0 ? '1.0' : '1.' + parsed.version);
@@ -2296,6 +2305,7 @@ export class Server extends NetServer {
         const onData = (data: Buffer) => {
             if (idle) {
                 idle = false;
+                this._idleConnections.delete(socket);
                 shouldArmHeaders = true;
             }
             drainHttpParser(parser, data, handleParsedResult);
@@ -2312,6 +2322,7 @@ export class Server extends NetServer {
         socket.on('close', () => {
             clearTimers();
             this._httpConnections.delete(socket);
+            this._idleConnections.delete(socket);
             if (req && !req.readableEnded) {
                 req.push(null);
             }
@@ -2385,7 +2396,13 @@ export class Server extends NetServer {
     }
 
     closeIdleConnections(): void {
-        // Close idle keep-alive connections if tracked; safe no-op otherwise.
+        const idleSockets = Array.from(this._idleConnections);
+        this._idleConnections.clear();
+        for (const socket of idleSockets) {
+            if (!socket.destroyed) {
+                socket.destroy();
+            }
+        }
     }
 
     // @ts-ignore

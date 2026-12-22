@@ -576,6 +576,9 @@ export interface SocketOptions extends DuplexOptions {
     readable?: boolean;
     writable?: boolean;
     path?: string;
+    noDelay?: boolean;
+    keepAlive?: boolean;
+    keepAliveInitialDelay?: number;
     // Extension for internal use
     socketDriver?: NetSocketDriver;
     noNativeSocket?: boolean;
@@ -686,8 +689,11 @@ export class SocketImpl extends Duplex {
             this._connected = true;
             this._connectSettled = true;
             this._setupEvents();
-            // Enable noDelay by default
-            this._driver.setNoDelay(true);
+            // Enable noDelay by default unless explicitly disabled via options.noDelay = false
+            this._driver.setNoDelay(options?.noDelay !== false);
+            if (options?.keepAlive) {
+                this._driver.setKeepAlive(true, options.keepAliveInitialDelay || 0);
+            }
             // For accepted server sockets, defer resume until after the server
             // emits 'connection' so user handlers can attach first.
         } else if (!options?.noNativeSocket) {
@@ -705,8 +711,11 @@ export class SocketImpl extends Duplex {
             this.once('secureConnect', clearConnectTimer);
             this.once('error', clearConnectTimer);
             this.once('close', clearConnectTimer);
-            // Enable noDelay by default to match Node.js and reduce latency for small writes
-            this._driver.setNoDelay(true);
+            // Enable noDelay by default to match Node.js unless explicitly disabled
+            this._driver.setNoDelay(options?.noDelay !== false);
+            if (options?.keepAlive) {
+                this._driver.setKeepAlive(true, options.keepAliveInitialDelay || 0);
+            }
             // Do NOT resume here - socket is not connected yet!
             // resume() will be called after 'connect' event in _connect()
         }
