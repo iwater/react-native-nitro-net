@@ -2016,6 +2016,10 @@ export interface ServerOptions {
      */
     maxRequestsPerSocket?: number;
     /**
+     * 限制传入请求头的最大数量（Node v22 默认 2000，0 表示不限制）。
+     */
+    maxHeadersCount?: number;
+    /**
      * Max header size in bytes.
      */
     maxHeaderSize?: number;
@@ -2048,6 +2052,7 @@ export class Server extends NetServer {
     protected _httpConnections = new Set<Socket>();
     protected _idleConnections = new Set<Socket>();
     public maxHeaderSize: number = 16384;
+    public maxHeadersCount: number = 2000;
     public headersTimeout: number = 60000;
     protected _explicitHeadersTimeout: boolean = false;
     public requestTimeout: number = 300000;
@@ -2079,6 +2084,7 @@ export class Server extends NetServer {
             }
             if (options.requestTimeout !== undefined) this.requestTimeout = options.requestTimeout;
             if (options.maxHeaderSize !== undefined) this.maxHeaderSize = options.maxHeaderSize;
+            if (options.maxHeadersCount !== undefined) this.maxHeadersCount = options.maxHeadersCount;
             if (options.maxRequestsPerSocket !== undefined) this.maxRequestsPerSocket = options.maxRequestsPerSocket;
             listener = requestListener;
         }
@@ -2146,6 +2152,28 @@ export class Server extends NetServer {
             if (requestTimer) { clearTimeout(requestTimer); requestTimer = null; }
         };
 
+        const armRequestTimer = () => {
+            clearRequestTimer();
+            if (this.requestTimeout > 0) {
+                requestTimer = setTimeout(() => {
+                    requestTimer = null;
+                    if (socket.destroyed) return;
+                    debugLog(`Server: requestTimeout (${this.requestTimeout}ms) reached, closing connection`);
+                    if (socket.writable && (!res || !res.headersSent)) {
+                        socket.write(
+                            'HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+                            () => socket.destroy()
+                        );
+                    } else {
+                        socket.destroy();
+                    }
+                }, this.requestTimeout);
+                if (typeof requestTimer?.unref === 'function') {
+                    requestTimer.unref();
+                }
+            }
+        };
+
         const clearTimers = () => {
             if (headersTimer) { clearTimeout(headersTimer); headersTimer = null; }
             clearRequestTimer();
@@ -2208,6 +2236,7 @@ export class Server extends NetServer {
         });
 
         armHeadersTimer();
+        armRequestTimer();
 
         const handleParsedResult = (result: any, parsed: any | null): boolean => {
             const metadata = result.metadata;
@@ -2254,38 +2283,54 @@ export class Server extends NetServer {
                 currentReq.method = parsed.method;
                 currentReq.url = parsed.path;
                 currentReq.httpVersion = httpVer;
-                currentReq.headers = parsed.headers;
-                currentReq.rawHeaders = parsed.raw_headers || [];
+                let rawHeaders: string[] = parsed.raw_headers || [];
+                if (this.maxHeadersCount > 0 && rawHeaders.length > this.maxHeadersCount * 2) {
+                    rawHeaders = rawHeaders.slice(0, this.maxHeadersCount * 2);
+                    const truncated: Record<string, string | string[]> = {};
+                    for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+                        const k = String(rawHeaders[i]).toLowerCase();
+                        const v = String(rawHeaders[i + 1]);
+                        if (k === 'set-cookie') {
+                            const existing = truncated[k];
+                            truncated[k] = Array.isArray(existing) ? [...existing, v] : existing !== undefined ? [existing, v] : [v];
+                        } else if (truncated[k] !== undefined) {
+                            truncated[k] = `${truncated[k]}, ${v}`;
+                        } else {
+                            truncated[k] = v;
+                        }
+                    }
+                    currentReq.headers = truncated;
+                } else {
+                    currentReq.headers = parsed.headers;
+                }
+                currentReq.rawHeaders = rawHeaders;
                 currentReq.statusCode = null as any;
                 currentReq.statusMessage = null as any;
                 req = currentReq;
+
+                requestsOnSocket++;
+                if (this.maxRequestsPerSocket > 0 && requestsOnSocket > this.maxRequestsPerSocket) {
+                    // Node v22: 超出 maxRequestsPerSocket 后再收到的请求触发 dropRequest 并回 503
+                    clearRequestTimer();
+                    this.emit('dropRequest', currentReq, socket);
+                    if (socket.writable && !socket.destroyed) {
+                        socket.write(
+                            'HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+                            () => socket.destroy()
+                        );
+                    } else {
+                        socket.destroy();
+                    }
+                    return false;
+                }
 
                 const currentRes = new ServerResponse(socket, parsed.method ?? 'GET');
                 currentRes.req = currentReq;
                 currentRes.shouldKeepAlive = requestAllowsKeepAlive(parsed);
                 currentRes._keepAliveTimeout = this.keepAliveTimeout;
-                requestsOnSocket++;
-                if (this.maxRequestsPerSocket > 0 && requestsOnSocket >= this.maxRequestsPerSocket) {
+                if (this.maxRequestsPerSocket > 0 && requestsOnSocket === this.maxRequestsPerSocket) {
                     currentRes.maxRequestsOnConnectionReached = true;
                     currentRes.shouldKeepAlive = false;
-                }
-                if (this.requestTimeout > 0) {
-                    requestTimer = setTimeout(() => {
-                        requestTimer = null;
-                        if (socket.destroyed) return;
-                        debugLog(`Server: requestTimeout (${this.requestTimeout}ms) reached, closing connection`);
-                        if (socket.writable && !currentRes.headersSent) {
-                            socket.write(
-                                'HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
-                                () => socket.destroy()
-                            );
-                        } else {
-                            socket.destroy();
-                        }
-                    }, this.requestTimeout);
-                    if (typeof requestTimer?.unref === 'function') {
-                        requestTimer.unref();
-                    }
                 }
                 (socket as any)._httpMessage = currentRes;
                 res = currentRes;
@@ -2378,6 +2423,7 @@ export class Server extends NetServer {
                 idle = false;
                 this._idleConnections.delete(socket);
                 shouldArmHeaders = true;
+                armRequestTimer();
             }
             drainHttpParser(parser, data, handleParsedResult);
             if (shouldArmHeaders) {

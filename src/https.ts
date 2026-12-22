@@ -35,6 +35,7 @@ export class Server extends tls.Server {
     private _httpConnections = new Set<any>();
     private _idleConnections = new Set<any>();
     public maxHeaderSize: number = 16384;
+    public maxHeadersCount: number = 2000;
     public headersTimeout: number = 60000;
     protected _explicitHeadersTimeout: boolean = false;
     public requestTimeout: number = 300000;
@@ -62,6 +63,7 @@ export class Server extends tls.Server {
         super(options);
 
         if (opts.maxHeaderSize !== undefined) this.maxHeaderSize = opts.maxHeaderSize;
+        if (opts.maxHeadersCount !== undefined) this.maxHeadersCount = opts.maxHeadersCount;
         if (opts.headersTimeout !== undefined) {
             this.headersTimeout = opts.headersTimeout;
             this._explicitHeadersTimeout = true;
