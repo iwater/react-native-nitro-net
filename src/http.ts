@@ -2053,8 +2053,15 @@ export class Server extends NetServer {
     protected _idleConnections = new Set<Socket>();
     public maxHeaderSize: number = 16384;
     public maxHeadersCount: number = 2000;
-    public headersTimeout: number = 60000;
+    private _headersTimeout: number = 60000;
     protected _explicitHeadersTimeout: boolean = false;
+    public get headersTimeout(): number {
+        return this._headersTimeout;
+    }
+    public set headersTimeout(value: number) {
+        this._headersTimeout = value;
+        this._explicitHeadersTimeout = true;
+    }
     public requestTimeout: number = 300000;
     public keepAliveTimeout: number = 5000;
     public keepAliveTimeoutBuffer: number = 1000;
@@ -2344,9 +2351,11 @@ export class Server extends NetServer {
                     req = null;
                     res = null;
                     if (socket.destroyed) return;
-                    if (currentRes._shouldCloseConnection) {
+                    if (currentRes._shouldCloseConnection && !currentRes.maxRequestsOnConnectionReached) {
                         socket.end();
                     } else {
+                        // Node v22: 达到 maxRequestsPerSocket 时发送 Connection: close 但不立即关连接，
+                        // 等待后续请求触发 'dropRequest' + 503，或空闲超时回收。
                         armKeepAliveTimer();
                     }
                 });
@@ -3130,6 +3139,9 @@ export class Agent extends EventEmitter {
             host: connectHost,
             port: port,
         };
+        if (eff.localAddress !== undefined) connectOptions.localAddress = eff.localAddress;
+        if (eff.localPort !== undefined) connectOptions.localPort = eff.localPort;
+        if (eff.family !== undefined) connectOptions.family = eff.family;
         if (isHttps) {
             connectOptions.servername = eff.servername || host;
             connectOptions.rejectUnauthorized = eff.rejectUnauthorized !== false;
